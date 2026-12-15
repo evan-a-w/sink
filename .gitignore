@@ -1,0 +1,61 @@
+*.annot
+*.cmo
+*.cma
+*.cmi
+*.a
+*.o
+*.cmx
+*.cmxs
+*.cmxa
+
+# Files containing detailed information about the compilation (generated
+# by `ocamlc`/`ocamlopt` when invoked using the option `-bin-annot`).
+# These files are typically useful for code inspection tools
+# (e.g. Merlin).
+*.cmt
+*.cmti
+
+# ocamlbuild and Dune default working directory
+_build/
+
+# ocamlbuild targets
+*.byte
+*.native
+
+# oasis generated files
+setup.data
+setup.log
+
+# Merlin configuring file for Vim and Emacs
+.merlin
+
+# Dune generated files
+*.install
+
+# Local OPAM switch
+_opam/
+.DS_Store
+
+*.trace
+*.xml
+
+# Benchmark artifacts (bench/results/**/*.txt are the checked-in records)
+bench/results/**/*.sexp
+bench/results/*.sexp
+bench/flamegraph.svg
+bench/flamegraph.folded
+bench/flamegraph.txt
+bench/*.json.gz
+*.ctf
+*/perf.data*
+
+.pi-subagents/
+
+*.corrected
+
+# direnv / nix-direnv
+.direnv/
+/result
+
+# stag build output
+_stag/
