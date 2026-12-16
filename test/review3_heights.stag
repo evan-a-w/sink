@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* x reads y when v is odd, y reads x when v is even: the graph is acyclic at
    every stabilization, but the edge between x and y flips direction. A

@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* A Var.set between fuel slices is queued for the next stabilization: the
    one that finishes is not settled (the oracle then checks nothing that

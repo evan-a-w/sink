@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 let ver (st : I.State.t) = I.State.Stats.verifications (I.State.stats st)
 

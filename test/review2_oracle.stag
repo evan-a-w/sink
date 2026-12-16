@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* The oracle checks "clean when settled" only once a stabilization has
    finished with nothing changed since: a node observed between

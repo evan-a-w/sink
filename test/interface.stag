@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* The frames [I.read] returns are sealed by incr.stagi as [[_ : Copy]]: a
    body holding one (between reads, inside a loop) is still copyable, so it

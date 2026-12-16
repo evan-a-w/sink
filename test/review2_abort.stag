@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* A value whose copy raises once armed: a node body holding it in its frame
    makes the checkpoint at its next read raise, out of the stabilization. *)

@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 let config (min_work : int) (max_bytes : int) (max_per_node : int) =
   I.State.Config.create min_work max_bytes max_per_node

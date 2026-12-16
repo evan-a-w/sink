@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* z1 <-> z2 is a cycle; y reads w, then z1 (so y = Cycle, not through y);
    x = IFERROR(y, 5); w reads x when c = 1. With c = 0, x = 5. Setting c = 1

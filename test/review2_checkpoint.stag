@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* Node bodies are pure: what they compute depends only on what they read
    through Incr and on immutable captured data. A checkpoint snapshot copies

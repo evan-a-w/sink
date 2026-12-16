@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* A value whose copy raises once armed. *)
 module Bomb = struct

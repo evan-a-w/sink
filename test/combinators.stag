@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 let%expect_test "return, map, map2, both" =
   let st = I.State.create () in

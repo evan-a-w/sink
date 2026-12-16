@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 let%expect_test "an expert node with manual dependencies" =
   let st = I.State.create () in

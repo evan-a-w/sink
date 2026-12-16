@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* m = IFERROR(d, 5) and d = m + 1: a circular reference. Its result depends
    on which of the two is computed first. Observing d first, m is pulled from

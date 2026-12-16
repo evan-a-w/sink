@@ -1,0 +1,42 @@
+module I = Sink.Incr
+
+module H = Incr_harness.Review4_differential
+
+(* review4: the review3 generator, plus a from-scratch oracle (no Expert
+   cells: their random edges can't be rebuilt): after each round every
+   observed cell's value, with Error and Cycle told apart (the model
+   above merges them), is compared with a fresh State's. *)
+let%expect_test "review4 fresh oracle, small sheets" =
+  H.no_expert.* <- true;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 2; cells = 6; forward = 50} 1 60 6;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 70} 1 30 10;
+  [%expect {|
+    checks=2202 non-values=575 cycles=352 aborts=105 paused clean checks=4100 failing seeds=0
+    checks=3215 non-values=1176 cycles=405 aborts=135 paused clean checks=8503 failing seeds=0
+    |}]
+
+let%expect_test "review4 fresh oracle, wider sheets" =
+  H.no_expert.* <- true;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 1 15 20;
+  H.sweep {H.Params.inputs = 6; cells = 40; forward = 5} 1 6 20;
+  [%expect {|
+    checks=5534 non-values=1445 cycles=351 aborts=267 paused clean checks=30706 failing seeds=0
+    checks=5359 non-values=879 cycles=123 aborts=672 paused clean checks=138768 failing seeds=0
+    |}]
+
+(* Fuel slices (1..6 steps each) needed over a deep-sheet H.sweep, as a
+   progress metric (cc695dd needed 211130 here, inflated by its livelocks;
+   e01d6e8 20935). *)
+let%expect_test "review4 fuel slices" =
+  H.no_expert.* <- false;
+  H.slice_limit.* <- 100000;
+  H.total_slices.* <- 0;
+  H.sweep {H.Params.inputs = 6; cells = 40; forward = 5} 1 10 20;
+  print_endline
+    (Core.String.concat "" ["total slices "; Int.to_string H.total_slices.*]);
+  [%expect {|
+    checks=9130 non-values=1149 cycles=194 aborts=925 paused clean checks=228662 failing seeds=0
+    total slices 18394
+    |}]

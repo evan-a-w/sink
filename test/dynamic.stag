@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* C1 = IF(A1 > 0, B1, D1): only the branch taken is a dependency. *)
 let%expect_test "dynamic dependencies follow the branch taken" =

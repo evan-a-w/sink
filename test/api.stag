@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 let%expect_test "with_value, cutoffs, stabilization numbers" =
   let st = I.State.create () in

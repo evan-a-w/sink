@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* A running sum operator: its state (the total so far) lives in its frame
    across epochs, and each epoch it reads only the latest input. *)

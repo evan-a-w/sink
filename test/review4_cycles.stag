@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* {a, b} is a cycle: a reads b while s is odd, b always reads a. Both s
    and t change: b (reading t) is pushed first, the cycle becomes busy, b

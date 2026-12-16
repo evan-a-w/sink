@@ -1,0 +1,19 @@
+module I = Sink.Incr
+
+module H = Incr_harness.Review_differential
+
+(* The oracle runs after every fuel slice; in the interpreter it dominates,
+   so the seeds are fewer than [review2_differential]'s. *)
+let%expect_test "review: random graphs with binds, cutoffs, fuel and churn" =
+  let checkpointing = I.State.Config.create 1 4096 4 in
+  let plain = I.State.Config.create 1000000 4096 4 in
+  let loop (seed : int) =
+    match Int.le seed 10 with
+    | false -> ()
+    | true ->
+      H.run seed checkpointing 80;
+      H.run seed plain 80;
+      loop (Int.add seed 1)
+  in
+  loop 1;
+  [%expect {| |}]

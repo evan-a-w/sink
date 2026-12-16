@@ -1,0 +1,22 @@
+module I = Sink.Incr
+
+module H = Incr_harness.Differential
+
+let%expect_test "random graphs agree with recomputing from scratch" =
+  let checkpointing = I.State.Config.create 1 4096 4 in
+  let plain = I.State.Config.create 1000000 4096 4 in
+  Array.iter
+    (fun (seed : int) -> H.run seed checkpointing 60; H.run seed plain 60)
+    [|1; 2; 3; 4; 5|];
+  [%expect {|
+    seed 1: 762 checks, 0 mismatches; restores>0=true
+    seed 1: 762 checks, 0 mismatches; restores>0=false
+    seed 2: 960 checks, 0 mismatches; restores>0=true
+    seed 2: 960 checks, 0 mismatches; restores>0=false
+    seed 3: 886 checks, 0 mismatches; restores>0=true
+    seed 3: 886 checks, 0 mismatches; restores>0=false
+    seed 4: 983 checks, 0 mismatches; restores>0=true
+    seed 4: 983 checks, 0 mismatches; restores>0=false
+    seed 5: 834 checks, 0 mismatches; restores>0=true
+    seed 5: 834 checks, 0 mismatches; restores>0=false
+    |}]

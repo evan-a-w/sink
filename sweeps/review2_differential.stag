@@ -1,0 +1,33 @@
+module I = Sink.Incr
+
+module H = Incr_harness.Review2_differential
+
+let%expect_test "review2: random sheets with cycles, binds, experts, fuel and churn" =
+  let checkpointing = I.State.Config.create 1 4096 4 in
+  let plain = I.State.Config.create 1000000 4096 4 in
+  let totals =
+    Ptr.make {H.Totals.checks = 0; non_values = 0; cycles = 0; restores = 0}
+  in
+  let loop (seed : int) =
+    match Int.le seed 40 with
+    | false -> ()
+    | true ->
+      H.run totals seed checkpointing 40;
+      H.run totals seed plain 40;
+      loop (Int.add seed 1)
+  in
+  loop 1;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "checks=";
+         Int.to_string totals.*.checks;
+         " non-values=";
+         Int.to_string totals.*.non_values;
+         " cycles=";
+         Int.to_string totals.*.cycles;
+         " restores=";
+         Int.to_string totals.*.restores;
+       ]);
+  [%expect {| checks=34624 non-values=10294 cycles=2326 restores=3888 |}]

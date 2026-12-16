@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* From review3_differential's seed 38: b = bind v (fun x -> map a (x +)),
    a = bind p (b when p is odd, else v). With p odd, a and b are on a cycle

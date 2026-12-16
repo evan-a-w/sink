@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* A1, B1 inputs; C1 = A1 + B1; D1 = C1 * 2; E1 = A1 * 10. Bodies log when
    they run, showing what each change recomputes. *)

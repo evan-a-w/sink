@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 let ops (st : I.State.t) = I.State.Stats.ops (I.State.stats st)
 

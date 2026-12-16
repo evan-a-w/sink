@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 (* m reads d, then e (whose computation reads d too, overwriting d's
    read_mark), then d again: m's children are [d; e; d]. Edges are added once

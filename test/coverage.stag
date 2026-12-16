@@ -1,6 +1,6 @@
 module I = Sink.Incr
 
-module U = Util
+module U = Incr_harness.Util
 
 let fuel_until_done (st : I.State.t) (fuel : int) =
   let loop (slices : int) =
