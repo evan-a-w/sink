@@ -1,0 +1,191 @@
+module I = Sink.Incr
+
+module U = Util
+
+let ops (st : I.State.t) = I.State.Stats.ops (I.State.stats st)
+
+let scaling (name : string) (n : int) (run : int -> int) =
+  let a = run n in
+  let b = run (Int.mul n 2) in
+  let tenths = Int.div (Int.mul b 10) a in
+  let linear =
+    match Int.le tenths 22 with
+    | true -> "linear"
+    | false -> "SUPERLINEAR"
+  in
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         name;
+         ": x";
+         Int.to_string (Int.div tenths 10);
+         ".";
+         Int.to_string (Int.rem tenths 10);
+         " ";
+         linear;
+       ])
+
+(* o newly reads n cells a_i (unnecessary since o last stopped reading
+   them). Each a_i reads a chain of n maps (also unnecessary), and
+   recomputes, dropping its edge to b_i, which splits the cycle {a_i, b_i}.
+   A split forgets verifications only if a member computed as on the cycle
+   was read from outside it in this stabilization, so the chain is verified
+   once, not n times. *)
+let split_reverify (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let u = I.Var.create st 1 in
+  let w = I.Var.create st 1 in
+  let wu = I.Var.watch u in
+  let wv = I.Var.watch v in
+  let chain =
+    let loop (i : int) (x : I.t[int]) =
+      match Int.lt i n with
+      | false -> x
+      | true ->
+        loop (Int.add i 1) (I.map x (fun y -> Int.rem (Int.add y 1) 1000))
+    in
+    loop 0 (I.Var.watch w)
+  in
+  let a_cells : array[I.t[int]] = [||] in
+  let b_cells : array[I.t[int]] = [||] in
+  let make (i : int) =
+    let bs = Shared.make b_cells in
+    let a =
+      I.node
+        st
+        (fun (_ : unit) =>
+           let k = yield_from (I.read wu) () in
+           let c = yield_from (I.read chain) () in
+           match Int.equal (Int.rem k 2) 1 with
+           | true ->
+             (match yield_from (I.read_result (Shared.get bs).[i]) () with
+              | I.Value.Value y -> Int.add c y
+              | I.Value.Error _ | I.Value.Cycle -> c)
+           | false -> c)
+    in
+    Array.push a_cells a;
+    Array.push b_cells (I.map a (fun y -> Int.add y 1))
+  in
+  let loop (i : int) =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      make i;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  let all = Shared.make a_cells in
+  let o =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let k = yield_from (I.read wv) () in
+         match Int.equal (Int.rem k 2) 1 with
+         | false -> 0
+         | true ->
+           let loop (i : int) (acc : int) =
+             match Int.lt i (Array.length (Shared.get all)) with
+             | false -> acc
+             | true ->
+               match yield_from (I.read_result (Shared.get all).[i]) () with
+               | I.Value.Value y -> loop (Int.add i 1) (Int.add acc y)
+               | I.Value.Error _ | I.Value.Cycle -> loop (Int.add i 1) acc
+           in
+           loop 0 0)
+  in
+  let obs = I.Observer.create o in
+  I.State.stabilize st;
+  I.Var.set v 0;
+  I.State.stabilize st;
+  I.Var.set v 1;
+  I.Var.set u 0;
+  let before = ops st in
+  I.State.stabilize st;
+  let _ = I.Observer.value obs in
+  U.check_invariants st;
+  Int.sub (ops st) before
+
+let%expect_test "review3: splits forget the verifications of unnecessary nodes" =
+  scaling "split re-verification" 40 split_reverify;
+  [%expect {| split re-verification: x1.9 linear |}]
+
+(* A flower: h (an expert node, which asks for all its dependencies even on
+   a cycle) reads n petals p_i = h + 1. Each petal closes a new cycle
+   through h, found one at a time: each [found_cycle] searches the whole
+   component found so far (Tarjan from h), so building the component costs
+   n^2/2. Known gap (DESIGN.md): it needs the search to skip known
+   components, through their outgoing edges. *)
+let flower (n : int) : int =
+  let st = I.State.create () in
+  let hs : array[I.t[int]] = [||] in
+  let h = I.Expert.Node.create st (fun _ -> 0) in
+  Array.push hs (I.Expert.Node.watch h);
+  let loop (i : int) =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      let p = I.map hs.[0] (fun x -> Int.add x 1) in
+      I.Expert.Node.add_dependency h (I.Expert.Dependency.create p);
+      loop (Int.add i 1)
+  in
+  loop 0;
+  let o = I.Observer.create (I.Expert.Node.watch h) in
+  let before = ops st in
+  I.State.stabilize st;
+  let _ = I.Observer.value o in
+  U.check_invariants st;
+  Int.sub (ops st) before
+
+let%expect_test "review3: a cycle found one petal at a time" =
+  scaling "flower" 100 flower;
+  [%expect {| flower: x3.9 SUPERLINEAR |}]
+
+(* A ring of n expert nodes, each also reading the node two ahead (a chord).
+   Removing every chord leaves the ring a cycle. The edges dropped while its
+   members are on the stack split it once, when the last leaves. *)
+let ring_chords (n : int) : int =
+  let st = I.State.create () in
+  let es : array[I.Expert.Node.t[int]] = [||] in
+  let loop (i : int) =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      Array.push es (I.Expert.Node.create st (fun _ -> 0));
+      loop (Int.add i 1)
+  in
+  loop 0;
+  let chords : array[I.Expert.Dependency.t[int]] = [||] in
+  let link (i : int) =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      let next = I.Expert.Node.watch es.[Int.rem (Int.add i 1) n] in
+      let skip = I.Expert.Node.watch es.[Int.rem (Int.add i 2) n] in
+      I.Expert.Node.add_dependency es.[i] (I.Expert.Dependency.create next);
+      let d = I.Expert.Dependency.create skip in
+      I.Expert.Node.add_dependency es.[i] d;
+      Array.push chords d;
+      link (Int.add i 1)
+  in
+  link 0;
+  let o = I.Observer.create (I.Expert.Node.watch es.[0]) in
+  I.State.stabilize st;
+  let unlink (i : int) =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      I.Expert.Node.remove_dependency es.[i] chords.[i];
+      unlink (Int.add i 1)
+  in
+  unlink 0;
+  let before = ops st in
+  I.State.stabilize st;
+  let _ = I.Observer.value o in
+  U.check_invariants st;
+  Int.sub (ops st) before
+
+let%expect_test "review3: dropping edges within a large cycle that stays one" =
+  scaling "ring chords" 100 ring_chords;
+  [%expect {| ring chords: x2.0 linear |}]

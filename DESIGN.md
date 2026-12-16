@@ -60,9 +60,14 @@ to strongly connected components so that it stays linear with cycles.
   non-empty height. When a commit links an edge to a dependency at least as
   high, the reader's component is raised, and the adjust-heights heap (also
   height buckets) raises parents above their children in increasing height
-  order. As the component graph is acyclic, a height above the number of
-  nodes means an undetected cycle: like Incremental's `max_height_allowed`,
-  it raises an internal error (none can happen; see "Logical time").
+  order. A committing component comes down to the height its dependencies
+  need, when that is lower, so an edge that flips direction between
+  stabilizations doesn't ratchet heights up. Heights still only approximate
+  the least ones (parents aren't lowered), so where Incremental raises at
+  `max_height_allowed`, a height past twice the number of nodes makes the
+  scheduler recompute every necessary component's height from scratch,
+  children first (`rebuild_heights`): linear, and amortised over the raises
+  that led there (`test/review3_heights.stag`).
 - **Handlers.** A node with observers goes in the state's `changed` list when
   its value changes (or an observer of it gets a handler), and only those
   nodes' handlers run at the end of a stabilization.
@@ -70,8 +75,20 @@ to strongly connected components so that it stays linear with cycles.
 ### Invariants
 
 They're written on `Graph.Node_meta`. In short:
-- A necessary `Stale` node off the stack is in the heap, and none of its
-  necessary parents is `Clean`.
+- A necessary `Stale` node off the stack is in the heap. Changes propagate
+  to parents only (as in Incremental): a node that changes marks its
+  parents stale (`parents_stale`), one that doesn't tells no one. So a
+  necessary `Clean` node is up to date only below the *frontier*, the least
+  height of the heap and the stack (`Scheduler.frontier`; the stack keeps
+  prefix minima): every stale node it could depend on is at or above it.
+  Above it, a `Clean` node is verified through its reads when read. When the
+  state is settled, no necessary `Clean` node has a dependency that changed
+  since it was last found up to date (`checked_at`).
+- A parent on the stack when a dependency changes runs again once done
+  (`rerun`), unless it is the node waiting on that dependency (just below it
+  on the stack), which reads the new value. Members of a cycle aren't told
+  of each other's changes: their values are `Cycle` while it lasts, and
+  splitting it reruns them.
 - The `Verifying` and `Running` nodes are exactly those on the stack.
 - An edge to a dependency in another component goes to a lower height.
 - A necessary node's edges are linked; an unnecessary one's aren't.
@@ -83,7 +100,10 @@ They're written on `Graph.Node_meta`. In short:
   nodes outside it, and as a busy cycle reaches the top of the stack (its
   member there waits on everything above), reading one is a cycle with the
   reader. `Scheduler.classify` makes that decision, for reads and
-  verification alike.
+  verification alike. A member of the reader's own cycle is up to date only
+  if found so since the cycle last became busy (`Component.busy_since`).
+- A necessary `Clean` member of a multi-node component (when settled) was
+  computed as on a cycle (`cycle_answered`): its value is `Cycle`.
 
 `mark_stale`, `became_necessary`, `drop`, `become_clean` and the component
 changes are the only functions that move nodes between these states.
@@ -106,11 +126,19 @@ observers reach), and compares:
 - the linking of edges, in both directions;
 - `deps` with the distinct `reads`;
 - the heap and stack with the states;
-- the observer lists with the counts.
+- the observer lists with the counts;
+- when settled, that necessary `Clean` members of cycles were computed as
+  on them.
 When the state is *settled* (a stabilization finished and nothing changed
 since: no `Var.set`, observer change or queued edit), every necessary node
 must also be `Clean` and nothing may be pending. `Idle` alone doesn't imply
-that, as observers can be added between stabilizations. The differential
+that, as observers can be added between stabilizations. Settledness isn't a
+flag kept in sync by hand: every queued change and observer change stamps
+`mutated_at`, a finished stabilization records the stamp it started at
+(`settled_from`), and the state is settled when it isn't stabilizing and no
+mutation came after (`Scheduler.settled`). A component waiting to be split
+(below) may keep members necessary that no longer are, so necessity is
+checked against reachability only for the others. The differential
 tests run the oracle after every stabilization and between fuel slices.
 
 ### Logical time
@@ -121,7 +149,10 @@ not stabilization numbers, so a node recomputed twice in one stabilization
 it. An unnecessary node isn't tracked by staleness, so it is known up to
 date only if verified at the state's `verify_epoch`, which moves at the
 start of a stabilization and whenever nodes may have become out of date
-within one (a component split, an abort). This also rules out undetected
+within one: an abort, or a split whose members computed as on the cycle
+(which rerun) were read from outside their component in this stabilization
+(`Node_meta.read_out_in`). A split nothing outside read from doesn't
+invalidate other verifications (`test/review3_perf.stag`). This also rules out undetected
 cycles: a cycle can only close through a read of a node that isn't up to
 date, and such a read pushes it on the stack, where the cycle is found.
 
@@ -155,13 +186,25 @@ node of a strongly connected component is `Cycle`.
 - `read_result` catches only cycles the reader isn't part of: a dependency
   whose value is `Cycle` gives `Value.Cycle`, but a cycle through the reader
   poisons it like `read`.
+- A merge changes the meaning of the members computed as if not on the
+  cycle: those off the stack are forced to rerun, and a verification that
+  reaches a read of a member of the verifier's cycle, without the verifier
+  having been computed as on it, recomputes it (`test/review3_cycles.stag`).
 - A component is split (Tarjan over its members, with running members'
-  new reads) when a member's commit drops an edge within it, and once its
-  last member leaves the stack (an abort or a restore may have dropped
-  reads). Members whose computation was answered `Cycle` run again (one
-  still running reruns once done: `become_clean`), and `verify_epoch`
-  moves. Splitting at the commit lets the remaining members see the broken
-  cycle at once, rather than being answered `Cycle` and rerun.
+  new reads) when an edge within it was dropped: by a member's commit, an
+  abort or a restart (which drop uncommitted reads). While a member is on
+  the stack the split waits (`Component.needs_split`), so removing many
+  edges of a large cycle in one stabilization costs one Tarjan, not one
+  each (`test/review3_perf.stag`, ring chords). It happens when the last
+  member leaves the stack, or earlier when a read is about to rely on the
+  component being a cycle (`Scheduler.settle_read`): an answer `Cycle` is
+  never given on a stale component. Members whose computation was answered
+  `Cycle` run again (one still running reruns once done: `become_clean`).
+- A bind calls its function only when its left-hand side changed since it
+  made its right-hand side (as Incremental's `lhs_change`): a forced rerun
+  re-reads the right-hand side it has. Calling it again would make a new
+  right-hand side, which could close the cycle again, forever
+  (`test/review3_bind_livelock.stag`).
 - Members share a height, so a recomputing cycle never raises heights along
   its back edges: heights stay bounded.
 
@@ -194,7 +237,7 @@ cutoff becomes `Error` for its node.
 ### Scratch buffers
 
 The graph traversals reuse growable arrays kept in `State_data.scratch`
-(`mark_stale`'s worklist, `became_necessary`'s component stack, `drop`'s
+(`became_necessary`'s component stack, `drop`'s
 worklist, `commit`'s removed edges, Tarjan's stacks). They aren't allocated
 per call. Stag's `region_`/`local` arrays can't grow, so a region-allocated
 scratch buffer would need a size bound. A merge or split allocates its new
@@ -215,15 +258,30 @@ runs and restores then agree, and a snapshot costs a pointer, so
 deep size of a copy) would need compiler support, as a frame's `Copy` is
 opaque to the library.
 
+### Known gaps
+
+- Finding a cycle searches the strongly connected component of the needed
+  node from scratch (Tarjan, bounded by heights), including the members of
+  components it already knows are cycles. A cycle grown one edge at a time
+  (an expert node reading n nodes that each read it) costs n^2/2
+  (`test/review3_perf.stag`, flower). The fix is to skip known components
+  through lists of their outgoing edges, maintained across commits and
+  merges (small into large).
+- The frees of a frame that ran to its end don't reach its captured values
+  (`compiler-gaps.md` I): each run of a body capturing a value with a
+  non-trivial `Copy.free` leaks a copy of it.
+
 ### Differences from Jane Street Incremental
 
 - Components instead of nodes for heights and necessity, to support cycles
   (Incremental rejects them). With no cycles, every component is a single
   node and the algorithms are Incremental's.
-- Staleness is pushed eagerly to necessary ancestors (`mark_stale`), and
-  nodes are verified by their read logs, since bodies pull dependencies
-  dynamically. Incremental instead adds parents to the heap when a child
-  changes.
+- As in Incremental, a change marks parents stale and a cut-off change
+  stops (`test/review2_perf.stag`: a cut-off change below a chain of 10000
+  maps costs 7 operations). Bodies pull dependencies dynamically, possibly
+  above their own height, so a read of a `Clean` node above the frontier
+  verifies it through its read log instead of trusting it (Incremental
+  instead raises the reader's height and recomputes it later).
 - Unnecessary nodes can be pulled and verified within a stabilization (a
   body's new read), so up-to-dateness of unnecessary nodes uses
   `verify_epoch`.

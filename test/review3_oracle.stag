@@ -1,0 +1,36 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* A Var.set between fuel slices is queued for the next stabilization: the
+   one that finishes is not settled (the oracle then checks nothing that
+   needs it), and the next one applies the change. *)
+let%expect_test "review3: a change queued between slices is pending when the stabilization ends" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let a = I.map (I.Var.watch v) (fun x -> Int.add x 1) in
+  let b = I.map a (fun x -> Int.add x 1) in
+  let c = I.map b (fun x -> Int.add x 1) in
+  let o = I.Observer.create c in
+  I.State.stabilize st;
+  I.Var.set v 10;
+  (match I.State.stabilize_with_fuel st 1 with
+   | `Done -> print_endline "done in one step"
+   | `Incomplete -> print_endline "paused");
+  I.Var.set v 20;
+  let loop _ =
+    match I.State.stabilize_with_fuel st 1 with
+    | `Done -> ()
+    | `Incomplete -> loop ()
+  in
+  loop ();
+  U.print_obs "c" o;
+  U.check_invariants st;
+  I.State.stabilize st;
+  U.print_obs "c" o;
+  U.check_invariants st;
+  [%expect {|
+    paused
+    c = 13
+    c = 23
+    |}]

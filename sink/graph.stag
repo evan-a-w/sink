@@ -100,9 +100,17 @@ module Component = struct
     support : int;
     (* How many members are on the stack. *)
     on_stack : int;
+    (* When it last became busy (a member went on the stack), or was
+       formed: a member is up to date for the others only if found so
+       since. *)
+    busy_since : int;
     (* The position in the adjust-heights heap's bucket, -1 when absent. *)
     adjust_index : int;
     mark : int;
+    (* An edge between members was dropped while one was on the stack: it
+       is split into its strongly connected components once none is, or
+       before a read relies on it being one. *)
+    needs_split : bool;
   }
 end
 
@@ -115,8 +123,9 @@ end
 
    Invariants (checked by [Scheduler.invariant_violations]), for a necessary
    node [n] not on the stack:
-   - if [n] is [Stale], it is in the recompute heap, and none of its parents
-     is [Clean];
+   - if [n] is [Stale], it is in the recompute heap (a [Clean] node is up
+     to date only below [Scheduler.frontier], as changes propagate to
+     parents only);
    - [Verifying] and [Running] nodes are exactly those on the stack;
    - no [Clean] node outside a cycle reaches it while one of its members is
      on the stack (members of such a busy cycle are not up to date for
@@ -132,6 +141,11 @@ module Node_meta = struct
     changed_at : int;
     recomputed_at : int;
     verified_at : int;
+    (* When it was last found up to date (on leaving the stack). *)
+    checked_at : int;
+    (* A dependency it read changed while it was on the stack: it runs again
+       once done. *)
+    rerun : bool;
     observers : int;
     observer_entries : array[ptr[Observer_entry.t]];
     (* The position in the recompute heap's bucket, -1 when absent. *)
@@ -151,6 +165,9 @@ module Node_meta = struct
        old [deps], valid while [mark] is that commit's. *)
     slot : int;
     (* Tarjan's algorithm, valid while [scc_stamp] is the current search's. *)
+    (* The last stabilization in which a node outside its component read
+       it. *)
+    read_out_in : int;
     scc_stamp : int;
     scc_index : int;
     scc_low : int;
@@ -253,8 +270,11 @@ module State_data = struct
     started_at : int;
     verify_epoch : int;
     status : Status.t;
-    (* Stabilized, and nothing changed since. *)
-    settled : bool;
+    (* When a change was last queued, or an observer added or removed. *)
+    mutated_at : int;
+    (* When the last finished stabilization took the changes queued: the
+       state is settled if none was made since. *)
+    settled_from : int;
     next_id : int;
     next_stamp : int;
     (* The recompute heap: necessary stale nodes, bucketed by height. *)
@@ -265,6 +285,11 @@ module State_data = struct
        parents are still to be raised above them. *)
     adjust : array[array[ptr[Component.t]]];
     stack : array[ptr[Node_meta.t]];
+    (* The node last brought up to date on the stack (its id, or -1): up to
+       date for the node it returns to, until anything else runs. *)
+    just_checked : int;
+    (* [stack_min.[i]]: the least height of [stack.[0..i]] (or less). *)
+    stack_min : array[int];
     pending : array[unit -> unit];
     observers : array[ptr[Observer_entry.t]];
     (* The nodes with observers whose value changed (or with a new handler),
@@ -302,7 +327,9 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
           height = 0;
           support = 0;
           on_stack = 0;
+          busy_since = -1;
           adjust_index = -1;
+          needs_split = false;
           mark = -1;
         };
     changed_at = 0;
@@ -311,6 +338,8 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
       | true -> 0
       | false -> -1;
     verified_at = -1;
+    checked_at = -1;
+    rerun = false;
     observers = 0;
     observer_entries = [||];
     heap_index = -1;
@@ -326,6 +355,7 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
     mark = -1;
     changed_mark = -1;
     slot = -1;
+    read_out_in = -1;
     scc_stamp = -1;
     scc_index = 0;
     scc_low = 0;
@@ -353,8 +383,9 @@ module Violation = struct
     | Deps_not_reads of int
     | Heap of int
     | Stack of int
-    | Stale_under_clean of int * int
+    | Changed_under_clean of int * int
     | Not_clean_when_settled of int
+    | Not_computed_on_cycle of int
     | Pending_when_settled
     | Observers of int
 
@@ -383,8 +414,11 @@ module Violation = struct
       node
         "the stack, its flags and the verifying and running states disagree"
         i
-    | Stale_under_clean (i, j) -> edge "clean, over a stale dependency" i j
+    | Changed_under_clean (i, j) ->
+      edge "clean, over a dependency changed since it was checked" i j
     | Not_clean_when_settled i -> node "not clean, though settled" i
+    | Not_computed_on_cycle i ->
+      node "clean on a cycle, but not computed as on one" i
     | Pending_when_settled -> "changes pending, though settled"
     | Observers i -> node "observer lists and counts disagree" i
 end

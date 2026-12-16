@@ -312,3 +312,58 @@ Incr's cutoffs (`Cutoff.t`, compared old and new values) should be
 `read_only`, but `Cutoff.equal {E : Eq}` builds one from `Eq`, so they stay
 `@ local` until `Eq`/`Ord` take `@ local read_only` arguments (which every
 equality and comparison can).
+
+## I. Freeing a frame that ran to its end leaks its captured values
+
+**Open** (compiler; both backends at e5d4b6e7). `free` of a fresh, copied
+or suspended frame calls the captured values' `Copy.free`, but once the
+frame has returned neither the return nor a later `free` does, so each
+copy of a frame that is run to its end leaks what it captured:
+
+```stag
+(* Tracked counts its copies and frees. *)
+let go {C : Copy with type t = (unit =[int]=> int)['k]} (c : C.t) (t : Tracked.t) =
+  let r = Ptr.make (C.copy c) in         (* copies=1 *)
+  let loop _ = match resume r () with Yield _ -> loop () | Return _ -> () in
+  loop ();
+  C.free r.*                             (* frees stays 0 *)
+
+let () =
+  let t = ... in
+  go (fun (_ : unit) => yield 1; Int.add t.id 1) t
+```
+
+(Full repro: a frame freed while suspended gives copies=3 frees=3; the same
+run to its end gives copies=4 frees=3.) Incr's value runners copy the body
+for each run and free the previous run's (returned) frame, so every
+recompute of a node whose body captures a value with a non-trivial
+`Copy.free` leaks one copy of it (test/review3_abort.stag shows the live
+count growing). Nothing in the library can free the captures itself.
+
+## J. A library's `.stagi` and module type paths can't see later units
+
+**Open** (compiler, at 2c755cc5). Within one library, a `.stagi` (any
+reference: `type bar = Sigs.foo`, `include Sigs.Brand`, `module A = Sigs`)
+and a module type path in a `.stag` (`module type S = Sigs.S`) give
+`Unbound module Sigs` when `sigs.stag` sorts after the referring unit
+(`brand.stag`), although value references (`Sigs.version`) in the `.stag`
+resolve. Renaming the unit so that it sorts first (`asigs.stag`) makes
+them work, so it looks like those references aren't dependencies and units
+are checked in name order. Repro: `/tmp/gapM` (library `p` with `brand.stag`,
+`brand.stagi` = `include Sigs.Brand`, `sigs.stag` declaring the module types).
+This rules out the `incr_intf.stag` naming of AGENTS.md for `incr`
+(`incr` < `incr_intf`).
+
+## K. Functors applied in a function are not generative
+
+Not a bug, but it shapes the brand: functor applications are expanded at
+compile time, an argument written `struct end` makes a fresh instance only
+syntactically, applications to the same path share one instance and its
+state, and there are no generative functors (`module Make () : S` is a parse
+error: "Expected a functor parameter's name, found `)`"). Inside a function,
+`let module B = Make (struct end) in` is rejected ("Functor application
+with a non-path module expression is not supported inside a local
+module"), and `let module U = struct end in let module B = Make (U) in`
+fails with `Unbound module U`. So `Make (struct end)` can brand a graph per
+written application, but can't make a graph per run-time call (e.g. one
+per seed of a randomised test).

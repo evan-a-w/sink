@@ -1,0 +1,65 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* x reads y when v is odd, y reads x when v is even: the graph is acyclic at
+   every stabilization, but the edge between x and y flips direction. A
+   committing node's height comes down to what its dependencies need, so
+   heights stay bounded. *)
+let%expect_test "review3: flipping an edge's direction grows heights without bound" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let wv = I.Var.watch v in
+  let sheet : array[I.t[int]] = [||] in
+  let x =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let k = yield_from (I.read wv) () in
+         match Int.equal (Int.rem k 2) 1 with
+         | true -> Int.add (yield_from (I.read sheet.[0]) ()) 1
+         | false -> 0)
+  in
+  let y =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let k = yield_from (I.read wv) () in
+         match Int.equal (Int.rem k 2) 0 with
+         | true -> Int.add (yield_from (I.read x) ()) 1
+         | false -> 0)
+  in
+  Array.push sheet y;
+  let top = I.map2 x y (fun a b -> Int.add a b) in
+  let o = I.Observer.create top in
+  let loop (i : int) =
+    match Int.lt i 40 with
+    | false -> ()
+    | true ->
+      I.Var.set v i;
+      (match I.State.stabilize st with
+       | () -> ()
+       | exception Failure m ->
+         print_endline
+           (Core.String.concat "" ["flip "; Int.to_string i; ": raised "; m]);
+         U.check_invariants st);
+      loop (Int.add i 1)
+  in
+  loop 2;
+  U.print_obs "top" o;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "heights x=";
+         Int.to_string (I.height x);
+         " y=";
+         Int.to_string (I.height y);
+         " top=";
+         Int.to_string (I.height top);
+       ]);
+  U.check_invariants st;
+  [%expect {|
+    top = 1
+    heights x=2 y=1 top=3
+    |}]

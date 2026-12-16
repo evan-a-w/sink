@@ -1,0 +1,76 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* From review3_differential's seed 38: b = bind v (fun x -> map a (x +)),
+   a = bind p (b when p is odd, else v). With p odd, a and b are on a cycle
+   (both Cycle). A bind calls its function only when its left-hand side
+   changed since it made its right-hand side (as Incremental), so a forced
+   rerun of b (a split of its cycle) re-reads the map it has, rather than
+   making a new one closing the cycle again, forever. *)
+let%expect_test "review3: a bind making its rhs on a cycle livelocks" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let p = I.Var.create st 0 in
+  let as_ : array[I.t[int]] = [||] in
+  let made = Ptr.make 0 in
+  let b =
+    I.bind
+      (I.Var.watch v)
+      (fun x ->
+         made.* <- Int.add made.* 1;
+         I.map as_.[0] (fun y -> Int.add x y))
+  in
+  let a =
+    I.bind
+      (I.Var.watch p)
+      (fun x ->
+         match Int.equal (Int.rem x 2) 1 with
+         | true -> b
+         | false -> I.Var.watch v)
+  in
+  Array.push as_ a;
+  let ob = I.Observer.create b in
+  let oa = I.Observer.create a in
+  let run (what : string) =
+    let finished =
+      match I.State.stabilize_with_fuel st 10000 with
+      | `Done -> true
+      | `Incomplete -> false
+    in
+    print_endline
+      (Core.String.concat
+         ""
+         [
+           what;
+           (match finished with
+            | true -> ": done"
+            | false -> ": not done after 10000 steps");
+           ", rhs made ";
+           Int.to_string made.*;
+           ", cycles ";
+           Int.to_string (I.State.Stats.cycles (I.State.stats st));
+         ]);
+    match finished with
+    | false -> ()
+    | true ->
+      U.print_obs "a" oa;
+      U.print_obs "b" ob;
+      U.check_invariants st
+  in
+  run "first";
+  I.Var.set p 1;
+  run "p=1";
+  I.Var.set v 2;
+  run "v=2";
+  [%expect {|
+    first: done, rhs made 1, cycles 0
+    a = 1
+    b = 2
+    p=1: done, rhs made 1, cycles 1
+    a = Cycle
+    b = Cycle
+    v=2: done, rhs made 2, cycles 3
+    a = Cycle
+    b = Cycle
+    |}]

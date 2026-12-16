@@ -66,7 +66,7 @@ let moved (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) (old : int) =
     remove_at st m old;
     add st m
 
-let pop_min (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] =
+let min_height (st : ptr[State_data.t]) : option[int] =
   match Int.equal st.*.heap_size 0 with
   | true -> None
   | false ->
@@ -77,9 +77,15 @@ let pop_min (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] =
         loop (Int.add h 1)
       | _ ->
         st.*.heap_min <- h;
-        let b = st.*.heap.[h] in
-        let m = b.[Int.sub (Array.length b) 1] in
-        remove_at st m h;
-        Some m
+        Some h
     in
     loop st.*.heap_min
+
+let pop_min (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] =
+  match min_height st with
+  | None -> None
+  | Some h ->
+    let b = st.*.heap.[h] in
+    let m = b.[Int.sub (Array.length b) 1] in
+    remove_at st m h;
+    Some m

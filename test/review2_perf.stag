@@ -278,6 +278,40 @@ let%expect_test "review2 perf: 10k nodes" =
   per "observer churn" 10000 (churn 10000);
   [%expect {|
     chain: 20 ops per node
-    fan-out: 16 ops per node
+    fan-out: 17 ops per node
     observer churn: 19 ops per node
     |}]
+
+(* A change cut off at the bottom of a chain of n maps: only the nodes up to
+   the cutoff are visited (changes propagate to parents only), so the work
+   of the stabilization doesn't grow with n. *)
+let cut_off_chain (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let parity =
+    I.map_with I.Cutoff.equal (I.Var.watch v) (fun x -> Int.rem x 2)
+  in
+  let loop (i : int) (x : I.t[int]) =
+    match Int.lt i n with
+    | false -> x
+    | true -> loop (Int.add i 1) (I.map x (fun y -> Int.add y 1))
+  in
+  let o = I.Observer.create (loop 0 parity) in
+  I.State.stabilize st;
+  let before = ops st in
+  I.Var.set v 3;
+  I.State.stabilize st;
+  let _ = I.Observer.value o in
+  Int.sub (ops st) before
+
+let%expect_test "review2: a cutoff stops propagation" =
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "ops after a cut-off change, n=100: ";
+         Int.to_string (cut_off_chain 100);
+         ", n=10000: ";
+         Int.to_string (cut_off_chain 10000);
+       ]);
+  [%expect {| ops after a cut-off change, n=100: 7, n=10000: 7 |}]

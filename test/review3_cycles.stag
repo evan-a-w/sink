@@ -1,0 +1,83 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* z1 <-> z2 is a cycle; y reads w, then z1 (so y = Cycle, not through y);
+   x = IFERROR(y, 5); w reads x when c = 1. With c = 0, x = 5. Setting c = 1
+   closes the cycle w -> x -> y -> w: every node of it is Cycle, as from
+   scratch, although x's only read, y, kept its value (Cycle): a merge
+   reruns the members not computed as on the cycle. *)
+let build (st : I.State.t) (c : I.Var.t[int]) =
+  let wc = I.Var.watch c in
+  let zs : array[I.t[int]] = [||] in
+  let z1 =
+    I.node st (fun (_ : unit) => Int.add (yield_from (I.read zs.[0]) ()) 1)
+  in
+  let z2 =
+    I.node st (fun (_ : unit) => Int.add (yield_from (I.read z1) ()) 1)
+  in
+  Array.push zs z2;
+  let ws : array[I.t[int]] = [||] in
+  let y =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let a = yield_from (I.read ws.[0]) () in
+         let b = yield_from (I.read z1) () in
+         Int.add a b)
+  in
+  let x =
+    I.node
+      st
+      (fun (_ : unit) =>
+         match yield_from (I.read_result y) () with
+         | I.Value.Value v -> v
+         | I.Value.Error _ | I.Value.Cycle -> 5)
+  in
+  let w =
+    I.node
+      st
+      (fun (_ : unit) =>
+         match yield_from (I.read wc) () with
+         | 1 ->
+           (match yield_from (I.read_result x) () with
+            | I.Value.Value v -> v
+            | I.Value.Error _ | I.Value.Cycle -> 7)
+         | _ -> 0)
+  in
+  Array.push ws w;
+  [|I.Observer.create x; I.Observer.create w; I.Observer.create y|]
+
+let%expect_test "review3: a node joining a cycle over an unchanged Cycle dependency keeps its value" =
+  print_endline "incremental:";
+  let st = I.State.create () in
+  let c = I.Var.create st 0 in
+  let os = build st c in
+  I.State.stabilize st;
+  U.print_obs "x" os.[0];
+  I.Var.set c 1;
+  I.State.stabilize st;
+  U.print_obs "x" os.[0];
+  U.print_obs "w" os.[1];
+  U.print_obs "y" os.[2];
+  U.check_invariants st;
+  print_endline "from scratch:";
+  let st2 = I.State.create () in
+  let c2 = I.Var.create st2 1 in
+  let os2 = build st2 c2 in
+  I.State.stabilize st2;
+  U.print_obs "x" os2.[0];
+  U.print_obs "w" os2.[1];
+  U.print_obs "y" os2.[2];
+  U.check_invariants st2;
+  [%expect {|
+    incremental:
+    x = 5
+    x = Cycle
+    w = Cycle
+    y = Cycle
+    from scratch:
+    x = Cycle
+    w = Cycle
+    y = Cycle
+    |}]

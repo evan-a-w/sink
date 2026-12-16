@@ -1,0 +1,95 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* A value whose copy raises once armed. *)
+module Bomb = struct
+  type t = {x : int; armed : ptr[bool]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (_ : t @ local) = ()
+
+    let copy (b : t) =
+      match b.armed.* with
+      | true ->
+        b.armed.* <- false;
+        raise (Failure "copy")
+      | false -> {x = b.x; armed = b.armed}
+  end
+end
+
+(* A value counting how often it is freed, to show double frees. *)
+module Tracked = struct
+  type t = {id : int; frees : ptr[int]; live : ptr[int]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (t : t @ local) =
+      t.frees.* <- Int.add t.frees.* 1;
+      t.live.* <- Int.sub t.live.* 1
+
+    let copy (t : t) =
+      t.live.* <- Int.add t.live.* 1;
+      {id = t.id; frees = t.frees; live = t.live}
+  end
+end
+
+(* [value_runner.start] copies the initial frame (or a checkpoint's) before
+   freeing the old one, so a raising copy (here at the bomb) leaves the old
+   frame in place, freed once. The frees of frames that ran to their end
+   don't reach captured values (compiler-gaps.md I), so the live count
+   grows with each run. *)
+let%expect_test "review3: a raising frame copy at a start leaves a freed frame in place" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let wv = I.Var.watch v in
+  let armed = Ptr.make false in
+  let frees = Ptr.make 0 in
+  let live = Ptr.make 1 in
+  let tracked = {Tracked.id = 1; frees = frees; live = live} in
+  let bomb = {Bomb.x = 0; armed = armed} in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wv) () in
+         Int.add (Int.add x tracked.id) bomb.x)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  let show (what : string) =
+    print_endline
+      (Core.String.concat
+         ""
+         [
+           what;
+           ": live copies=";
+           Int.to_string live.*;
+           " frees=";
+           Int.to_string frees.*;
+         ])
+  in
+  show "after first run";
+  armed.* <- true;
+  I.Var.set v 2;
+  (match I.State.stabilize st with
+   | () -> print_endline "no exception"
+   | exception Failure m ->
+     print_endline (Core.String.concat "" ["raised "; m]));
+  show "after abort";
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  show "after rerun";
+  U.check_invariants st;
+  [%expect {|
+    n = 2
+    after first run: live copies=2 frees=1
+    raised copy
+    after abort: live copies=3 frees=1
+    n = 3
+    after rerun: live copies=4 frees=1
+    |}]

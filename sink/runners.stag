@@ -67,15 +67,17 @@ let value_runner
             let start (p : ptr[C.t] @ local) (k : int) : Start.t =
               match latest_at_most k with
               | -1 ->
+                let fresh = C.copy body in
                 drop_from 0;
                 C.free p.*;
-                p.* <- C.copy body;
+                p.* <- fresh;
                 Start.Fresh
               | i ->
-                drop_from (Int.add i 1);
                 let s = snaps.[i] in
+                let restored = C.copy s.frame.* in
+                drop_from (Int.add i 1);
                 C.free p.*;
-                p.* <- C.copy s.frame.*;
+                p.* <- restored;
                 Start.Restored (s.index, s.pending)
 
             let step (p : ptr[C.t] @ local) : Run.t =
@@ -198,8 +200,14 @@ let cell_rhs (f : unit -> 'r) : result['r, Node_value.t['b]] =
   | exception e -> Error (Node_value.Error e)
 
 module Bind_frame = struct
-  (* [stage] as in [Static]; [rhs] is the node the last [f] gave. *)
-  type t['b] = {stage : int; cycle : bool; rhs : option[Handle.t['b]]}
+  (* [stage] as in [Static]; [rhs] is the node the last [f] gave, from the
+     left-hand side's value of [lhs_at] (its [changed_at]). *)
+  type t['b] = {
+    stage : int;
+    cycle : bool;
+    rhs : option[Handle.t['b]];
+    lhs_at : int;
+  }
 
   implicit module Free ['b] : Free with type t = t['b] = struct
     type nonrec t = t['b]
@@ -218,13 +226,15 @@ let bind_runner
   (module struct
             type k = B.t
 
-            let mut co = {Bind_frame.stage = 0; cycle = false; rhs = None}
+            let mut co =
+              {Bind_frame.stage = 0; cycle = false; rhs = None; lhs_at = -1}
             let frame_bytes = 0
             let adaptive = false
             let rewinds = true
 
-            (* Unless its left-hand side changed (its first read), the
-               right-hand side is kept, and only re-read. *)
+            (* Unless its left-hand side changed since [f] made the
+               right-hand side, that is kept, and only re-read: a forced
+               rerun (from the start) must not make a new one. *)
             let start (p : ptr[k] @ local) (k : int) : Start.t =
               p.*.cycle <- false;
               match p.*.rhs with
@@ -255,14 +265,29 @@ let bind_runner
                  match p.*.cycle with
                  | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
                  | false ->
-                   match cell_rhs (fun _ -> f (Handle.cache_exn a.cell)) with
-                   | Ok r ->
-                     p.*.rhs <- Some r;
+                   let lhs_at = (Handle.meta a).*.changed_at in
+                   let kept =
+                     match p.*.rhs with
+                     | Some r ->
+                       (match Int.equal lhs_at p.*.lhs_at with
+                        | true -> Some (Handle.meta r)
+                        | false -> None)
+                     | None -> None
+                   in
+                   match kept with
+                   | Some r ->
                      p.*.stage <- 2;
-                     Run.Need (Handle.meta r)
-                   | Error v ->
-                     p.*.rhs <- None;
-                     Run.Done (Handle.set_cache cell v))
+                     Run.Need r
+                   | None ->
+                     p.*.lhs_at <- lhs_at;
+                     match cell_rhs (fun _ -> f (Handle.cache_exn a.cell)) with
+                     | Ok r ->
+                       p.*.rhs <- Some r;
+                       p.*.stage <- 2;
+                       Run.Need (Handle.meta r)
+                     | Error v ->
+                       p.*.rhs <- None;
+                       Run.Done (Handle.set_cache cell v))
               | _ ->
                 match p.*.rhs with
                 | None ->
