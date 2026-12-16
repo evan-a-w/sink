@@ -565,9 +565,21 @@ let bind (a : t['a]) (f : 'a -> t['b]) : t['b] =
       let frame_bytes = 0
       let adaptive = false
 
-      let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
-        p.* <- Static.initial;
-        Start.Fresh
+      (* Unless its left-hand side changed, the right-hand side is kept, and
+         only re-read. *)
+      let start (p : ptr[Static.t] @ local) (k : int) : Start.t =
+        match rhs with
+        | Some r ->
+          (match Int.ge k 1 with
+           | true ->
+             p.* <- { Static.stage = 2; cycle = false };
+             Start.Restored (1, Some (meta r))
+           | false ->
+             p.* <- Static.initial;
+             Start.Fresh)
+        | None ->
+          p.* <- Static.initial;
+          Start.Fresh
 
       let step (p : ptr[Static.t] @ local) : Run.t =
         match p.*.stage with
@@ -714,16 +726,25 @@ module Stream = struct
         let mut co = make { cell = cell }
         let frame_bytes = size_behind (&co)
         let adaptive = false
+        let mut ended = false
         let start (_ : ptr[k] @ local) (_ : int) : Start.t = Start.Fresh
 
+        let ended_with (v : Node_value.t['d]) : Run.t =
+          ended <- true;
+          Run.Done (set_cache cell v)
+
+        (* Once ended, the operator keeps its last output (its error). *)
         let step (p : ptr[k] @ local) : Run.t =
-          match resume p () with
-          | Yield (Req.Need m) -> Run.Need m
-          | Yield Req.Checkpoint -> Run.Checkpoint
-          | Yield (Req.Emit_changed changed) -> Run.Done changed
-          | Return v -> absurd v
-          | exception Graph.Cycle_detected -> Run.Done (set_cache cell Node_value.Cycle)
-          | exception e -> Run.Done (set_cache cell (Node_value.Error e))
+          match ended with
+          | true -> Run.Done false
+          | false ->
+            (match resume p () with
+             | Yield (Req.Need m) -> Run.Need m
+             | Yield Req.Checkpoint -> Run.Checkpoint
+             | Yield (Req.Emit_changed changed) -> Run.Done changed
+             | Return v -> absurd v
+             | exception Graph.Cycle_detected -> ended_with Node_value.Cycle
+             | exception e -> ended_with (Node_value.Error e))
 
         let snapshot (_ : ptr[k] @ local) (_ : int) (_ : Pending.t) (_ : int) = ()
         let checkpoint_count (_ : unit) = 0

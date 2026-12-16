@@ -1,0 +1,102 @@
+module I = Sink.Incr
+module U = Util
+
+let%expect_test "an expert node with manual dependencies" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 10 in
+  let da = I.Expert.Dependency.create_with_on_change (I.Var.watch a) (fun x -> U.log (Core.String.concat "" [ "a is now "; Int.to_string x ])) in
+  let db = I.Expert.Dependency.create (I.Var.watch b) in
+  let total : ptr[int] = Ptr.make 0 in
+  let n =
+    I.Expert.Node.create st (fun _ ->
+      U.log "compute";
+      total.* <- Int.add (I.Expert.Dependency.value da) (I.Expert.Dependency.value db);
+      total.*)
+  in
+  I.Expert.Node.add_dependency n da;
+  let o = I.Observer.create (I.Expert.Node.watch n) in
+  I.State.stabilize st;
+  [%expect {|
+    a is now 1
+    compute
+    |}];
+  I.Expert.Node.add_dependency n db;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    compute
+    n = 11
+    |}];
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    a is now 2
+    compute
+    n = 12
+    |}];
+  I.Expert.Node.remove_dependency n da;
+  I.State.stabilize st;
+  I.Var.set a 3;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    compute
+    n = 12
+    |}];
+  I.Expert.Node.make_stale n;
+  I.State.stabilize st;
+  [%expect {| compute |}]
+
+let%expect_test "swap_runner replaces a node's computation in place" =
+  let st = I.State.create () in
+  let a = I.Var.create st 3 in
+  let b = I.Var.create st 4 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let n =
+    I.node st (fun (_ : unit) =>
+      let x = yield_from (I.read wa) () in
+      let y = yield_from (I.read wb) () in
+      Int.add x y)
+  in
+  let after = I.map n (fun x -> Int.add x 1000) in
+  let o = I.Observer.create after in
+  I.State.stabilize st;
+  U.print_obs "after" o;
+  I.Expert.Node.swap_runner
+    n
+    (I.Expert.Node.body_runner n true (fun (_ : unit) =>
+       U.log "new runner";
+       let x = yield_from (I.read wa) () in
+       let y = yield_from (I.read wb) () in
+       Int.mul x y));
+  I.State.stabilize st;
+  U.print_obs "after" o;
+  I.Var.set a 5;
+  I.State.stabilize st;
+  U.print_obs "after" o;
+  [%expect {|
+    after = 1007
+    new runner
+    after = 1012
+    new runner
+    after = 1020
+    |}]
+
+let%expect_test "set_cutoff" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let n = I.map (I.Var.watch a) (fun x -> Int.div x 10) in
+  let m = I.map n (fun x -> U.log "m"; x) in
+  let o = I.Observer.create m in
+  I.State.stabilize st;
+  I.Expert.Node.set_cutoff n I.Cutoff.equal;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.print_obs "m" o;
+  [%expect {|
+    m
+    m = 0
+    |}]

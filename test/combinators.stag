@@ -1,0 +1,104 @@
+module I = Sink.Incr
+module U = Util
+
+let%expect_test "return, map, map2, both" =
+  let st = I.State.create () in
+  let k = I.return st 100 in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let m = I.map2 wa k (fun x y -> Int.add x y) in
+  let p = I.both m wa in
+  let o = I.Observer.create p in
+  let show _ =
+    match I.Observer.value_exn o with
+    | (x, y) -> print_endline (Core.String.concat "" [ Int.to_string x; ","; Int.to_string y ])
+  in
+  I.State.stabilize st;
+  show ();
+  I.Var.set a 2;
+  I.State.stabilize st;
+  show ();
+  [%expect {|
+    101,1
+    102,2
+    |}]
+
+let%expect_test "map errors" =
+  let st = I.State.create () in
+  let a = I.Var.create st 0 in
+  let bad = I.map (I.Var.watch a) (fun x -> Int.div 10 x) in
+  let after = I.map2 bad (I.Var.watch a) (fun x y -> Int.add x y) in
+  let o = I.Observer.create after in
+  I.State.stabilize st;
+  U.print_obs "after" o;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.print_obs "after" o;
+  [%expect {|
+    after = Error
+    after = 7
+    |}]
+
+let%expect_test "bind switches between graphs" =
+  let st = I.State.create () in
+  let which = I.Var.create st true in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 2 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let n =
+    I.bind (I.Var.watch which) (fun w ->
+      U.log "rhs";
+      match w with
+      | true -> I.map wa (fun x -> U.log "left"; Int.mul x 10)
+      | false -> I.map wb (fun x -> U.log "right"; Int.mul x 100))
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    rhs
+    left
+    n = 10
+    |}];
+  I.Var.set a 3;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    left
+    n = 30
+    |}];
+  I.Var.set which false;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    rhs
+    right
+    n = 200
+    |}];
+  (* The left graph is no longer needed. *)
+  I.Var.set a 4;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {| n = 200 |}]
+
+let%expect_test "a node reading a bind" =
+  let st = I.State.create () in
+  let n = I.Var.create st 3 in
+  let wn = I.Var.watch n in
+  let squares = I.bind wn (fun k -> I.return st (Int.mul k k)) in
+  let plus =
+    I.node st (fun (_ : unit) =>
+      let s = yield_from (I.read squares) () in
+      Int.add s 1)
+  in
+  let o = I.Observer.create plus in
+  I.State.stabilize st;
+  U.print_obs "plus" o;
+  I.Var.set n 5;
+  I.State.stabilize st;
+  U.print_obs "plus" o;
+  [%expect {|
+    plus = 10
+    plus = 26
+    |}]

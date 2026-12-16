@@ -1,0 +1,107 @@
+module I = Sink.Incr
+module U = Util
+
+(* A running sum operator: its state (the total so far) lives in its frame
+   across epochs, and each epoch it reads only the latest input. *)
+let%expect_test "a stateful stream operator" =
+  let st = I.State.create () in
+  let input = I.Var.create st 0 in
+  let wi = I.Var.watch input in
+  let running =
+    I.Stream.stateful st (fun (e : I.Stream.emitter[int]) -> fun (_ : unit) =>
+      let loop (total : int) =
+        let x = yield_from (I.read wi) () in
+        let nonrec total = Int.add total x in
+        U.log (Core.String.concat "" [ "saw "; Int.to_string x ]);
+        yield_from (I.Stream.emit e total) ();
+        loop total
+      in
+      loop 0)
+  in
+  let doubled = I.map running (fun x -> Int.mul x 2) in
+  let o = I.Observer.create doubled in
+  I.State.stabilize st;
+  U.print_obs "doubled" o;
+  I.Var.set input 5;
+  I.State.stabilize st;
+  U.print_obs "doubled" o;
+  I.Var.set input 7;
+  I.State.stabilize st;
+  U.print_obs "doubled" o;
+  (* No change in its input: the operator does not run. *)
+  I.State.stabilize st;
+  U.print_obs "doubled" o;
+  [%expect {|
+    saw 0
+    doubled = 0
+    saw 5
+    doubled = 10
+    saw 7
+    doubled = 24
+    doubled = 24
+    |}]
+
+let%expect_test "a stream operator emitting the same value is cut off" =
+  let st = I.State.create () in
+  let input = I.Var.create st 1 in
+  let wi = I.Var.watch input in
+  let max_so_far =
+    I.Stream.stateful_with st (I.Cutoff.equal {Int_ord}) (fun (e : I.Stream.emitter[int]) -> fun (_ : unit) =>
+      let loop (best : int) =
+        let x = yield_from (I.read wi) () in
+        let nonrec best = Core.Int.max best x in
+        yield_from (I.Stream.emit e best) ();
+        loop best
+      in
+      loop Core.Int.min_value)
+  in
+  let dependent = I.map max_so_far (fun x -> U.log "dependent"; x) in
+  let o = I.Observer.create dependent in
+  let set (x : int) =
+    I.Var.set input x;
+    I.State.stabilize st;
+    U.print_obs "max" o
+  in
+  set 3;
+  set 2;
+  set 1;
+  set 10;
+  [%expect {|
+    dependent
+    max = 3
+    max = 3
+    max = 3
+    dependent
+    max = 10
+    |}]
+
+let%expect_test "an exception ends a stream operator" =
+  let st = I.State.create () in
+  let input = I.Var.create st 1 in
+  let wi = I.Var.watch input in
+  let s =
+    I.Stream.stateful st (fun (e : I.Stream.emitter[int]) -> fun (_ : unit) =>
+      let loop (_ : unit) =
+        let x = yield_from (I.read wi) () in
+        (match Int.equal x 0 with
+         | true -> raise (Failure "zero")
+         | false -> ());
+        yield_from (I.Stream.emit e x) ();
+        loop ()
+      in
+      loop ())
+  in
+  let o = I.Observer.create s in
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set input 0;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set input 2;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  [%expect {|
+    s = 1
+    s = Error: zero
+    s = Error: zero
+    |}]
