@@ -81,10 +81,15 @@ module State = struct
 
   type t = ptr[State_data.t]
 
+  (* The only state shared by all graphs: the source of their ids. *)
+  let last_id = Ptr.make 0
+
   let create_with (config : Config.t) : t =
+    last_id.* <- Int.add last_id.* 1;
     Ptr.make
       {
-        State_data.config = config;
+        State_data.id = last_id.*;
+        config = config;
         stabilization = 0;
         started_at = 0;
         verify_epoch = 0;
@@ -349,6 +354,7 @@ let map_with (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> 'b) : t['b] =
   Handle.install
     cell
     (Runners.static_runner
+       cell
        (fun _ -> 1)
        (fun _ -> Handle.meta a)
        (fun cycle ->
@@ -366,10 +372,12 @@ let map2_with
     (a : t['a])
     (b : t['b])
     (f : 'a -> 'b -> 'c) : t['c] =
+  Graph.check_same_state "Incr.map2" (Handle.state a) (Handle.state b);
   let cell = Handle.computed_cell (Handle.state a) cutoff in
   Handle.install
     cell
     (Runners.static_runner
+       cell
        (fun _ -> 2)
        (fun (i : int) ->
           match i with
@@ -658,6 +666,7 @@ module Expert = struct
         Handle.install
           cell
           (Runners.static_runner
+             cell
              (fun _ -> Array.length edges)
              (fun (i : int) -> edges.[i].meta)
              compute)
@@ -677,6 +686,10 @@ module Expert = struct
        way. *)
     let add_dependency (n : t['a]) (d : Dependency.t['b]) =
       let m = Handle.meta n.node in
+      Graph.check_same_state
+        "Incr.Expert.Node.add_dependency"
+        m.*.st
+        (Handle.state d.node);
       (match d.link.*.owner with
        | None -> d.link.*.owner <- Some m
        | Some _ ->

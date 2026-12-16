@@ -1,6 +1,8 @@
 (* Self-adjusting computations whose node bodies are coroutines: see
    DESIGN.md. *)
 
+(* Its constructors are internal (compiler-gaps.md G2 keeps [req]
+   from being abstract). *)
 module Req = Graph.Req
 
 type req = Req.t
@@ -91,13 +93,13 @@ module Observer : sig
   val disallow_future_use : t['a] -> unit
 end
 
-val read : t['a] -> (unit =[Req.t]=> 'a)[_ : Copy]
-val read_result : t['a] -> (unit =[Req.t]=> Value.t['a])[_ : Copy]
+val read : t['a] -> (unit =[req]=> 'a)[_ : Copy]
+val read_result : t['a] -> (unit =[req]=> Value.t['a])[_ : Copy]
 
 (* Applies the function to the value in place, before the body's next
    suspension: the value is lent for the call only, read-only. *)
-val read_with : t['a] -> ('a @ local read_only -> 'b) -> (unit =[Req.t]=> 'b)[_ : Copy]
-val checkpoint : unit -> (unit =[Req.t]=> unit)[_ : Copy]
+val read_with : t['a] -> ('a @ local read_only -> 'b) -> (unit =[req]=> 'b)[_ : Copy]
+val checkpoint : unit -> (unit =[req]=> unit)[_ : Copy]
 
 module Node_options : sig
   type t['a] = {cutoff : Cutoff.t['a]; checkpoint : bool}
@@ -106,14 +108,14 @@ module Node_options : sig
 end
 
 val node_with
-  :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+  :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
   -> State.t
   -> Node_options.t['a]
   -> C.t
   -> t['a]
 
 val node
-  :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+  :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
   -> State.t
   -> C.t
   -> t['a]
@@ -159,17 +161,17 @@ module Signal : sig
 
   (* Ends the operator's epoch, with this output. Raises outside the
      operator the emitter was given to. *)
-  val emit : emitter['a] -> 'a -> (unit =[Req.t]=> unit)[_ : Copy]
+  val emit : emitter['a] -> 'a -> (unit =[req]=> unit)[_ : Copy]
 
   val scan_with
-    :  {F : Free with type t = (unit =[Req.t]=> never)['k]}
+    :  {F : Free with type t = (unit =[req]=> never)['k]}
     -> State.t
     -> Cutoff.t['d]
     -> (emitter['d] -> F.t)
     -> Handle.t['d]
 
   val scan
-    :  {F : Free with type t = (unit =[Req.t]=> never)['k]}
+    :  {F : Free with type t = (unit =[req]=> never)['k]}
     -> State.t
     -> (emitter['d] -> F.t)
     -> Handle.t['d]
@@ -179,14 +181,14 @@ module Expert : sig
   (* Nodes whose bodies may have effects: checkpointed only at explicit
      [checkpoint ()]s, unless [Node_options.checkpoint]. *)
   val node_with
-    :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
     -> State.t
     -> Node_options.t['a]
     -> C.t
     -> Handle.t['a]
 
   val node
-    :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
     -> State.t
     -> C.t
     -> Handle.t['a]
@@ -224,7 +226,7 @@ module Expert : sig
     type t['a]
 
     val create
-      :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+      :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
       -> State.t
       -> Node_options.t['a]
       -> C.t
@@ -235,7 +237,7 @@ module Expert : sig
     (* From the next stabilization; the old body's frame and checkpoints are
        freed. *)
     val replace_body
-      :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+      :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
       -> t['a]
       -> C.t
       -> unit

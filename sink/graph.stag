@@ -64,6 +64,10 @@ module type RUNNER = sig
   val rewinds : bool
   val start : ptr[k] @ local -> int -> Start.t
   val step : ptr[k] @ local -> Run.t
+
+  (* Ends the computation, which asked for something it can't have, with
+     the error. *)
+  val fail : ptr[k] @ local -> exn -> Run.t
   (* Whether the snapshot was kept. *)
   val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> bool
 
@@ -259,6 +263,8 @@ end
 
 module State_data = struct
   type t = {
+    (* Unique among states: edges only join nodes of the same state. *)
+    id : int;
     config : Config.t;
     stabilization : int;
     (* Logical time: [next_stamp] orders changes, recomputations and
@@ -422,3 +428,14 @@ module Violation = struct
     | Pending_when_settled -> "changes pending, though settled"
     | Observers i -> node "observer lists and counts disagree" i
 end
+
+(* Raises unless [a] and [b] are the same state. *)
+let check_same_state
+    (what : string)
+    (a : ptr[State_data.t])
+    (b : ptr[State_data.t]) =
+  match Int.equal a.*.id b.*.id with
+  | true -> ()
+  | false ->
+    raise
+      (Failure (Core.String.concat "" [what; ": nodes of different states"]))

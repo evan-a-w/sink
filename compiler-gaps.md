@@ -367,3 +367,17 @@ module"), and `let module U = struct end in let module B = Make (U) in`
 fails with `Unbound module U`. So `Make (struct end)` can brand a graph per
 written application, but can't make a graph per run-time call (e.g. one
 per seed of a randomised test).
+
+## G2. Sealed type in an implicit's constraint, passed on to a function with an interface
+
+**Open** (compiler, at 2c755cc5; a remaining case of G). G's repro works,
+but when the function taking `{C : Copy with type t = (unit =[req]=> 'a)['k]}`
+(with `type req` abstract in its `.stagi`, `= Req.t` in the `.stag`) passes
+`{C}` on to a function of another unit that has a `.stagi` and expects
+`(unit =[Req.t]=> 'a)['k]`, the caller's instance is seen with the sealed
+type: `Error: This expression has type P.Eng.req but an expression was
+expected of type P.Areq.Req.t` (at the `Bdrv.run {C} c` call in `eng.stag`).
+Without `bdrv.stagi` it compiles. Repro: `/tmp/gapG2` (`areq.stag` defines
+`Req`; `bdrv.stag(i)` resumes the frame; `eng.stag(i)` seals `req` and
+calls `Bdrv.run`). This is what keeps `Incr.req` from being abstract
+(`Incr.node` passes its body to `Runners.value_runner`).

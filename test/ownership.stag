@@ -1,0 +1,123 @@
+module I = Sink.Incr
+
+module U = Util
+
+let attempt (what : string) (f : unit -> unit) =
+  match f () with
+  | () -> U.log (Core.String.concat "" [what; ": ok"])
+  | exception Failure s -> U.log (Core.String.concat "" [what; ": "; s])
+
+(* A node of [b] reading [x], a node of [a]. *)
+let reader (b : I.State.t) (x : I.t[int]) : I.t[int] =
+  I.node b (fun (_ : unit) => let v = yield_from (I.read x) () in Int.add v 1)
+
+let%expect_test "nodes of two states share ids, not edges" =
+  let a = I.State.create () in
+  let b = I.State.create () in
+  let va = I.Var.create a 1 in
+  let vb = I.Var.create b 100 in
+  print_endline
+    (Core.String.concat
+       " "
+       [
+         "ids:";
+         Int.to_string (I.id (I.Var.watch va));
+         Int.to_string (I.id (I.Var.watch vb));
+       ]);
+  (* [va] clean in [a] (stabilized), then out of date (set). *)
+  let oa = I.Observer.create (I.Var.watch va) in
+  I.State.stabilize a;
+  let r = reader b (I.Var.watch va) in
+  let o = I.Observer.create r in
+  I.State.stabilize b;
+  U.print_obs "reading a clean node of another state" o;
+  I.Var.set va 2;
+  I.State.stabilize b;
+  U.print_obs "reading a stale node of another state" o;
+  I.State.stabilize a;
+  U.print_obs "a's own observer" oa;
+  U.check_invariants a;
+  U.check_invariants b;
+  [%expect {|
+    ids: 0 0
+    reading a clean node of another state = Error: Incr: a read outside a computation of a node of its state
+    reading a stale node of another state = Error: Incr: a read outside a computation of a node of its state
+    a's own observer = 2
+    |}]
+
+let%expect_test "combinators reject nodes of other states" =
+  let a = I.State.create () in
+  let b = I.State.create () in
+  let xa = I.Var.watch (I.Var.create a 1) in
+  let xb = I.Var.watch (I.Var.create b 2) in
+  attempt "map2" (fun _ -> let _ = I.map2 xa xb (fun x y -> Int.add x y) in ());
+  attempt "both" (fun _ -> let _ = I.both xb xa in ());
+  attempt
+    "add_dependency"
+    (fun _ ->
+       let n = I.Expert.Node.create a (fun _ -> 0) in
+       I.Expert.Node.add_dependency n (I.Expert.Dependency.create xb));
+  attempt
+    "map2, same state"
+    (fun _ -> let _ = I.map2 xa xa (fun x y -> Int.add x y) in ());
+  [%expect {|
+    map2: Incr.map2: nodes of different states
+    both: Incr.map2: nodes of different states
+    add_dependency: Incr.Expert.Node.add_dependency: nodes of different states
+    map2, same state: ok
+    |}]
+
+let%expect_test "a bind whose right-hand side is of another state" =
+  let a = I.State.create () in
+  let b = I.State.create () in
+  let pick = I.Var.create a false in
+  let here = I.return a 1 in
+  let there = I.return b 2 in
+  let r =
+    I.bind
+      (I.Var.watch pick)
+      (fun p ->
+         match p with
+         | true -> there
+         | false -> here)
+  in
+  let o = I.Observer.create r in
+  I.State.stabilize a;
+  U.print_obs "rhs of its state" o;
+  I.Var.set pick true;
+  I.State.stabilize a;
+  U.print_obs "rhs of another state" o;
+  U.check_invariants a;
+  I.Var.set pick false;
+  I.State.stabilize a;
+  U.print_obs "back" o;
+  U.check_invariants a;
+  [%expect {|
+    rhs of its state = 1
+    rhs of another state = Error: Incr: a read of a node of another state
+    back = 1
+    |}]
+
+let%expect_test "a read outside any computation" =
+  let st = I.State.create () in
+  let x = I.Var.watch (I.Var.create st 1) in
+  let _ = I.Observer.create x in
+  I.State.stabilize st;
+  let p = Ptr.make (I.read x) in
+  attempt
+    "resuming a read by hand"
+    (fun _ ->
+       match resume p () with
+       | Yield _ -> U.log "suspended"
+       | Return v -> U.log (Int.to_string v));
+  let q = Ptr.make (I.read_result x) in
+  attempt
+    "read_result by hand"
+    (fun _ ->
+       match resume q () with
+       | Yield _ -> U.log "suspended"
+       | Return _ -> U.log "returned");
+  [%expect {|
+    resuming a read by hand: Incr: a read outside a computation of a node of its state
+    read_result by hand: Incr: a read outside a computation of a node of its state
+    |}]

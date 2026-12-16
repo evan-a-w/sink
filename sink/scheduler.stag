@@ -152,7 +152,8 @@ let classify (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) : Read.t =
    is on one with the reader, or still waits on it. *)
 let answer (d : ptr[Node_meta.t]) : Answer.t =
   match d.*.st.*.current with
-  | None -> Answer.Ready
+  | None ->
+    raise (Failure "Incr: a read outside a computation of a node of its state")
   | Some m ->
     let cycle =
       match same_cycle m d with
@@ -1058,7 +1059,8 @@ let wants_checkpoint (m : ptr[Node_meta.t]) =
    when the node is due a checkpoint, so that the scheduler can take it. *)
 let try_read_now (d : ptr[Node_meta.t]) : bool =
   match d.*.st.*.current with
-  | None -> raise (Failure "Incr: a read outside a node's computation")
+  | None ->
+    raise (Failure "Incr: a read outside a computation of a node of its state")
   | Some m ->
     settle_read m d;
     match is_clean d with
@@ -1350,6 +1352,15 @@ let run_step (m : ptr[Node_meta.t]) =
   st.*.current <- Some m;
   let r = R.step &R.co in
   st.*.current <- None;
+  let nonrec r =
+    match r with
+    | Run.Need d ->
+      (match Int.equal d.*.st.*.id st.*.id with
+       | true -> r
+       | false ->
+         R.fail &R.co (Failure "Incr: a read of a node of another state"))
+    | Run.Checkpoint | Run.Done _ -> r
+  in
   match r with
   | Run.Need d -> handle_need m d true
   | Run.Checkpoint -> snapshot m None

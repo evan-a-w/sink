@@ -267,6 +267,12 @@ opaque to the library.
   (`test/review3_perf.stag`, flower). The fix is to skip known components
   through lists of their outgoing edges, maintained across commits and
   merges (small into large).
+- Stabilizing a state from within a node's body of another state, whose
+  bodies then read nodes of the first, isn't detected: the fast path of such
+  a read trusts the first state's running computation (the outer body),
+  recording the read for it. Detecting it needs to know which body runs
+  innermost, i.e. state shared by all graphs (or a reader token threaded
+  through reads, which changes the frame type of every body).
 - The frees of a frame that ran to its end don't reach its captured values
   (`compiler-gaps.md` I): each run of a body capturing a value with a
   non-trivial `Copy.free` leaks a copy of it.
@@ -397,6 +403,27 @@ without checkpointing.
     `is_necessary`. Nodes made by a `bind`'s right-hand side are dropped when
     the bind stops reading them, through ordinary necessity tracking. There's
     no separate scope invalidation.
+16. **Graph ownership is checked at run time, not branded by types.**
+    incr.md makes `Incr.Make ()` generative, so nodes of different graphs
+    have different types. Stag has no generative functors, and functor
+    applications are expanded at compile time, so a graph per run-time call
+    (one per seed of a randomised test) can't be a functor application
+    (`compiler-gaps.md` K). Instead `State.t` stays first class, each state
+    has a unique id (from the only state shared by all graphs, a counter),
+    and every way of joining two nodes checks it: `map2`/`both` and
+    `Expert.Node.add_dependency` raise at once ("nodes of different
+    states"); a body's read of another state's node, or a bind's right-hand
+    side from another state, ends that computation with the error "a read
+    of a node of another state" (the scheduler checks each `Need`, the one
+    place reads reach it), and the fast path of a read (no suspension) only
+    trusts a node's own state's running computation, raising "a read outside
+    a computation of a node of its state" when there is none — also for a
+    read frame resumed by hand (`test/ownership.stag`). Branding with a
+    generative `Make ()` (zero run-time cost, mixed graphs a type error) is
+    future work, once Stag has generative functors.
+17. **`Req`'s constructors are visible** in `incr.stagi`: making `req`
+    abstract needs `compiler-gaps.md` G2 fixed. Nothing outside the library
+    can usefully yield one: the scheduler checks what it is asked for.
 
 ## Out of scope (future)
 

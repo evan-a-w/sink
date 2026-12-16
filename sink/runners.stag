@@ -99,6 +99,9 @@ let value_runner
               | exception e ->
                 Run.Done (Handle.set_cache cell (Node_value.Error e))
 
+            let fail (_ : ptr[C.t] @ local) (e : exn) : Run.t =
+              Run.Done (Handle.set_cache cell (Node_value.Error e))
+
             let snapshot
                 (p : ptr[C.t] @ local)
                 (index : int)
@@ -151,6 +154,7 @@ module Static = struct
 end
 
 let static_runner
+    (cell : ptr[Node_cell.t['b]])
     (count : unit -> int)
     (dep : int -> ptr[Node_meta.t])
     (compute : bool -> bool) : (module RUNNER) =
@@ -176,6 +180,9 @@ let static_runner
                 p.*.stage <- Int.add stage 1;
                 Run.Need (dep stage)
               | false -> Run.Done (compute p.*.cycle)
+
+            let fail (_ : ptr[Static.t] @ local) (e : exn) : Run.t =
+              Run.Done (Handle.set_cache cell (Node_value.Error e))
 
             let snapshot
                 (_ : ptr[Static.t] @ local)
@@ -301,6 +308,9 @@ let bind_runner
                   | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
                   | false -> Run.Done (Handle.set_cache cell r.cell.*.cache)
 
+            let fail (_ : ptr[k] @ local) (e : exn) : Run.t =
+              Run.Done (Handle.set_cache cell (Node_value.Error e))
+
             let snapshot
                 (_ : ptr[k] @ local)
                 (_ : int)
@@ -374,6 +384,9 @@ let scan_runner
                   | Answer.Ready ->
                     waiting <- None;
                     resume_body p
+
+            let fail (_ : ptr[k] @ local) (e : exn) : Run.t =
+              ended_with (Node_value.Error e)
 
             let snapshot
                 (_ : ptr[k] @ local)

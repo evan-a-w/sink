@@ -14,7 +14,8 @@ val value_runner
 (* A node reading [count ()] dependencies ([dep i]) in order, then storing
    [compute cycle], where [cycle] says whether one was a cycle. *)
 val static_runner
-  :  (unit -> int)
+  :  ptr[Graph.Node_cell.t['b]]
+  -> (unit -> int)
   -> (int -> ptr[Graph.Node_meta.t])
   -> (bool -> bool)
   -> (module Graph.RUNNER)
