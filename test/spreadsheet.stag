@@ -1,4 +1,5 @@
 module I = Sink.Incr
+
 module U = Util
 
 (* A1, B1 inputs; C1 = A1 + B1; D1 = C1 * 2; E1 = A1 * 10. Bodies log when
@@ -10,21 +11,23 @@ let%expect_test "formulas recompute only what changed" =
   let wa = I.Var.watch a1 in
   let wb = I.Var.watch b1 in
   let c1 =
-    I.node st (fun (_ : unit) =>
-      U.log "C1";
-      let a = yield_from (I.read wa) () in
-      let b = yield_from (I.read wb) () in
-      Int.add a b)
+    I.node
+      st
+      (fun (_ : unit) =>
+         U.log "C1";
+         let a = yield_from (I.read wa) () in
+         let b = yield_from (I.read wb) () in
+         Int.add a b)
   in
   let d1 =
-    I.node st (fun (_ : unit) =>
-      U.log "D1";
-      Int.mul (yield_from (I.read c1) ()) 2)
+    I.node
+      st
+      (fun (_ : unit) => U.log "D1"; Int.mul (yield_from (I.read c1) ()) 2)
   in
   let e1 =
-    I.node st (fun (_ : unit) =>
-      U.log "E1";
-      Int.mul (yield_from (I.read wa) ()) 10)
+    I.node
+      st
+      (fun (_ : unit) => U.log "E1"; Int.mul (yield_from (I.read wa) ()) 10)
   in
   let od = I.Observer.create d1 in
   let oe = I.Observer.create e1 in
@@ -84,16 +87,16 @@ let%expect_test "cutoff stops propagation" =
   let parity =
     I.node_with
       st
-      { (I.Node_options.default ()) with cutoff = I.Cutoff.equal }
-      (fun (_ : unit) =>
-        U.log "parity";
-        Int.rem (yield_from (I.read wa) ()) 2)
+      {(I.Node_options.default ()) with cutoff = I.Cutoff.equal}
+      (fun (_ : unit) => U.log "parity"; Int.rem (yield_from (I.read wa) ()) 2)
   in
   let label =
-    I.node st (fun (_ : unit) =>
-      U.log "label";
-      let p = yield_from (I.read parity) () in
-      Int.add 1000 p)
+    I.node
+      st
+      (fun (_ : unit) =>
+         U.log "label";
+         let p = yield_from (I.read parity) () in
+         Int.add 1000 p)
   in
   let o = I.Observer.create label in
   I.State.stabilize st;

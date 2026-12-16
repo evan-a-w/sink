@@ -1,125 +1,137 @@
 module Node_meta = Graph.Node_meta
+
 module Node_cell = Graph.Node_cell
+
 module Node_value = Graph.Node_value
+
 module Req = Graph.Req
+
 module Run = Graph.Run
+
 module Start = Graph.Start
+
 module Pending = Graph.Pending
+
 module type RUNNER = Graph.RUNNER
+
 module Answer = Graph.Answer
 
 module Snap = struct
-  type t['k] =
-    { index : int
-    ; pending : option[ptr[Node_meta.t]]
-    ; frame : box['k]
-    }
+  type t['k] = {
+    index : int;
+    pending : option[ptr[Node_meta.t]];
+    frame : box['k];
+  }
 end
 
 (* The runner of a node whose body is a coroutine returning its value: each
    recomputation restarts the body from a copy of its initial frame, or from
    a checkpoint. *)
 let value_runner
-  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
-  (cell : ptr[Node_cell.t['a]])
-  (adaptive : bool)
-  (body : C.t)
-  : (module RUNNER)
-  =
+    {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    (cell : ptr[Node_cell.t['a]])
+    (adaptive : bool)
+    (body : C.t) : (module RUNNER) =
   (module struct
-    type k = C.t
+            type k = C.t
 
-    let mut co = C.copy body
-    let frame_bytes = Handle.size_behind (&co)
-    let nonrec adaptive = adaptive
-    let snaps : array[Snap.t[C.t]] = [| |]
+            let mut co = C.copy body
+            let frame_bytes = Handle.size_behind &co
+            let nonrec adaptive = adaptive
+            let snaps : array[Snap.t[C.t]] = [||]
 
-    let drop_from (n : int) =
-      let loop _ =
-        match Int.gt (Array.length snaps) n with
-        | false -> ()
-        | true ->
-          (match Array.pop snaps with
-           | Some s -> C.free s.frame.*
-           | None -> ());
-          loop ()
-      in
-      loop ()
+            let drop_from (n : int) =
+              let loop _ =
+                match Int.gt (Array.length snaps) n with
+                | false -> ()
+                | true ->
+                  (match Array.pop snaps with
+                   | Some s -> C.free s.frame.*
+                   | None -> ());
+                  loop ()
+              in
+              loop ()
 
-    let latest_at_most (k : int) : int =
-      let loop i =
-        match Int.lt i 0 with
-        | true -> -1
-        | false ->
-          (match Int.le snaps.[i].index k with
-           | true -> i
-           | false -> loop (Int.sub i 1))
-      in
-      loop (Int.sub (Array.length snaps) 1)
+            let latest_at_most (k : int) : int =
+              let loop i =
+                match Int.lt i 0 with
+                | true -> -1
+                | false ->
+                  match Int.le snaps.[i].index k with
+                  | true -> i
+                  | false -> loop (Int.sub i 1)
+              in
+              loop (Int.sub (Array.length snaps) 1)
 
-    let start (p : ptr[C.t] @ local) (k : int) : Start.t =
-      match latest_at_most k with
-      | -1 ->
-        drop_from 0;
-        C.free p.*;
-        p.* <- C.copy body;
-        Start.Fresh
-      | i ->
-        drop_from (Int.add i 1);
-        let s = snaps.[i] in
-        C.free p.*;
-        p.* <- C.copy s.frame.*;
-        Start.Restored (s.index, s.pending)
+            let start (p : ptr[C.t] @ local) (k : int) : Start.t =
+              match latest_at_most k with
+              | -1 ->
+                drop_from 0;
+                C.free p.*;
+                p.* <- C.copy body;
+                Start.Fresh
+              | i ->
+                drop_from (Int.add i 1);
+                let s = snaps.[i] in
+                C.free p.*;
+                p.* <- C.copy s.frame.*;
+                Start.Restored (s.index, s.pending)
 
-    let step (p : ptr[C.t] @ local) : Run.t =
-      match resume p () with
-      | Yield (Req.Need m) -> Run.Need m
-      | Yield Req.Checkpoint -> Run.Checkpoint
-      | Yield (Req.Emit_changed _) ->
-        Run.Done
-          (Handle.set_cache cell
-             (Node_value.Error (Failure "Incr: emit outside a stream node")))
-      | Return v -> Run.Done (Handle.set_cache cell (Node_value.Value v))
-      | exception Graph.Cycle_error -> Run.Done (Handle.set_cache cell Node_value.Cycle)
-      | exception e -> Run.Done (Handle.set_cache cell (Node_value.Error e))
+            let step (p : ptr[C.t] @ local) : Run.t =
+              match resume p () with
+              | Yield (Req.Need m) -> Run.Need m
+              | Yield Req.Checkpoint -> Run.Checkpoint
+              | Yield (Req.Emit_changed _) ->
+                Run.Done
+                  (Handle.set_cache
+                     cell
+                     (Node_value.Error (Failure
+                        "Incr: emit outside a stream node")))
+              | Return v ->
+                Run.Done (Handle.set_cache cell (Node_value.Value v))
+              | exception Graph.Cycle_error ->
+                Run.Done (Handle.set_cache cell Node_value.Cycle)
+              | exception e ->
+                Run.Done (Handle.set_cache cell (Node_value.Error e))
 
-    let snapshot
-      (p : ptr[C.t] @ local)
-      (index : int)
-      (pending : option[ptr[Node_meta.t]])
-      (max : int)
-      =
-      match Int.le max 0 with
-      | true -> ()
-      | false ->
-        (match Int.ge (Array.length snaps) max with
-         | true ->
-           C.free snaps.[0].frame.*;
-           let n = Array.length snaps in
-           let loop i =
-             match Int.lt i (Int.sub n 1) with
-             | true ->
-               snaps.[i] <- snaps.[Int.add i 1];
-               loop (Int.add i 1)
-             | false -> ()
-           in
-           loop 0;
-           let _ = Array.pop snaps in
-           ()
-         | false -> ());
-        Array.push snaps { Snap.index = index; pending = pending; frame = Box.make (C.copy p.*) }
-
-  end : RUNNER)
+            let snapshot
+                (p : ptr[C.t] @ local)
+                (index : int)
+                (pending : option[ptr[Node_meta.t]])
+                (max : int) =
+              match Int.le max 0 with
+              | true -> ()
+              | false ->
+                (match Int.ge (Array.length snaps) max with
+                 | true ->
+                   C.free snaps.[0].frame.*;
+                   let n = Array.length snaps in
+                   let loop i =
+                     match Int.lt i (Int.sub n 1) with
+                     | true ->
+                       snaps.[i] <- snaps.[Int.add i 1];
+                       loop (Int.add i 1)
+                     | false -> ()
+                   in
+                   loop 0;
+                   let _ = Array.pop snaps in
+                   ()
+                 | false -> ());
+                Array.push
+                  snaps
+                  {
+                    Snap.index = index;
+                    pending = pending;
+                    frame = Box.make (C.copy p.*);
+                  }
+          end : RUNNER)
 
 (* The Handle.state of a runner with a fixed sequence of dependencies: how many it
    has asked for, and whether one was found to be a cycle. *)
 module Static = struct
-  type t =
-    { stage : int
-    ; cycle : bool
-    }
+  type t = {stage : int; cycle : bool}
 
-  let initial : t = { stage = 0; cycle = false }
+  let initial : t = {stage = 0; cycle = false}
 
   (* After asking for a dependency, notes the scheduler's answer. *)
   let note (p : ptr[t] @ local) (st : ptr[Graph.State_data.t]) =
@@ -129,35 +141,38 @@ module Static = struct
 end
 
 let static_runner
-  (count : unit -> int)
-  (dep : int -> ptr[Node_meta.t])
-  (compute : bool -> bool)
-  : (module RUNNER)
-  =
+    (count : unit -> int)
+    (dep : int -> ptr[Node_meta.t])
+    (compute : bool -> bool) : (module RUNNER) =
   (module struct
-    type k = Static.t
+            type k = Static.t
 
-    let mut co = Static.initial
-    let frame_bytes = 0
-    let adaptive = false
+            let mut co = Static.initial
+            let frame_bytes = 0
+            let adaptive = false
 
-    let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
-      p.* <- Static.initial;
-      Start.Fresh
+            let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
+              p.* <- Static.initial;
+              Start.Fresh
 
-    let step (p : ptr[Static.t] @ local) : Run.t =
-      let stage = p.*.stage in
-      (match Int.gt stage 0 with
-       | true -> Static.note p (dep (Int.sub stage 1)).*.st
-       | false -> ());
-      match Int.lt stage (count ()) with
-      | true ->
-        p.*.stage <- Int.add stage 1;
-        Run.Need (dep stage)
-      | false -> Run.Done (compute p.*.cycle)
+            let step (p : ptr[Static.t] @ local) : Run.t =
+              let stage = p.*.stage in
+              (match Int.gt stage 0 with
+               | true -> Static.note p (dep (Int.sub stage 1)).*.st
+               | false -> ());
+              match Int.lt stage (count ()) with
+              | true ->
+                p.*.stage <- Int.add stage 1;
+                Run.Need (dep stage)
+              | false -> Run.Done (compute p.*.cycle)
 
-    let snapshot (_ : ptr[Static.t] @ local) (_ : int) (_ : option[ptr[Node_meta.t]]) (_ : int) = ()
-  end : RUNNER)
+            let snapshot
+                (_ : ptr[Static.t] @ local)
+                (_ : int)
+                (_ : option[ptr[Node_meta.t]])
+                (_ : int) =
+              ()
+          end : RUNNER)
 
 let lift_value (f : unit -> 'b) : Node_value.t['b] =
   match f () with
@@ -171,96 +186,107 @@ let cell_rhs (f : unit -> 'r) : result['r, Node_value.t['b]] =
   | exception Graph.Cycle_error -> Error Node_value.Cycle
   | exception e -> Error (Node_value.Error e)
 
-
 (* [f]'s result is read as a dynamic dependency, so the nodes of the result
    of an earlier [f] are no longer needed once it changes. *)
-let bind_runner (cell : ptr[Node_cell.t['b]]) (a : Handle.t['a]) (f : 'a -> Handle.t['b])
-  : (module RUNNER)
-  =
+let bind_runner
+    (cell : ptr[Node_cell.t['b]])
+    (a : Handle.t['a])
+    (f : 'a -> Handle.t['b]) : (module RUNNER) =
   let mut rhs : option[Handle.t['b]] = None in
   (module struct
-      type k = Static.t
+            type k = Static.t
 
-      let mut co = Static.initial
-      let frame_bytes = 0
-      let adaptive = false
+            let mut co = Static.initial
+            let frame_bytes = 0
+            let adaptive = false
 
-      (* Unless its left-hand side changed, the right-hand side is kept, and
-         only re-read. *)
-      let start (p : ptr[Static.t] @ local) (k : int) : Start.t =
-        match rhs with
-        | Some r ->
-          (match Int.ge k 1 with
-           | true ->
-             p.* <- { Static.stage = 2; cycle = false };
-             Start.Restored (1, Some (Handle.meta r))
-           | false ->
-             p.* <- Static.initial;
-             Start.Fresh)
-        | None ->
-          p.* <- Static.initial;
-          Start.Fresh
+            (* Unless its left-hand side changed, the right-hand side is kept, and
+               only re-read. *)
+            let start (p : ptr[Static.t] @ local) (k : int) : Start.t =
+              match rhs with
+              | Some r ->
+                (match Int.ge k 1 with
+                 | true ->
+                   p.* <- {Static.stage = 2; cycle = false};
+                   Start.Restored (1, Some (Handle.meta r))
+                 | false ->
+                   p.* <- Static.initial;
+                   Start.Fresh)
+              | None ->
+                p.* <- Static.initial;
+                Start.Fresh
 
-      let step (p : ptr[Static.t] @ local) : Run.t =
-        match p.*.stage with
-        | 0 ->
-          p.*.stage <- 1;
-          Run.Need (Handle.meta a)
-        | 1 ->
-          Static.note p (Handle.state a);
-          (match p.*.cycle with
-           | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
-           | false ->
-             (match cell_rhs (fun _ -> f (Handle.cache_exn a.cell)) with
-              | Ok r ->
-                rhs <- Some r;
-                p.*.stage <- 2;
-                Run.Need (Handle.meta r)
-              | Error v -> Run.Done (Handle.set_cache cell v)))
-        | _ ->
-          (match rhs with
-           | None -> Run.Done (Handle.set_cache cell (Node_value.Error (Failure "Incr.bind")))
-           | Some r ->
-             Static.note p (Handle.state a);
-             (match p.*.cycle with
-              | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
-              | false -> Run.Done (Handle.set_cache cell r.cell.*.cache)))
+            let step (p : ptr[Static.t] @ local) : Run.t =
+              match p.*.stage with
+              | 0 ->
+                p.*.stage <- 1;
+                Run.Need (Handle.meta a)
+              | 1 ->
+                (Static.note p (Handle.state a);
+                 match p.*.cycle with
+                 | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
+                 | false ->
+                   match cell_rhs (fun _ -> f (Handle.cache_exn a.cell)) with
+                   | Ok r ->
+                     rhs <- Some r;
+                     p.*.stage <- 2;
+                     Run.Need (Handle.meta r)
+                   | Error v -> Run.Done (Handle.set_cache cell v))
+              | _ ->
+                match rhs with
+                | None ->
+                  Run.Done
+                    (Handle.set_cache
+                       cell
+                       (Node_value.Error (Failure "Incr.bind")))
+                | Some r ->
+                  Static.note p (Handle.state a);
+                  match p.*.cycle with
+                  | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
+                  | false -> Run.Done (Handle.set_cache cell r.cell.*.cache)
 
-      let snapshot (_ : ptr[Static.t] @ local) (_ : int) (_ : option[ptr[Node_meta.t]]) (_ : int) = ()
-  end : RUNNER)
-
+            let snapshot
+                (_ : ptr[Static.t] @ local)
+                (_ : int)
+                (_ : option[ptr[Node_meta.t]])
+                (_ : int) =
+              ()
+          end : RUNNER)
 
 let stream_runner
-  {F : Free with type t = (unit =[Req.t]=> never)['k]}
-  (cell : ptr[Node_cell.t['d]])
-  (body : F.t)
-  : (module RUNNER)
-  =
+    {F : Free with type t = (unit =[Req.t]=> never)['k]}
+    (cell : ptr[Node_cell.t['d]])
+    (body : F.t) : (module RUNNER) =
   (module struct
-    type k = F.t
+            type k = F.t
 
-    let mut co = body
-    let frame_bytes = Handle.size_behind (&co)
-    let adaptive = false
-    let mut ended = false
-    let start (_ : ptr[k] @ local) (_ : int) : Start.t = Start.Fresh
+            let mut co = body
+            let frame_bytes = Handle.size_behind &co
+            let adaptive = false
+            let mut ended = false
+            let start (_ : ptr[k] @ local) (_ : int) : Start.t = Start.Fresh
 
-    let ended_with (v : Node_value.t['d]) : Run.t =
-      ended <- true;
-      Run.Done (Handle.set_cache cell v)
+            let ended_with (v : Node_value.t['d]) : Run.t =
+              ended <- true;
+              Run.Done (Handle.set_cache cell v)
 
-    (* Once ended, the operator keeps its last output (its error). *)
-    let step (p : ptr[k] @ local) : Run.t =
-      match ended with
-      | true -> Run.Done false
-      | false ->
-        (match resume p () with
-         | Yield (Req.Need m) -> Run.Need m
-         | Yield Req.Checkpoint -> Run.Checkpoint
-         | Yield (Req.Emit_changed changed) -> Run.Done changed
-         | Return v -> absurd v
-         | exception Graph.Cycle_error -> ended_with Node_value.Cycle
-         | exception e -> ended_with (Node_value.Error e))
+            (* Once ended, the operator keeps its last output (its error). *)
+            let step (p : ptr[k] @ local) : Run.t =
+              match ended with
+              | true -> Run.Done false
+              | false ->
+                match resume p () with
+                | Yield (Req.Need m) -> Run.Need m
+                | Yield Req.Checkpoint -> Run.Checkpoint
+                | Yield (Req.Emit_changed changed) -> Run.Done changed
+                | Return v -> absurd v
+                | exception Graph.Cycle_error -> ended_with Node_value.Cycle
+                | exception e -> ended_with (Node_value.Error e)
 
-    let snapshot (_ : ptr[k] @ local) (_ : int) (_ : Pending.t) (_ : int) = ()
-  end : RUNNER)
+            let snapshot
+                (_ : ptr[k] @ local)
+                (_ : int)
+                (_ : Pending.t)
+                (_ : int) =
+              ()
+          end : RUNNER)

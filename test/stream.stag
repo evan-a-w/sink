@@ -1,4 +1,5 @@
 module I = Sink.Incr
+
 module U = Util
 
 (* A running sum operator: its state (the total so far) lives in its frame
@@ -8,15 +9,18 @@ let%expect_test "a stateful stream operator" =
   let input = I.Var.create st 0 in
   let wi = I.Var.watch input in
   let running =
-    I.Stream.stateful st (fun (e : I.Stream.emitter[int]) -> fun (_ : unit) =>
-      let loop (total : int) =
-        let x = yield_from (I.read wi) () in
-        let nonrec total = Int.add total x in
-        U.log (Core.String.concat "" [ "saw "; Int.to_string x ]);
-        yield_from (I.Stream.emit e total) ();
-        loop total
-      in
-      loop 0)
+    I.Stream.stateful
+      st
+      (fun (e : I.Stream.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (total : int) =
+             let x = yield_from (I.read wi) () in
+             let nonrec total = Int.add total x in
+             U.log (Core.String.concat "" ["saw "; Int.to_string x]);
+             yield_from (I.Stream.emit e total) ();
+             loop total
+           in
+           loop 0)
   in
   let doubled = I.map running (fun x -> Int.mul x 2) in
   let o = I.Observer.create doubled in
@@ -46,14 +50,18 @@ let%expect_test "a stream operator emitting the same value is cut off" =
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let max_so_far =
-    I.Stream.stateful_with st (I.Cutoff.equal {Int_ord}) (fun (e : I.Stream.emitter[int]) -> fun (_ : unit) =>
-      let loop (best : int) =
-        let x = yield_from (I.read wi) () in
-        let nonrec best = Core.Int.max best x in
-        yield_from (I.Stream.emit e best) ();
-        loop best
-      in
-      loop Core.Int.min_value)
+    I.Stream.stateful_with
+      st
+      (I.Cutoff.equal {Int_ord})
+      (fun (e : I.Stream.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (best : int) =
+             let x = yield_from (I.read wi) () in
+             let nonrec best = Core.Int.max best x in
+             yield_from (I.Stream.emit e best) ();
+             loop best
+           in
+           loop Core.Int.min_value)
   in
   let dependent = I.map max_so_far (fun x -> U.log "dependent"; x) in
   let o = I.Observer.create dependent in
@@ -80,16 +88,19 @@ let%expect_test "an exception ends a stream operator" =
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let s =
-    I.Stream.stateful st (fun (e : I.Stream.emitter[int]) -> fun (_ : unit) =>
-      let loop (_ : unit) =
-        let x = yield_from (I.read wi) () in
-        (match Int.equal x 0 with
-         | true -> raise (Failure "zero")
-         | false -> ());
-        yield_from (I.Stream.emit e x) ();
-        loop ()
-      in
-      loop ())
+    I.Stream.stateful
+      st
+      (fun (e : I.Stream.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (_ : unit) =
+             let x = yield_from (I.read wi) () in
+             (match Int.equal x 0 with
+              | true -> raise (Failure "zero")
+              | false -> ());
+             yield_from (I.Stream.emit e x) ();
+             loop ()
+           in
+           loop ())
   in
   let o = I.Observer.create s in
   I.State.stabilize st;

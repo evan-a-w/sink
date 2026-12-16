@@ -1,18 +1,28 @@
 module I = Sink.Incr
+
 module U = Util
 
 let%expect_test "an expert node with manual dependencies" =
   let st = I.State.create () in
   let a = I.Var.create st 1 in
   let b = I.Var.create st 10 in
-  let da = I.Expert.Dependency.create_with_on_change (I.Var.watch a) (fun x -> U.log (Core.String.concat "" [ "a is now "; Int.to_string x ])) in
+  let da =
+    I.Expert.Dependency.create_with_on_change
+      (I.Var.watch a)
+      (fun x -> U.log (Core.String.concat "" ["a is now "; Int.to_string x]))
+  in
   let db = I.Expert.Dependency.create (I.Var.watch b) in
   let total : ptr[int] = Ptr.make 0 in
   let n =
-    I.Expert.Node.create st (fun _ ->
-      U.log "compute";
-      total.* <- Int.add (I.Expert.Dependency.value da) (I.Expert.Dependency.value db);
-      total.*)
+    I.Expert.Node.create
+      st
+      (fun _ ->
+         U.log "compute";
+         total.* <-
+           Int.add
+             (I.Expert.Dependency.value da)
+             (I.Expert.Dependency.value db);
+         total.*)
   in
   I.Expert.Node.add_dependency n da;
   let o = I.Observer.create (I.Expert.Node.watch n) in
@@ -56,10 +66,12 @@ let%expect_test "swap_runner replaces a node's computation in place" =
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
   let n =
-    I.node st (fun (_ : unit) =>
-      let x = yield_from (I.read wa) () in
-      let y = yield_from (I.read wb) () in
-      Int.add x y)
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wa) () in
+         let y = yield_from (I.read wb) () in
+         Int.add x y)
   in
   let after = I.map n (fun x -> Int.add x 1000) in
   let o = I.Observer.create after in
@@ -67,11 +79,14 @@ let%expect_test "swap_runner replaces a node's computation in place" =
   U.print_obs "after" o;
   I.Expert.Node.swap_runner
     n
-    (I.Expert.Node.body_runner n true (fun (_ : unit) =>
-       U.log "new runner";
-       let x = yield_from (I.read wa) () in
-       let y = yield_from (I.read wb) () in
-       Int.mul x y));
+    (I.Expert.Node.body_runner
+       n
+       true
+       (fun (_ : unit) =>
+          U.log "new runner";
+          let x = yield_from (I.read wa) () in
+          let y = yield_from (I.read wb) () in
+          Int.mul x y));
   I.State.stabilize st;
   U.print_obs "after" o;
   I.Var.set a 5;

@@ -1,0 +1,126 @@
+# Incr: design and deviations from `stag/docs/incr.md`
+
+Incr implements the `S` signature of `stag/docs/incr.md`: State, Var,
+Observer, `read`/`read_local`/`read_result`/`checkpoint`, `node`, `map`/
+`map2`/`both`/`bind`, Cutoff, Scope, Clock, Stream and Expert. It is built on
+stag's resumable coroutines. This file records where the implementation
+differs from that document, and why.
+
+## Structure (library `sink`)
+
+| File | Contents |
+|---|---|
+| `graph.stag` | Shared types: `Node_meta` (per-node metadata), `Node_cell` (metadata and typed cache in one block), `Node_value`, `Req`, `Run`, `Start`, `Answer`, the `RUNNER` existential, `State_data`, `Config`, `Stats`, `Cycle_error`. |
+| `recompute_heap` | A binary min-heap of nodes by height, with each node's index stored in its metadata (`.stagi`). |
+| `scheduler` | Stabilization: the heap, a stack of suspended computations, necessity counts, dynamic-dependency diffing, height adjustment, cycle detection, fuel, and the decision when to checkpoint (`.stagi`). |
+| `handle` | `Incr.t['a]`, a nominal one-word handle with an aliasing `Copy`, plus the cell helpers (`.stagi`). |
+| `runners` | Runners for body, static (`map`/`map2`/expert), bind and stream nodes, with checkpoints and rollback (`.stagi`). |
+| `incr` | The public API. |
+
+## The model
+
+A node body is a coroutine `(unit =[Req.t]=> 'a)['k]`. Reading a node that
+isn't up to date yields `Need m`. The scheduler then brings `m` up to date
+first (it may run other bodies) and resumes the reader, which reads the
+cache. If `m` is already up to date, the read returns at once without
+yielding.
+
+Each recomputation records the reads in order. When it finishes, the new
+read list is diffed with the old one: parents that are no longer read lose
+this node as a child (and their necessity), and new parents gain it. Heights
+are raised when needed, and lifted along the children.
+
+A cycle is found when a `Need` targets a node already on the stack of running
+computations. Every node on the cycle gets `Cycle`, and readers see it as
+`Cycle_error` (or as `Value.Cycle` through `read_result`). An exception
+escaping a body becomes `Error e` for that node only. Both recover when their
+inputs change.
+
+### Adaptive checkpointing
+
+A runner of a deterministic body (`node`) keeps up to
+`max_checkpoints_per_node` snapshots, each a copy of the frame. A snapshot is
+taken at a `Need` once `min_checkpoint_work` reads have been done since the
+last one, and only if the frame is at most `max_checkpoint_frame_bytes`.
+
+Each snapshot is labelled with the index of the dependency read that follows
+it. When the node is recomputed because its dependency number `k` changed, it
+resumes from the latest snapshot whose index is ≤ `k`, after replaying the
+reads before it into the new read list. Snapshots taken after that point are
+dropped. `Expert.node` checkpoints only at explicit `checkpoint ()` calls
+(unless `Node_options.checkpoint` is set), because its body may have effects.
+
+The differential test (`test/differential.stag`) builds random formula graphs
+with branches, loops over a dynamic number of reads, and errors. It checks
+every observed value against evaluating the formulas from scratch, with and
+without checkpointing.
+
+## Deviations, and why
+
+1. **No labelled or optional arguments.** Stag has neither. Optional
+   arguments became `*_with` variants or records:
+   - `?cutoff` became `map_with`, `map2_with` and `Var.create_with`.
+   - `node ?checkpoint` became `node_with` with `Node_options.t`.
+   - `State.create ?config` became `State.create_with` with
+     `Config.create min_work max_frame_bytes max_checkpoints`.
+   - `~start`, `~to_` and `~init` are positional.
+2. **No polymorphic equality.** `Cutoff.poly_equal` became
+   `Cutoff.equal {E : Eq}`. There are also `Cutoff.of_equal f`, `never` and
+   `always`.
+3. **No mutable record fields.** Metadata fields are stored through
+   `ptr[Node_meta.t]` (`m.*.height <- h`). The metadata is the first field of
+   `Node_cell.t['a]`, and `Ptr.at cell (.meta)` gives the untyped view the
+   scheduler works on.
+4. **`Incr.t['a]` is a record `{cell : ptr[Node_cell.t['a]]}` with an
+   aliasing `Copy`**, not a raw pointer. A raw `ptr` has no `Copy`, so any
+   body capturing a dependency would lose checkpointing. Copying a handle
+   gives the same node. `Var.t`, `Borrow.t` and `Stream.emitter` follow the
+   same pattern.
+5. **The `RUNNER` interface is flat**, one package per node, instead of a
+   frame package plus a shared `RUNNER_OPS` vtable. A nested package typed
+   `with type k = k` didn't type-check when this was written (being fixed on
+   stag `fix/incr-prereqs`). Bodies are monomorphised per call site anyway,
+   so a vtable would save a word per node and nothing else.
+6. **`read_local` returns a `Borrow.t['a]`** (the handle), with
+   `Borrow.with_value b f` lending `'a @ local` to `f`, instead of a
+   `ptr['a] @ local read_only`. A local pointer into the cache can't be held
+   in a copyable frame across later reads. This form is copyable, and makes
+   the no-escape rule structural.
+7. **`read` is a coroutine literal**, not a hand-written state machine.
+   `yield_from` of a hand-written `Coroutine` instance makes the parent frame
+   uncopyable (`compiler-gaps.md` D).
+8. **Resume argument is `unit`.** A body learns how its `Need` was answered
+   (ready, or a cycle) through `Scheduler.take_answer`, a per-state slot
+   written just before resuming it.
+9. **Errors.** `Value.t = Value | Error of exn | Cycle`. A cycle raises
+   `Graph.Cycle_error` to readers and to `Observer.value_exn` (exceptions
+   can't carry `'a`). `Observer.on_update_exn` runs after stabilization.
+10. **Stream.** `Stream.stateful st make` takes `make : emitter['d] ->
+    (unit =[Req.t]=> never)['k]`. The operator `yield_from`s
+    `Stream.emit e d`, which ends the epoch. It is resumed when what it waits
+    on changes. It needs `Free`, not `Copy`, of its frame: operators are
+    never checkpointed, because their state is the point. The
+    `emit_type : Stag.Type.t` argument of incr.md isn't needed: the cell is
+    typed by `'d`.
+11. **Clock** times are `int`s. `Clock.at` and `step_function` are maps of
+    the clock's variable with a cutoff, so only nodes whose side of the
+    deadline (or whose step) changes propagate. There is no timer wheel.
+12. **Expert.** `Expert.Node.create f` is a static node over manual
+    `Dependency`s (`add_dependency`/`remove_dependency`/`make_stale`/
+    `set_cutoff`), and `Expert.Node.swap_runner` replaces any node's runner
+    at the start of the next stabilization. `Expert.Node.body_runner` builds
+    one from a body.
+13. **Partial interfaces.** `incr.stag` has no `.stagi`: sealing it, even
+    with its own inferred interface, drops `Copy` from the frames `read`
+    returns (`compiler-gaps.md` B). The other modules have interfaces.
+14. **`Scope`** is `top`, `current` (the running computation) and
+    `is_necessary`. Nodes made by a `bind`'s right-hand side are dropped when
+    the bind stops reading them, through ordinary necessity tracking. There's
+    no separate scope invalidation.
+
+## Out of scope (future)
+
+- `Incr_map` (diff-based maps) and the SQL layer from incr.md.
+- Fused code generation of static subgraphs (`Stag.Code.run`).
+- A timer wheel for `Clock`, and freeing nodes nothing can reach anymore
+  (they are kept, unnecessary, until the state dies).

@@ -3,12 +3,19 @@
    runs. *)
 
 module Node_meta = Graph.Node_meta
+
 module Node_state = Graph.Node_state
+
 module Answer = Graph.Answer
+
 module Start = Graph.Start
+
 module Run = Graph.Run
+
 module Status = Graph.Status
+
 module State_data = Graph.State_data
+
 module type RUNNER = Graph.RUNNER
 
 let runner_exn (m : ptr[Node_meta.t]) : (module RUNNER) =
@@ -33,9 +40,9 @@ let is_clean (m : ptr[Node_meta.t]) =
     (match is_leaf m with
      | true -> true
      | false ->
-       (match is_necessary m with
-        | true -> true
-        | false -> Int.equal m.*.verified_at m.*.st.*.stabilization))
+       match is_necessary m with
+       | true -> true
+       | false -> Int.equal m.*.verified_at m.*.st.*.stabilization)
   | Node_state.Stale | Node_state.Verifying | Node_state.Running -> false
 
 let take_answer (st : ptr[State_data.t]) : Answer.t =
@@ -50,13 +57,13 @@ let remove_parent (child : ptr[Node_meta.t]) (parent : ptr[Node_meta.t]) =
     match Int.lt i n with
     | false -> ()
     | true ->
-      (match Int.equal ps.[i].*.id parent.*.id with
-       | true ->
-         let last = Int.sub n 1 in
-         ps.[i] <- ps.[last];
-         let _ = Array.pop ps in
-         ()
-       | false -> loop (Int.add i 1))
+      match Int.equal ps.[i].*.id parent.*.id with
+      | true ->
+        let last = Int.sub n 1 in
+        ps.[i] <- ps.[last];
+        let _ = Array.pop ps in
+        ()
+      | false -> loop (Int.add i 1)
   in
   loop 0
 
@@ -65,7 +72,7 @@ let remove_parent (child : ptr[Node_meta.t]) (parent : ptr[Node_meta.t]) =
 let propagate_height (m : ptr[Node_meta.t]) =
   let st = m.*.st in
   let stamp = Graph.fresh_stamp st in
-  let work = [| m |] in
+  let work = [|m|] in
   m.*.mark <- stamp;
   let loop _ =
     match Array.pop work with
@@ -73,16 +80,16 @@ let propagate_height (m : ptr[Node_meta.t]) =
     | Some x ->
       Array.iter
         (fun (p : ptr[Node_meta.t]) ->
-          match Int.le p.*.height x.*.height with
-          | false -> ()
-          | true ->
-            (match Int.equal p.*.mark stamp with
+           match Int.le p.*.height x.*.height with
+           | false -> ()
+           | true ->
+             match Int.equal p.*.mark stamp with
              | true -> ()
              | false ->
                p.*.mark <- stamp;
                p.*.height <- Int.add x.*.height 1;
                Recompute_heap.update st.*.heap p;
-               Array.push work p))
+               Array.push work p)
         x.*.parents;
       loop ()
   in
@@ -92,9 +99,9 @@ let set_height_from_children (m : ptr[Node_meta.t]) =
   let h =
     Array.fold_left
       (fun acc (c : ptr[Node_meta.t]) ->
-        match Int.gt c.*.height acc with
-        | true -> c.*.height
-        | false -> acc)
+         match Int.gt c.*.height acc with
+         | true -> c.*.height
+         | false -> acc)
       (-1)
       m.*.children
   in
@@ -110,7 +117,7 @@ let set_height_from_children (m : ptr[Node_meta.t]) =
    computation), which may become necessary in turn. Unless verified in this
    stabilization, it is no longer known clean. *)
 let became_necessary (m : ptr[Node_meta.t]) =
-  let work = [| m |] in
+  let work = [|m|] in
   let loop _ =
     match Array.pop work with
     | None -> ()
@@ -120,24 +127,24 @@ let became_necessary (m : ptr[Node_meta.t]) =
          (match is_leaf x with
           | true -> ()
           | false ->
-            (match Int.equal x.*.verified_at x.*.st.*.stabilization with
-             | true -> ()
-             | false -> x.*.state <- Node_state.Stale))
+            match Int.equal x.*.verified_at x.*.st.*.stabilization with
+            | true -> ()
+            | false -> x.*.state <- Node_state.Stale)
        | Node_state.Stale | Node_state.Verifying | Node_state.Running -> ());
       Array.iter
         (fun (c : ptr[Node_meta.t]) ->
-          Array.push c.*.parents x;
-          c.*.necessary_count <- Int.add c.*.necessary_count 1;
-          match Int.equal c.*.necessary_count 1 with
-          | true -> Array.push work c
-          | false -> ())
+           Array.push c.*.parents x;
+           c.*.necessary_count <- Int.add c.*.necessary_count 1;
+           match Int.equal c.*.necessary_count 1 with
+           | true -> Array.push work c
+           | false -> ())
         x.*.children;
       loop ()
   in
   loop ()
 
 let became_unnecessary (m : ptr[Node_meta.t]) =
-  let work = [| m |] in
+  let work = [|m|] in
   let loop _ =
     match Array.pop work with
     | None -> ()
@@ -145,11 +152,11 @@ let became_unnecessary (m : ptr[Node_meta.t]) =
       Recompute_heap.remove x.*.st.*.heap x;
       Array.iter
         (fun (c : ptr[Node_meta.t]) ->
-          remove_parent c x;
-          c.*.necessary_count <- Int.sub c.*.necessary_count 1;
-          match Int.equal c.*.necessary_count 0 with
-          | true -> Array.push work c
-          | false -> ())
+           remove_parent c x;
+           c.*.necessary_count <- Int.sub c.*.necessary_count 1;
+           match Int.equal c.*.necessary_count 0 with
+           | true -> Array.push work c
+           | false -> ())
         x.*.children;
       loop ()
   in
@@ -173,8 +180,8 @@ let add_observer (m : ptr[Node_meta.t]) =
   m.*.necessary_count <- Int.add m.*.necessary_count 1;
   match Int.equal m.*.necessary_count 1 with
   | true ->
-    became_necessary m;
-    (match m.*.state with
+    (became_necessary m;
+     match m.*.state with
      | Node_state.Stale -> Recompute_heap.add m.*.st.*.heap m
      | Node_state.Clean | Node_state.Verifying | Node_state.Running -> ())
   | false -> ()
@@ -189,7 +196,7 @@ let remove_observer (m : ptr[Node_meta.t]) =
    recomputing. Marking stops at nodes already marked. *)
 let mark_stale (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  let work = [| m |] in
+  let work = [|m|] in
   let loop _ =
     match Array.pop work with
     | None -> ()
@@ -197,18 +204,20 @@ let mark_stale (m : ptr[Node_meta.t]) =
       (match is_leaf x with
        | true -> ()
        | false ->
-         (match x.*.state with
-          | Node_state.Clean ->
-            x.*.state <- Node_state.Stale;
-            (match is_necessary x with
-             | true -> Recompute_heap.add st.*.heap x
-             | false -> ());
-            Array.iter (fun (p : ptr[Node_meta.t]) -> Array.push work p) x.*.parents
-          | Node_state.Stale ->
-            (match is_necessary x with
-             | true -> Recompute_heap.add st.*.heap x
-             | false -> ())
-          | Node_state.Verifying | Node_state.Running -> ()));
+         match x.*.state with
+         | Node_state.Clean ->
+           x.*.state <- Node_state.Stale;
+           (match is_necessary x with
+            | true -> Recompute_heap.add st.*.heap x
+            | false -> ());
+           Array.iter
+             (fun (p : ptr[Node_meta.t]) -> Array.push work p)
+             x.*.parents
+         | Node_state.Stale ->
+           (match is_necessary x with
+            | true -> Recompute_heap.add st.*.heap x
+            | false -> ())
+         | Node_state.Verifying | Node_state.Running -> ());
       loop ()
   in
   loop ()
@@ -243,9 +252,9 @@ let wants_checkpoint (m : ptr[Node_meta.t]) =
   match R.adaptive with
   | false -> false
   | true ->
-    (match Int.ge m.*.work st.*.config.min_checkpoint_work with
-     | false -> false
-     | true -> Int.le R.frame_bytes st.*.config.max_checkpoint_frame_bytes)
+    match Int.ge m.*.work st.*.config.min_checkpoint_work with
+    | false -> false
+    | true -> Int.le R.frame_bytes st.*.config.max_checkpoint_frame_bytes
 
 (* A read from the body of the running node, of a node that is already up to
    date, need not suspend it: the edge is recorded directly. It does suspend
@@ -254,14 +263,14 @@ let try_read_now (d : ptr[Node_meta.t]) : bool =
   match is_clean d with
   | false -> false
   | true ->
-    (match d.*.st.*.current with
-     | None -> true
-     | Some m ->
-       (match wants_checkpoint m with
-        | true -> false
-        | false ->
-          record_read m d;
-          true))
+    match d.*.st.*.current with
+    | None -> true
+    | Some m ->
+      match wants_checkpoint m with
+      | true -> false
+      | false ->
+        record_read m d;
+        true
 
 let snapshot (m : ptr[Node_meta.t]) (pending : option[ptr[Node_meta.t]]) =
   let st = m.*.st in
@@ -269,7 +278,10 @@ let snapshot (m : ptr[Node_meta.t]) (pending : option[ptr[Node_meta.t]]) =
   match Int.le R.frame_bytes st.*.config.max_checkpoint_frame_bytes with
   | false -> ()
   | true ->
-    R.snapshot (&R.co) (Array.length m.*.new_children) pending
+    R.snapshot
+      &R.co
+      (Array.length m.*.new_children)
+      pending
       st.*.config.max_checkpoints_per_node;
     m.*.work <- 0;
     st.*.stats.snapshots <- Int.add st.*.stats.snapshots 1
@@ -295,17 +307,17 @@ let handle_need (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) (fresh : bool) =
   match is_clean d with
   | true -> ()
   | false ->
-    (match d.*.state with
-     | Node_state.Running ->
-       st.*.answer <- Answer.Cycle;
-       st.*.stats.cycles <- Int.add st.*.stats.cycles 1
-     | Node_state.Verifying ->
-       d.*.force_recompute <- true;
-       d.*.state <- Node_state.Stale;
-       push st d
-     | Node_state.Clean | Node_state.Stale ->
-       d.*.state <- Node_state.Stale;
-       push st d)
+    match d.*.state with
+    | Node_state.Running ->
+      st.*.answer <- Answer.Cycle;
+      st.*.stats.cycles <- Int.add st.*.stats.cycles 1
+    | Node_state.Verifying ->
+      d.*.force_recompute <- true;
+      d.*.state <- Node_state.Stale;
+      push st d
+    | Node_state.Clean | Node_state.Stale ->
+      d.*.state <- Node_state.Stale;
+      push st d
 
 (* Starts (re)computing [m], from its latest checkpoint taken before reading
    its [k]th dependency (the first that changed), or from its start. *)
@@ -322,11 +334,11 @@ let start_running (m : ptr[Node_meta.t]) (k : int) =
   in
   m.*.force_recompute <- false;
   let module R = (val runner_exn m : RUNNER) in
-  match R.start (&R.co) k with
-  | Start.Fresh -> m.*.new_children <- [| |]
+  match R.start &R.co k with
+  | Start.Fresh -> m.*.new_children <- [||]
   | Start.Restored (prefix, pending) ->
     st.*.stats.restores <- Int.add st.*.stats.restores 1;
-    let kept = [| |] in
+    let kept = [||] in
     let old = m.*.children in
     let loop i =
       match Int.lt i prefix with
@@ -339,9 +351,9 @@ let start_running (m : ptr[Node_meta.t]) (k : int) =
     in
     loop 0;
     m.*.new_children <- kept;
-    (match pending with
-     | Some d -> handle_need m d false
-     | None -> ())
+    match pending with
+    | Some d -> handle_need m d false
+    | None -> ()
 
 (* Replaces [m]'s children by those of its computation, maintaining edges
    if [m] is necessary. *)
@@ -350,7 +362,7 @@ let commit_children (m : ptr[Node_meta.t]) =
   let old = m.*.children in
   let nw = m.*.new_children in
   m.*.children <- nw;
-  m.*.new_children <- [| |];
+  m.*.new_children <- [||];
   match is_necessary m with
   | false -> ()
   | true ->
@@ -359,22 +371,22 @@ let commit_children (m : ptr[Node_meta.t]) =
     Array.iter (fun (c : ptr[Node_meta.t]) -> c.*.mark <- in_old) old;
     Array.iter
       (fun (d : ptr[Node_meta.t]) ->
-        match Int.equal d.*.mark in_old with
-        | true -> d.*.mark <- in_new
-        | false ->
-          (match Int.equal d.*.mark in_new with
+         match Int.equal d.*.mark in_old with
+         | true -> d.*.mark <- in_new
+         | false ->
+           match Int.equal d.*.mark in_new with
            | true -> ()
            | false ->
              d.*.mark <- in_new;
-             add_edge m d))
+             add_edge m d)
       nw;
     Array.iter
       (fun (c : ptr[Node_meta.t]) ->
-        match Int.equal c.*.mark in_old with
-        | true ->
-          c.*.mark <- in_new;
-          remove_edge m c
-        | false -> ())
+         match Int.equal c.*.mark in_old with
+         | true ->
+           c.*.mark <- in_new;
+           remove_edge m c
+         | false -> ())
       old;
     set_height_from_children m
 
@@ -394,7 +406,7 @@ let run_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
   let module R = (val runner_exn m : RUNNER) in
   st.*.current <- Some m;
-  let r = R.step (&R.co) in
+  let r = R.step &R.co in
   st.*.current <- None;
   st.*.answer <- Answer.Ready;
   match r with
@@ -413,35 +425,35 @@ let verify_step (m : ptr[Node_meta.t]) =
     pop st
   | true ->
     let c = children.[i] in
-    (match is_clean c with
-     | true ->
-       (match Int.gt c.*.changed_at m.*.recomputed_at with
-        | true -> start_running m i
-        | false -> m.*.verify_index <- Int.add i 1)
-     | false ->
-       (match c.*.state with
-        | Node_state.Verifying | Node_state.Running -> start_running m i
-        | Node_state.Clean | Node_state.Stale ->
-          c.*.state <- Node_state.Stale;
-          push st c))
+    match is_clean c with
+    | true ->
+      (match Int.gt c.*.changed_at m.*.recomputed_at with
+       | true -> start_running m i
+       | false -> m.*.verify_index <- Int.add i 1)
+    | false ->
+      match c.*.state with
+      | Node_state.Verifying | Node_state.Running -> start_running m i
+      | Node_state.Clean | Node_state.Stale ->
+        c.*.state <- Node_state.Stale;
+        push st c
 
 let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   match is_clean m with
   | true -> pop st
   | false ->
-    (match m.*.state with
-     | Node_state.Clean | Node_state.Stale ->
-       st.*.stats.verifications <- Int.add st.*.stats.verifications 1;
-       (match Int.lt m.*.recomputed_at 0 with
-        | true -> start_running m (-1)
-        | false ->
-          (match m.*.force_recompute with
-           | true -> start_running m (-1)
-           | false ->
-             m.*.state <- Node_state.Verifying;
-             m.*.verify_index <- 0))
-     | Node_state.Verifying -> verify_step m
-     | Node_state.Running -> run_step m)
+    match m.*.state with
+    | Node_state.Clean | Node_state.Stale ->
+      (st.*.stats.verifications <- Int.add st.*.stats.verifications 1;
+       match Int.lt m.*.recomputed_at 0 with
+       | true -> start_running m (-1)
+       | false ->
+         match m.*.force_recompute with
+         | true -> start_running m (-1)
+         | false ->
+           m.*.state <- Node_state.Verifying;
+           m.*.verify_index <- 0)
+    | Node_state.Verifying -> verify_step m
+    | Node_state.Running -> run_step m
 
 let begin_stabilization (st : ptr[State_data.t]) =
   st.*.stabilization <- Int.add st.*.stabilization 1;
@@ -472,11 +484,11 @@ let stabilize_with_fuel (st : ptr[State_data.t]) (fuel : int) : bool =
          Array.push st.*.stack m;
          loop fuel)
     | false ->
-      (match Int.le fuel 0 with
-       | true -> false
-       | false ->
-         step_top st st.*.stack.[Int.sub n 1];
-         loop (Int.sub fuel 1))
+      match Int.le fuel 0 with
+      | true -> false
+      | false ->
+        step_top st st.*.stack.[Int.sub n 1];
+        loop (Int.sub fuel 1)
   in
   loop fuel
 
@@ -487,4 +499,5 @@ let stabilize (st : ptr[State_data.t]) =
 (* Runs [f] at the start of the next stabilization (now, if none is under
    way: it then starts), so that changes made between or during
    stabilizations take effect together. *)
-let enqueue (st : ptr[State_data.t]) (f : unit -> unit) = Array.push st.*.pending f
+let enqueue (st : ptr[State_data.t]) (f : unit -> unit) =
+  Array.push st.*.pending f

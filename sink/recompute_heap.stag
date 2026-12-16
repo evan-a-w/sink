@@ -20,11 +20,11 @@ let sift_up (h : array[ptr[Node_meta.t]]) (i : int) =
     | false -> ()
     | true ->
       let parent = Int.div (Int.sub i 1) 2 in
-      (match Int.lt (height h.[i]) (height h.[parent]) with
-       | true ->
-         swap h i parent;
-         loop parent
-       | false -> ())
+      match Int.lt (height h.[i]) (height h.[parent]) with
+      | true ->
+        swap h i parent;
+        loop parent
+      | false -> ()
   in
   loop i
 
@@ -79,12 +79,12 @@ let remove (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =
      | false -> swap h i last);
     let _ = Array.pop h in
     m.*.heap_index <- -1;
-    (match Int.lt i last with
-     | true ->
-       let moved = h.[i] in
-       sift_up h i;
-       sift_down h moved.*.heap_index
-     | false -> ())
+    match Int.lt i last with
+    | true ->
+      let moved = h.[i] in
+      sift_up h i;
+      sift_down h moved.*.heap_index
+    | false -> ()
 
 (* Restores the order after [m]'s height changed. *)
 let update (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =

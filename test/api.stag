@@ -1,12 +1,16 @@
 module I = Sink.Incr
+
 module U = Util
 
 let%expect_test "with_value, cutoffs, stabilization numbers" =
   let st = I.State.create () in
-  let a = I.Var.create st [| 1; 2; 3 |] in
+  let a = I.Var.create st [|1; 2; 3|] in
   let o = I.Observer.create (I.Var.watch a) in
   I.State.stabilize st;
-  print_endline (U.show_value Int.to_string (I.Observer.with_value o (fun (x : array[int]) -> Array.length x)));
+  print_endline
+    (U.show_value
+       Int.to_string
+       (I.Observer.with_value o (fun (x : array[int]) -> Array.length x)));
   print_int (I.State.stabilization_num st);
   [%expect {|
     3
@@ -14,7 +18,12 @@ let%expect_test "with_value, cutoffs, stabilization numbers" =
     |}];
   let b = I.Var.create st 1 in
   let always = I.map_with I.Cutoff.always (I.Var.watch b) (fun x -> x) in
-  let by_tens = I.map_with (I.Cutoff.of_equal (fun x y -> Int.equal (Int.div x 10) (Int.div y 10))) (I.Var.watch b) (fun x -> x) in
+  let by_tens =
+    I.map_with
+      (I.Cutoff.of_equal (fun x y -> Int.equal (Int.div x 10) (Int.div y 10)))
+      (I.Var.watch b)
+      (fun x -> x)
+  in
   let after_always = I.map always (fun x -> U.log "after always"; x) in
   let after_tens = I.map by_tens (fun x -> U.log "after tens"; x) in
   let o1 = I.Observer.create after_always in
@@ -38,7 +47,7 @@ let%expect_test "with_value, cutoffs, stabilization numbers" =
 
 let%expect_test "value_exn of a cycle" =
   let st = I.State.create () in
-  let sheet : array[I.t[int]] = [| |] in
+  let sheet : array[I.t[int]] = [||] in
   let n = I.node st (fun (_ : unit) => yield_from (I.read sheet.[0]) ()) in
   Array.push sheet n;
   let o = I.Observer.create n in
@@ -55,11 +64,14 @@ let%expect_test "an expert node opting in to checkpoints" =
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
   let n =
-    I.Expert.node_with st { (I.Node_options.default ()) with checkpoint = true } (fun (_ : unit) =>
-      U.log "start";
-      let x = yield_from (I.read wa) () in
-      let y = yield_from (I.read wb) () in
-      Int.add x y)
+    I.Expert.node_with
+      st
+      {(I.Node_options.default ()) with checkpoint = true}
+      (fun (_ : unit) =>
+         U.log "start";
+         let x = yield_from (I.read wa) () in
+         let y = yield_from (I.read wb) () in
+         Int.add x y)
   in
   let o = I.Observer.create n in
   I.State.stabilize st;

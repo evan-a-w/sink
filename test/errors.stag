@@ -1,4 +1,5 @@
 module I = Sink.Incr
+
 module U = Util
 
 exception Div_by_zero
@@ -10,22 +11,26 @@ let%expect_test "an error poisons only its dependents" =
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
   let q =
-    I.node st (fun (_ : unit) =>
-      let x = yield_from (I.read wa) () in
-      let y = yield_from (I.read wb) () in
-      match Int.equal y 0 with
-      | true -> raise (Failure "division by zero")
-      | false -> Int.div x y)
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wa) () in
+         let y = yield_from (I.read wb) () in
+         match Int.equal y 0 with
+         | true -> raise (Failure "division by zero")
+         | false -> Int.div x y)
   in
   let q1 = I.map q (fun x -> Int.add x 1) in
   let other = I.map wa (fun x -> Int.neg x) in
   (* IFERROR(q, -1) *)
   let safe =
-    I.node st (fun (_ : unit) =>
-      match yield_from (I.read_result q) () with
-      | I.Value.Value v -> v
-      | I.Value.Error _ -> -1
-      | I.Value.Cycle -> -2)
+    I.node
+      st
+      (fun (_ : unit) =>
+         match yield_from (I.read_result q) () with
+         | I.Value.Value v -> v
+         | I.Value.Error _ -> -1
+         | I.Value.Cycle -> -2)
   in
   let oq = I.Observer.create q1 in
   let oo = I.Observer.create other in
@@ -68,10 +73,12 @@ let%expect_test "user exceptions are kept" =
   let st = I.State.create () in
   let a = I.Var.create st 0 in
   let n =
-    I.map (I.Var.watch a) (fun x ->
-      match Int.equal x 0 with
-      | true -> raise Div_by_zero
-      | false -> x)
+    I.map
+      (I.Var.watch a)
+      (fun x ->
+         match Int.equal x 0 with
+         | true -> raise Div_by_zero
+         | false -> x)
   in
   let o = I.Observer.create n in
   I.State.stabilize st;
@@ -88,23 +95,27 @@ let%expect_test "a cycle poisons the nodes on it, and breaking it recovers" =
   let wbase = I.Var.watch base in
   (* x = y + 1; y = IF(use_x, x, base) * 10 *)
   (* A sheet: cells refer to each other through it. *)
-  let sheet : array[I.t[int]] = [| |] in
+  let sheet : array[I.t[int]] = [||] in
   let x =
-    I.node st (fun (_ : unit) =>
-      U.log "x";
-      let y = yield_from (I.read sheet.[0]) () in
-      Int.add y 1)
+    I.node
+      st
+      (fun (_ : unit) =>
+         U.log "x";
+         let y = yield_from (I.read sheet.[0]) () in
+         Int.add y 1)
   in
   let y =
-    I.node st (fun (_ : unit) =>
-      U.log "y";
-      let u = yield_from (I.read wu) () in
-      let v =
-        match u with
-        | true -> yield_from (I.read x) ()
-        | false -> yield_from (I.read wbase) ()
-      in
-      Int.mul v 10)
+    I.node
+      st
+      (fun (_ : unit) =>
+         U.log "y";
+         let u = yield_from (I.read wu) () in
+         let v =
+           match u with
+           | true -> yield_from (I.read x) ()
+           | false -> yield_from (I.read wbase) ()
+         in
+         Int.mul v 10)
   in
   Array.push sheet y;
   let unrelated = I.map wbase (fun b -> Int.add b 1000) in
@@ -159,13 +170,15 @@ let%expect_test "a cycle poisons the nodes on it, and breaking it recovers" =
 
 let%expect_test "a node reading itself" =
   let st = I.State.create () in
-  let sheet : array[I.t[int]] = [| |] in
+  let sheet : array[I.t[int]] = [||] in
   let n =
-    I.node st (fun (_ : unit) =>
-      match yield_from (I.read_result sheet.[0]) () with
-      | I.Value.Cycle -> 7
-      | I.Value.Value v -> Int.add v 1
-      | I.Value.Error _ -> 0)
+    I.node
+      st
+      (fun (_ : unit) =>
+         match yield_from (I.read_result sheet.[0]) () with
+         | I.Value.Cycle -> 7
+         | I.Value.Value v -> Int.add v 1
+         | I.Value.Error _ -> 0)
   in
   Array.push sheet n;
   let o = I.Observer.create n in

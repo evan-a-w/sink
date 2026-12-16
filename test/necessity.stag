@@ -1,4 +1,5 @@
 module I = Sink.Incr
+
 module U = Util
 
 let%expect_test "unobserved nodes are not computed" =
@@ -69,12 +70,16 @@ let%expect_test "a branch no longer taken is not computed" =
   let flag = I.Var.create st true in
   let a = I.Var.create st 1 in
   let wf = I.Var.watch flag in
-  let expensive = I.map (I.Var.watch a) (fun x -> U.log "expensive"; Int.mul x 100) in
+  let expensive =
+    I.map (I.Var.watch a) (fun x -> U.log "expensive"; Int.mul x 100)
+  in
   let n =
-    I.node st (fun (_ : unit) =>
-      match yield_from (I.read wf) () with
-      | true -> yield_from (I.read expensive) ()
-      | false -> 0)
+    I.node
+      st
+      (fun (_ : unit) =>
+         match yield_from (I.read wf) () with
+         | true -> yield_from (I.read expensive) ()
+         | false -> 0)
   in
   let o = I.Observer.create n in
   I.State.stabilize st;
@@ -101,7 +106,9 @@ let%expect_test "scope" =
   let st = I.State.create () in
   print_endline (show (I.Scope.is_necessary (I.Scope.top st)));
   let a = I.Var.create st 1 in
-  let seen = I.map (I.Var.watch a) (fun _ -> I.Scope.is_necessary (I.Scope.current st)) in
+  let seen =
+    I.map (I.Var.watch a) (fun _ -> I.Scope.is_necessary (I.Scope.current st))
+  in
   let o = I.Observer.create seen in
   I.State.stabilize st;
   print_endline (show (I.Observer.value_exn o));

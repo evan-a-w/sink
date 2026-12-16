@@ -1,4 +1,5 @@
 module I = Sink.Incr
+
 module U = Util
 
 (* C1 = IF(A1 > 0, B1, D1): only the branch taken is a dependency. *)
@@ -13,12 +14,14 @@ let%expect_test "dynamic dependencies follow the branch taken" =
   let b_plus = I.map wb (fun x -> U.log "b+"; Int.add x 1) in
   let d_plus = I.map wd (fun x -> U.log "d+"; Int.add x 1) in
   let c1 =
-    I.node st (fun (_ : unit) =>
-      U.log "C1";
-      let a = yield_from (I.read wa) () in
-      match Int.gt a 0 with
-      | true -> yield_from (I.read b_plus) ()
-      | false -> yield_from (I.read d_plus) ())
+    I.node
+      st
+      (fun (_ : unit) =>
+         U.log "C1";
+         let a = yield_from (I.read wa) () in
+         match Int.gt a 0 with
+         | true -> yield_from (I.read b_plus) ()
+         | false -> yield_from (I.read d_plus) ())
   in
   let o = I.Observer.create c1 in
   I.State.stabilize st;
@@ -67,23 +70,30 @@ let%expect_test "dynamic dependencies follow the branch taken" =
 
 let%expect_test "reads in a loop: a dynamic number of dependencies" =
   let st = I.State.create () in
-  let cells = [| I.Var.create st 1; I.Var.create st 2; I.Var.create st 3; I.Var.create st 4 |] in
+  let cells = [|
+    I.Var.create st 1;
+    I.Var.create st 2;
+    I.Var.create st 3;
+    I.Var.create st 4;
+  |] in
   let watched = Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) cells in
   let n = I.Var.create st 2 in
   let wn = I.Var.watch n in
   (* SUM(A1:A{n}) *)
   let total =
-    I.node st (fun (_ : unit) =>
-      U.log "total";
-      let count = yield_from (I.read wn) () in
-      let loop (i : int) (acc : int) =
-        match Int.lt i count with
-        | false -> acc
-        | true ->
-          let x = yield_from (I.read watched.[i]) () in
-          loop (Int.add i 1) (Int.add acc x)
-      in
-      loop 0 0)
+    I.node
+      st
+      (fun (_ : unit) =>
+         U.log "total";
+         let count = yield_from (I.read wn) () in
+         let loop (i : int) (acc : int) =
+           match Int.lt i count with
+           | false -> acc
+           | true ->
+             let x = yield_from (I.read watched.[i]) () in
+             loop (Int.add i 1) (Int.add acc x)
+         in
+         loop 0 0)
   in
   let o = I.Observer.create total in
   I.State.stabilize st;
@@ -112,10 +122,12 @@ let%expect_test "the same node read twice" =
   let a = I.Var.create st 3 in
   let wa = I.Var.watch a in
   let sq =
-    I.node st (fun (_ : unit) =>
-      let x = yield_from (I.read wa) () in
-      let y = yield_from (I.read wa) () in
-      Int.mul x y)
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wa) () in
+         let y = yield_from (I.read wa) () in
+         Int.mul x y)
   in
   let o = I.Observer.create sq in
   I.State.stabilize st;
@@ -126,18 +138,25 @@ let%expect_test "the same node read twice" =
 
 let%expect_test "read_local borrows a dependency's value" =
   let st = I.State.create () in
-  let names = I.Var.create st [| "a"; "bb"; "ccc" |] in
+  let names = I.Var.create st [|"a"; "bb"; "ccc"|] in
   let wn = I.Var.watch names in
   let total_length =
-    I.node st (fun (_ : unit) =>
-      let b = yield_from (I.read_local wn) () in
-      I.Borrow.with_value b (fun (a : array[string]) ->
-        Array.fold_left (fun acc (s : string) -> Int.add acc (String.length s)) 0 a))
+    I.node
+      st
+      (fun (_ : unit) =>
+         let b = yield_from (I.read_local wn) () in
+         I.Borrow.with_value
+           b
+           (fun (a : array[string]) ->
+              Array.fold_left
+                (fun acc (s : string) -> Int.add acc (String.length s))
+                0
+                a))
   in
   let o = I.Observer.create total_length in
   I.State.stabilize st;
   U.print_obs "total_length" o;
-  I.Var.set names [| "dddd" |];
+  I.Var.set names [|"dddd"|];
   I.State.stabilize st;
   U.print_obs "total_length" o;
   [%expect {|

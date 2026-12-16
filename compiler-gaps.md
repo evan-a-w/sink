@@ -1,0 +1,115 @@
+# Stag compiler gaps found while writing Incr
+
+These are the gaps I hit against stag `main` (046786da). Each has a minimal
+reproducer: one project with a `stag-project` file and a library `g`, built
+with `stag-build build`.
+
+## A. A `yield_from` in argument position makes the frame uncopyable
+
+```ocaml
+let child = fun (_ : unit) =>
+  yield 1;
+  2
+
+let body = fun (_ : unit) =>
+  Int.add 1000 (yield_from child ())
+
+let fork (_ : unit) =
+  let mut a = body in
+  let _ = resume (&a) () in
+  copy a
+```
+
+The build fails with: `No implicit Copy for ... in what the frame holds (1):
+closures and code values have automatic Free but not automatic Copy`.
+
+The frame seems to keep the partial application `Int.add 1000` live across
+the yield. Binding the yield's result first works:
+`let x = yield_from child () in Int.add 1000 x`.
+
+That form is the one Incr's docs and tests use. It's still a trap for users,
+because a node body written in the natural way silently loses checkpointing.
+Partial applications of known functions (and of toplevels) could be
+represented by their arguments, which would make them copyable.
+
+## B. A sealing interface drops `Copy` from every coroutine frame it exports
+
+```ocaml
+(* lib2/r.stag, library lib2 *)
+let read (x : int) = fun (_ : unit) =>
+  yield 0;
+  x
+(* lib2/r.stagi: the inferred interface, as [%%generated] writes it *)
+val read : int -> (unit =[int]=> int)[_]
+
+(* g/a.stag, library g (libraries lib2) *)
+let body = fun (_ : unit) =>
+  let x = yield_from (Lib2.R.read 1) () in
+  x
+let fork (_ : unit) =
+  let mut a = body in
+  let _ = resume (&a) () in
+  copy a
+```
+
+The build fails with: `No implicit Copy ...: the coroutine's frame is sealed
+by a signature, which does not say what it holds`.
+
+Incr's `read`, `read_local` and `read_result` return coroutines that node
+bodies `yield_from`. So any `.stagi` for `incr.stag`, even the
+`[%%generated]` inferred one, makes every user body non-checkpointable.
+`incr.stag` therefore has no interface for now; the internal modules
+(`handle`, `scheduler`, `runners`, `recompute_heap`) do have one.
+
+A fix needs a way to say in a signature that a frame is copyable (or free),
+e.g. `(a =[y]=> r)[_ : Copy]`, or exporting an abstract frame type together
+with its `Copy` instance. The inferred interface should then carry it.
+
+## C. `Return v -> absurd v` on a `never`-returning generic frame is "unused", but removing it is "non-exhaustive"
+
+```ocaml
+let f {F : Free with type t = (unit =[int]=> never)['k]} (p : ptr[F.t] @ local) : int =
+  match resume p () with
+  | Yield y -> y
+  | Return v -> absurd v
+```
+
+This gives `Warning: This case is unused [unused-arm]`. Without the arm,
+the build fails with `This match is not exhaustive: it does not cover
+Return _`. The two checks disagree on whether `step[_, never]` has a
+`Return` case, and the code can't silence both. (`sink/runners.stag`'s
+stream runner hits this, so the build always prints that warning.)
+
+## D. `yield_from` of a hand-written `Coroutine` instance makes the frame uncopyable
+
+```ocaml
+type once = { started : bool }
+implicit module Once_copy : Copy with type t = once = struct
+  type t = once
+  let free (_ : t @ local) = ()
+  let copy (x : t) = x
+end
+implicit module Once : Coroutine with type t = once with type arg = unit
+    with type yield = int with type ret = string = struct
+  type t = once  type arg = unit  type yield = int  type ret = string
+  let resume (c : ptr[t] @ local) (_ : unit) : step[int, string] =
+    match c.*.started with
+    | false -> c.*.started <- true; Yield 1
+    | true -> Return "done"
+end
+let body = fun (_ : unit) =>
+  let s = yield_from { started = false } () in
+  s
+let fork (_ : unit) =
+  let mut a = body in
+  let _ = resume (&a) () in
+  copy a
+```
+
+The build fails with: `closures and code values have automatic Free but not
+automatic Copy`, even though the child `once` has a `Copy`.
+
+The parent frame should hold just the child (`once`), with the instance
+resolved statically. Because of this, Incr's `read` can't be a cheap
+hand-written state machine; it's a coroutine literal instead (see
+DESIGN.md).

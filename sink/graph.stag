@@ -5,11 +5,7 @@
 exception Cycle_error
 
 module Node_value = struct
-  type t['a] =
-    | Unset
-    | Value of 'a
-    | Error of exn
-    | Cycle
+  type t['a] = Unset | Value of 'a | Error of exn | Cycle
 end
 
 module Cutoff = struct
@@ -20,35 +16,25 @@ end
 
 (* What a node's body yields to the scheduler. *)
 module Req = struct
-  type t =
-    | Need of ptr[Node_meta.t]
-    | Checkpoint
-    | Emit_changed of bool
+  type t = Need of ptr[Node_meta.t] | Checkpoint | Emit_changed of bool
 end
 
 (* What a runner's step reports to the scheduler. *)
 module Run = struct
-  type t =
-    | Need of ptr[Node_meta.t]
-    | Checkpoint
-    | Done of bool
+  type t = Need of ptr[Node_meta.t] | Checkpoint | Done of bool
 end
 
 (* How the latest [Need] was answered: [Cycle] when the needed node is itself
    waiting, transitively, on the node that needs it. *)
 module Answer = struct
-  type t =
-    | Ready
-    | Cycle
+  type t = Ready | Cycle
 end
 
 (* Where a (re)computation starts: from the body's start, or from a
    checkpoint taken when [prefix] dependencies had been read, its body
    suspended on [Need pending] (or on an explicit checkpoint, [None]). *)
 module Start = struct
-  type t =
-    | Fresh
-    | Restored of int * option[ptr[Node_meta.t]]
+  type t = Fresh | Restored of int * option[ptr[Node_meta.t]]
 end
 
 (* The [Need] a checkpointed body is suspended on, if any. *)
@@ -60,7 +46,6 @@ end
    checkpoints are kept by the runner itself, as their type is [k]. *)
 module type RUNNER = sig
   type k : unsized
-
   val mut co : k
   val frame_bytes : int
   val adaptive : bool
@@ -70,84 +55,78 @@ module type RUNNER = sig
 end
 
 module Node_state = struct
-  type t =
-    | Clean
-    | Stale
-    | Verifying
-    | Running
+  type t = Clean | Stale | Verifying | Running
 end
 
 module Node_meta = struct
-  type t =
-    { id : int
-    ; st : ptr[State_data.t]
-    ; height : int
-    ; changed_at : int
-    ; recomputed_at : int
-    ; verified_at : int
-    ; necessary_count : int
-    ; heap_index : int
-    ; state : Node_state.t
-    ; force_recompute : bool
-    ; verify_index : int
-    ; comp_stamp : int
-    ; work : int
-    ; mark : int
-    ; read_mark : int
-    ; parents : array[ptr[t]]
-    ; children : array[ptr[t]]
-    ; new_children : array[ptr[t]]
-    ; runner : option[(module RUNNER)]
-    }
+  type t = {
+    id : int;
+    st : ptr[State_data.t];
+    height : int;
+    changed_at : int;
+    recomputed_at : int;
+    verified_at : int;
+    necessary_count : int;
+    heap_index : int;
+    state : Node_state.t;
+    force_recompute : bool;
+    verify_index : int;
+    comp_stamp : int;
+    work : int;
+    mark : int;
+    read_mark : int;
+    parents : array[ptr[t]];
+    children : array[ptr[t]];
+    new_children : array[ptr[t]];
+    runner : option[(module RUNNER)];
+  }
 end
 
 module Node_cell = struct
-  type t['a] =
-    { meta : Node_meta.t
-    ; cache : Node_value.t['a]
-    ; cutoff : Cutoff.t['a]
-    }
+  type t['a] = {
+    meta : Node_meta.t;
+    cache : Node_value.t['a];
+    cutoff : Cutoff.t['a];
+  }
 end
 
 module Config = struct
-  type t =
-    { min_checkpoint_work : int
-    ; max_checkpoint_frame_bytes : int
-    ; max_checkpoints_per_node : int
-    }
+  type t = {
+    min_checkpoint_work : int;
+    max_checkpoint_frame_bytes : int;
+    max_checkpoints_per_node : int;
+  }
 end
 
 module Stats = struct
-  type t =
-    { recomputes : int
-    ; verifications : int
-    ; restores : int
-    ; snapshots : int
-    ; cycles : int
-    }
+  type t = {
+    recomputes : int;
+    verifications : int;
+    restores : int;
+    snapshots : int;
+    cycles : int;
+  }
 end
 
 module Status = struct
-  type t =
-    | Idle
-    | Stabilizing
+  type t = Idle | Stabilizing
 end
 
 module State_data = struct
-  type t =
-    { config : Config.t
-    ; stabilization : int
-    ; status : Status.t
-    ; next_id : int
-    ; next_stamp : int
-    ; heap : array[ptr[Node_meta.t]]
-    ; stack : array[ptr[Node_meta.t]]
-    ; pending : array[unit -> unit]
-    ; after_stabilize : array[unit -> unit]
-    ; current : option[ptr[Node_meta.t]]
-    ; answer : Answer.t
-    ; stats : Stats.t
-    }
+  type t = {
+    config : Config.t;
+    stabilization : int;
+    status : Status.t;
+    next_id : int;
+    next_stamp : int;
+    heap : array[ptr[Node_meta.t]];
+    stack : array[ptr[Node_meta.t]];
+    pending : array[unit -> unit];
+    after_stabilize : array[unit -> unit];
+    current : option[ptr[Node_meta.t]];
+    answer : Answer.t;
+    stats : Stats.t;
+  }
 end
 
 let fresh_stamp (st : ptr[State_data.t]) : int =
@@ -161,23 +140,30 @@ let fresh_stamp (st : ptr[State_data.t]) : int =
 let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
   let id = st.*.next_id in
   st.*.next_id <- Int.add id 1;
-  { Node_meta.id = id
-  ; st = st
-  ; height = 0
-  ; changed_at = 0
-  ; recomputed_at = (match leaf with true -> 0 | false -> -1)
-  ; verified_at = -1
-  ; necessary_count = 0
-  ; heap_index = -1
-  ; state = (match leaf with true -> Node_state.Clean | false -> Node_state.Stale)
-  ; force_recompute = false
-  ; verify_index = 0
-  ; comp_stamp = -1
-  ; work = 0
-  ; mark = -1
-  ; read_mark = -1
-  ; parents = [| |]
-  ; children = [| |]
-  ; new_children = [| |]
-  ; runner = None
+  {
+    Node_meta.id = id;
+    st = st;
+    height = 0;
+    changed_at = 0;
+    recomputed_at =
+      match leaf with
+      | true -> 0
+      | false -> -1;
+    verified_at = -1;
+    necessary_count = 0;
+    heap_index = -1;
+    state =
+      match leaf with
+      | true -> Node_state.Clean
+      | false -> Node_state.Stale;
+    force_recompute = false;
+    verify_index = 0;
+    comp_stamp = -1;
+    work = 0;
+    mark = -1;
+    read_mark = -1;
+    parents = [||];
+    children = [||];
+    new_children = [||];
+    runner = None;
   }

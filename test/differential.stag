@@ -4,7 +4,7 @@ module I = Sink.Incr
    formulas from scratch. *)
 
 module Rng = struct
-  type t = { seed : int }
+  type t = {seed : int}
 
   let next (r : ptr[t]) (bound : int) : int =
     let s = Int.band (Int.add (Int.mul r.*.seed 1103515245) 12345) 2147483647 in
@@ -23,22 +23,22 @@ end
 
 module Ref = struct
   (* An input or a cell. *)
-  type t =
-    | Input of int
-    | Cell of int
+  type t = Input of int | Cell of int
 end
 
 let inputs = 6
 let cells = 40
 
 let make_formulas (r : ptr[Rng.t]) : array[Formula.t] =
-  Array.init cells (fun (i : int) ->
-    let avail = Int.add inputs i in
-    match Rng.next r 4 with
-    | 0 -> Formula.Add (Rng.next r avail, Rng.next r avail)
-    | 1 -> Formula.If (Rng.next r avail, Rng.next r avail, Rng.next r avail)
-    | 2 -> Formula.Sum_first (Rng.next r avail, Rng.next r avail)
-    | _ -> Formula.Div (Rng.next r avail, Rng.next r avail))
+  Array.init
+    cells
+    (fun (i : int) ->
+       let avail = Int.add inputs i in
+       match Rng.next r 4 with
+       | 0 -> Formula.Add (Rng.next r avail, Rng.next r avail)
+       | 1 -> Formula.If (Rng.next r avail, Rng.next r avail, Rng.next r avail)
+       | 2 -> Formula.Sum_first (Rng.next r avail, Rng.next r avail)
+       | _ -> Formula.Div (Rng.next r avail, Rng.next r avail))
 
 (* Reference [j] of the [avail] references before a cell: inputs first. *)
 let ref_of (j : int) : Ref.t =
@@ -47,8 +47,10 @@ let ref_of (j : int) : Ref.t =
   | false -> Ref.Cell (Int.sub j inputs)
 
 (* From scratch: [None] for an error (division by zero). *)
-let eval (formulas : array[Formula.t]) (values : array[int]) : array[option[int]] =
-  let out : array[option[int]] = [| |] in
+let eval
+    (formulas : array[Formula.t])
+    (values : array[int]) : array[option[int]] =
+  let out : array[option[int]] = [||] in
   let get (j : int) : option[int] =
     match ref_of j with
     | Ref.Input k -> Some values.[k]
@@ -56,58 +58,60 @@ let eval (formulas : array[Formula.t]) (values : array[int]) : array[option[int]
   in
   Array.iter
     (fun (f : Formula.t) ->
-      let v =
-        match f with
-        | Formula.Add (a, b) ->
-          (match get a with
-           | None -> None
-           | Some x ->
-             (match get b with
+       let v =
+         match f with
+         | Formula.Add (a, b) ->
+           (match get a with
+            | None -> None
+            | Some x ->
+              match get b with
               | None -> None
-              | Some y -> Some (Int.rem (Int.add x y) 1000)))
-        | Formula.If (c, a, b) ->
-          (match get c with
-           | None -> None
-           | Some x ->
-             (match Int.gt (Int.rem x 2) 0 with
+              | Some y -> Some (Int.rem (Int.add x y) 1000))
+         | Formula.If (c, a, b) ->
+           (match get c with
+            | None -> None
+            | Some x ->
+              match Int.gt (Int.rem x 2) 0 with
               | true -> get a
-              | false -> get b))
-        | Formula.Sum_first (n, upto) ->
-          (match get n with
-           | None -> None
-           | Some k ->
-             let count = Int.rem (Core.Int.abs k) (Int.add upto 1) in
-             let loop (j : int) (acc : option[int]) =
-               match Int.lt j count with
-               | false -> acc
-               | true ->
-                 (match acc with
+              | false -> get b)
+         | Formula.Sum_first (n, upto) ->
+           (match get n with
+            | None -> None
+            | Some k ->
+              let count = Int.rem (Core.Int.abs k) (Int.add upto 1) in
+              let loop (j : int) (acc : option[int]) =
+                match Int.lt j count with
+                | false -> acc
+                | true ->
+                  match acc with
                   | None -> None
                   | Some s ->
-                    (match get j with
-                     | None -> None
-                     | Some x -> loop (Int.add j 1) (Some (Int.rem (Int.add s x) 1000))))
-             in
-             loop 0 (Some 0))
-        | Formula.Div (a, b) ->
-          (match get a with
+                    match get j with
+                    | None -> None
+                    | Some x ->
+                      loop (Int.add j 1) (Some (Int.rem (Int.add s x) 1000))
+              in
+              loop 0 (Some 0))
+         | Formula.Div (a, b) ->
+           match get a with
            | None -> None
            | Some x ->
-             (match get b with
-              | None -> None
-              | Some y ->
-                (match Int.equal (Int.rem y 5) 0 with
-                 | true -> None
-                 | false -> Some (Int.div x (Int.rem y 5)))))
-      in
-      Array.push out v)
+             match get b with
+             | None -> None
+             | Some y ->
+               match Int.equal (Int.rem y 5) 0 with
+               | true -> None
+               | false -> Some (Int.div x (Int.rem y 5))
+       in
+       Array.push out v)
     formulas;
   out
 
-let build (st : I.State.t) (formulas : array[Formula.t]) (vars : array[I.Var.t[int]])
-  : array[I.t[int]]
-  =
-  let nodes : array[I.t[int]] = [| |] in
+let build
+    (st : I.State.t)
+    (formulas : array[Formula.t])
+    (vars : array[I.Var.t[int]]) : array[I.t[int]] =
+  let nodes : array[I.t[int]] = [||] in
   let watched = Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars in
   let node_of (j : int) : I.t[int] =
     match ref_of j with
@@ -116,56 +120,67 @@ let build (st : I.State.t) (formulas : array[Formula.t]) (vars : array[I.Var.t[i
   in
   Array.iter
     (fun (f : Formula.t) ->
-      let n =
-        match f with
-        | Formula.Add (a, b) ->
-          let na = node_of a in
-          let nb = node_of b in
-          I.node st (fun (_ : unit) =>
-            let x = yield_from (I.read na) () in
-            let y = yield_from (I.read nb) () in
-            Int.rem (Int.add x y) 1000)
-        | Formula.If (c, a, b) ->
-          let nc = node_of c in
-          let na = node_of a in
-          let nb = node_of b in
-          I.node st (fun (_ : unit) =>
-            let x = yield_from (I.read nc) () in
-            match Int.gt (Int.rem x 2) 0 with
-            | true -> yield_from (I.read na) ()
-            | false -> yield_from (I.read nb) ())
-        | Formula.Sum_first (n, upto) ->
-          let nn = node_of n in
-          let prefix = Array.init upto (fun (j : int) -> node_of j) in
-          I.node st (fun (_ : unit) =>
-            let k = yield_from (I.read nn) () in
-            let count = Int.rem (Core.Int.abs k) (Int.add upto 1) in
-            let loop (j : int) (s : int) =
-              match Int.lt j count with
-              | false -> s
-              | true ->
-                let x = yield_from (I.read prefix.[j]) () in
-                loop (Int.add j 1) (Int.rem (Int.add s x) 1000)
-            in
-            loop 0 0)
-        | Formula.Div (a, b) ->
-          I.map2 (node_of a) (node_of b) (fun x y ->
-            match Int.equal (Int.rem y 5) 0 with
-            | true -> raise Division_by_zero
-            | false -> Int.div x (Int.rem y 5))
-      in
-      Array.push nodes n)
+       let n =
+         match f with
+         | Formula.Add (a, b) ->
+           let na = node_of a in
+           let nb = node_of b in
+           I.node
+             st
+             (fun (_ : unit) =>
+                let x = yield_from (I.read na) () in
+                let y = yield_from (I.read nb) () in
+                Int.rem (Int.add x y) 1000)
+         | Formula.If (c, a, b) ->
+           let nc = node_of c in
+           let na = node_of a in
+           let nb = node_of b in
+           I.node
+             st
+             (fun (_ : unit) =>
+                let x = yield_from (I.read nc) () in
+                match Int.gt (Int.rem x 2) 0 with
+                | true -> yield_from (I.read na) ()
+                | false -> yield_from (I.read nb) ())
+         | Formula.Sum_first (n, upto) ->
+           let nn = node_of n in
+           let prefix = Array.init upto (fun (j : int) -> node_of j) in
+           I.node
+             st
+             (fun (_ : unit) =>
+                let k = yield_from (I.read nn) () in
+                let count = Int.rem (Core.Int.abs k) (Int.add upto 1) in
+                let loop (j : int) (s : int) =
+                  match Int.lt j count with
+                  | false -> s
+                  | true ->
+                    let x = yield_from (I.read prefix.[j]) () in
+                    loop (Int.add j 1) (Int.rem (Int.add s x) 1000)
+                in
+                loop 0 0)
+         | Formula.Div (a, b) ->
+           I.map2
+             (node_of a)
+             (node_of b)
+             (fun x y ->
+                match Int.equal (Int.rem y 5) 0 with
+                | true -> raise Division_by_zero
+                | false -> Int.div x (Int.rem y 5))
+       in
+       Array.push nodes n)
     formulas;
   nodes
 
 let run (seed : int) (config : I.State.Config.t) (rounds : int) =
-  let r = Ptr.make { Rng.seed = seed } in
+  let r = Ptr.make {Rng.seed = seed} in
   let formulas = make_formulas r in
   let st = I.State.create_with config in
   let values = Array.init inputs (fun (_ : int) -> Rng.next r 100) in
   let vars = Array.map (fun (v : int) -> I.Var.create st v) values in
   let nodes = build st formulas vars in
-  let observers : array[option[I.Observer.t[int]]] = Array.init cells (fun (_ : int) -> None) in
+  let observers : array[option[I.Observer.t[int]]] =
+    Array.init cells (fun (_ : int) -> None)
+  in
   let mismatches = Ptr.make 0 in
   let checks = Ptr.make 0 in
   let round (_ : int) =
@@ -199,20 +214,21 @@ let run (seed : int) (config : I.State.Config.t) (rounds : int) =
     I.State.stabilize st;
     let expected = eval formulas values in
     let check (c : int) =
-        match observers.[c] with
-        | None -> ()
-        | Some o ->
-          checks.* <- Int.add checks.* 1;
-          let got =
-            match I.Observer.value o with
-            | I.Value.Value v -> Some v
-            | I.Value.Error _ | I.Value.Cycle -> None
-          in
-          (match equal got expected.[c] with
-           | true -> ()
-           | false ->
-             mismatches.* <- Int.add mismatches.* 1;
-             print_endline (Core.String.concat "" [ "mismatch at cell "; Int.to_string c ]))
+      match observers.[c] with
+      | None -> ()
+      | Some o ->
+        checks.* <- Int.add checks.* 1;
+        let got =
+          match I.Observer.value o with
+          | I.Value.Value v -> Some v
+          | I.Value.Error _ | I.Value.Cycle -> None
+        in
+        match equal got expected.[c] with
+        | true -> ()
+        | false ->
+          mismatches.* <- Int.add mismatches.* 1;
+          print_endline
+            (Core.String.concat "" ["mismatch at cell "; Int.to_string c])
     in
     let loop (c : int) =
       match Int.lt c cells with
@@ -235,24 +251,23 @@ let run (seed : int) (config : I.State.Config.t) (rounds : int) =
   print_endline
     (Core.String.concat
        ""
-       [ "seed "
-       ; Int.to_string seed
-       ; ": "
-       ; Int.to_string checks.*
-       ; " checks, "
-       ; Int.to_string mismatches.*
-       ; " mismatches; restores>0="
-       ; show (Int.gt (I.State.Stats.restores s) 0)
+       [
+         "seed ";
+         Int.to_string seed;
+         ": ";
+         Int.to_string checks.*;
+         " checks, ";
+         Int.to_string mismatches.*;
+         " mismatches; restores>0=";
+         show (Int.gt (I.State.Stats.restores s) 0);
        ])
 
 let%expect_test "random graphs agree with recomputing from scratch" =
   let checkpointing = I.State.Config.create 1 4096 4 in
   let plain = I.State.Config.create 1000000 4096 4 in
   Array.iter
-    (fun (seed : int) ->
-      run seed checkpointing 60;
-      run seed plain 60)
-    [| 1; 2; 3; 4; 5 |];
+    (fun (seed : int) -> run seed checkpointing 60; run seed plain 60)
+    [|1; 2; 3; 4; 5|];
   [%expect {|
     seed 1: 762 checks, 0 mismatches; restores>0=true
     seed 1: 762 checks, 0 mismatches; restores>0=false

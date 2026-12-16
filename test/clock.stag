@@ -1,4 +1,5 @@
 module I = Sink.Incr
+
 module U = Util
 
 let show_side (s : [`Before | `After]) =
@@ -11,21 +12,27 @@ let%expect_test "at and step_function" =
   let clock = I.Clock.create st 0 in
   let deadline = I.Clock.at clock 10 in
   let watch = I.map deadline (fun s -> U.log "deadline changed"; show_side s) in
-  let price = I.Clock.step_function clock 1 (Cons (Box.make ((5, 2), Cons (Box.make ((8, 3), Nil))))) in
+  let price =
+    I.Clock.step_function
+      clock
+      1
+      (Cons (Box.make ((5, 2), Cons (Box.make ((8, 3), Nil)))))
+  in
   let ow = I.Observer.create watch in
-  let op = I.Observer.create price in
+  let op = I.Observer.create (I.map price (fun p -> U.log "price changed"; p)) in
   let tick (t : int) =
     I.Clock.advance clock t;
     I.State.stabilize st;
     print_endline
       (Core.String.concat
          ""
-         [ "t="
-         ; Int.to_string (I.Clock.now clock)
-         ; " "
-         ; I.Observer.value_exn ow
-         ; " price="
-         ; Int.to_string (I.Observer.value_exn op)
+         [
+           "t=";
+           Int.to_string (I.Clock.now clock);
+           " ";
+           I.Observer.value_exn ow;
+           " price=";
+           Int.to_string (I.Observer.value_exn op);
          ])
   in
   tick 0;
@@ -36,9 +43,12 @@ let%expect_test "at and step_function" =
   tick 20;
   [%expect {|
     deadline changed
+    price changed
     t=0 Before price=1
     t=4 Before price=1
+    price changed
     t=5 Before price=2
+    price changed
     t=9 Before price=3
     deadline changed
     t=10 After price=3

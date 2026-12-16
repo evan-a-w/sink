@@ -1,4 +1,5 @@
 module I = Sink.Incr
+
 module U = Util
 
 let%expect_test "stabilizing with fuel pauses and resumes" =
@@ -6,27 +7,42 @@ let%expect_test "stabilizing with fuel pauses and resumes" =
   let a = I.Var.create st 1 in
   let wa = I.Var.watch a in
   let nodes =
-    Array.init 5 (fun (i : int) ->
-      I.map wa (fun x -> U.log (Core.String.concat "" [ "n"; Int.to_string i ]); Int.add x i))
+    Array.init
+      5
+      (fun (i : int) ->
+         I.map
+           wa
+           (fun x ->
+              U.log (Core.String.concat "" ["n"; Int.to_string i]);
+              Int.add x i))
   in
   let total =
-    I.node st (fun (_ : unit) =>
-      let loop (i : int) (acc : int) =
-        match Int.lt i 5 with
-        | false -> acc
-        | true ->
-          let x = yield_from (I.read nodes.[i]) () in
-          loop (Int.add i 1) (Int.add acc x)
-      in
-      loop 0 0)
+    I.node
+      st
+      (fun (_ : unit) =>
+         let loop (i : int) (acc : int) =
+           match Int.lt i 5 with
+           | false -> acc
+           | true ->
+             let x = yield_from (I.read nodes.[i]) () in
+             loop (Int.add i 1) (Int.add acc x)
+         in
+         loop 0 0)
   in
   let o = I.Observer.create total in
   let run_until_done _ =
     let loop (rounds : int) =
       match I.State.stabilize_with_fuel st 3 with
-      | `Done -> U.log (Core.String.concat "" [ "done after "; Int.to_string rounds; " rounds" ])
+      | `Done ->
+        U.log
+          (Core.String.concat
+             ""
+             ["done after "; Int.to_string rounds; " rounds"])
       | `Incomplete ->
-        U.log (Core.String.concat "" [ "paused; stabilizing="; show (I.State.is_stabilizing st) ]);
+        U.log
+          (Core.String.concat
+             ""
+             ["paused; stabilizing="; show (I.State.is_stabilizing st)]);
         loop (Int.add rounds 1)
     in
     loop 1
