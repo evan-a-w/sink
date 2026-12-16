@@ -310,7 +310,6 @@ let stream_runner
                 Run.Done (Handle.set_cache cell Node_value.Cycle)
               | Yield Req.Checkpoint -> Run.Checkpoint
               | Yield (Req.Emit_changed changed) -> Run.Done changed
-              | Return v -> absurd v
               | exception e -> ended_with (Node_value.Error e)
 
             (* Once ended, the operator keeps its last output (its error). *)

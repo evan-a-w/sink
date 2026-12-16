@@ -138,17 +138,19 @@ without checkpointing.
    same pattern.
 5. **The `RUNNER` interface is flat**, one package per node, instead of a
    frame package plus a shared `RUNNER_OPS` vtable. A nested package typed
-   `with type k = k` didn't type-check when this was written (being fixed on
-   stag `fix/incr-prereqs`). Bodies are monomorphised per call site anyway,
-   so a vtable would save a word per node and nothing else.
+   `with type k = k` didn't type-check when this was written. That's fixed on
+   stag `fix/incr-prereqs`, but the interface stays flat: bodies are
+   monomorphised per call site, so a shared vtable would save one word per
+   node and add an indirection.
 6. **`read_local` returns a `Borrow.t['a]`** (the handle), with
    `Borrow.with_value b f` lending `'a @ local` to `f`, instead of a
    `ptr['a] @ local read_only`. A local pointer into the cache can't be held
    in a copyable frame across later reads. This form is copyable, and makes
    the no-escape rule structural.
-7. **`read` is a coroutine literal**, not a hand-written state machine.
-   `yield_from` of a hand-written `Coroutine` instance makes the parent frame
-   uncopyable (`compiler-gaps.md` D).
+7. **`read` is a coroutine literal**, not a hand-written state machine. It
+   is `await` (which loops on `Need`/`Poisoned`) followed by reading the
+   cache. With `compiler-gaps.md` D fixed, a hand-written `Coroutine` would
+   also be copyable, but the literal is simpler and costs the same.
 8. **Resume argument is `unit`.** A body learns how its `Need` was answered
    from the graph: the needed node still on the stack means a cycle (see
    "Reads and cycles").
@@ -170,9 +172,13 @@ without checkpointing.
     `set_cutoff`), and `Expert.Node.swap_runner` replaces any node's runner
     at the start of the next stabilization. `Expert.Node.body_runner` builds
     one from a body.
-13. **Partial interfaces.** `incr.stag` has no `.stagi`: sealing it, even
-    with its own inferred interface, drops `Copy` from the frames `read`
-    returns (`compiler-gaps.md` B). The other modules have interfaces.
+13. **Interfaces.** `incr.stagi` seals the public API. Its frames are
+    `(a =[Req.t]=> r)[_ : Copy]`, so bodies holding them stay checkpointable
+    (`test/interface.stag`). Internals are hidden: the state, var, observer,
+    clock, emitter and expert types are abstract, and `Debug` exposes the
+    invariant checker and `is_necessary` for tests. `handle.stag` has no
+    `.stagi` yet, because sealing it crashes the compiler
+    (`compiler-gaps.md` E).
 14. **`bind_with cutoff`** adds a cutoff on a bind's result. The bind's
     right-hand side node is kept in its runner's frame (`Bind_frame`), and
     its dependencies are derived from what it read.

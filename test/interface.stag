@@ -1,0 +1,53 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* The frames [I.read] returns are sealed by incr.stagi as [[_ : Copy]]: a
+   body holding one (between reads, inside a loop) is still copyable, so it
+   is checkpointed and restored. *)
+let%expect_test "checkpointing through the sealed interface" =
+  let st = I.State.create_with (I.State.Config.create 1 4096 8) in
+  let vars = Array.init 3 (fun (i : int) -> I.Var.create st (Int.add i 1)) in
+  let inputs = Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let loop (i : int) (acc : int) =
+           match Int.lt i (Array.length inputs) with
+           | false -> acc
+           | true ->
+             let mut r = I.read inputs.[i] in
+             let x = yield_from &r () in
+             U.log (Core.String.concat "" ["read "; Int.to_string i]);
+             loop (Int.add i 1) (Int.add (Int.mul acc 10) x)
+         in
+         loop 0 0)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  I.Var.set vars.[2] 9;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    read 0
+    read 1
+    read 2
+    n = 123
+    read 2
+    n = 129
+    recomputes=2 restores=1 snapshots=2 cycles=0
+    |}]
+
+(* Copying a sealed read frame by hand. *)
+let%expect_test "a sealed read frame is copyable" =
+  let st = I.State.create () in
+  let a = I.Var.create st 5 in
+  let mut r = I.read (I.Var.watch a) in
+  let mut r2 = copy r in
+  free r2;
+  free r;
+  U.log "copied";
+  [%expect {| copied |}]

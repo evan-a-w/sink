@@ -1,10 +1,12 @@
 # Stag compiler gaps found while writing Incr
 
-These are the gaps I hit against stag `main` (046786da). Each has a minimal
+These are the gaps I hit against stag `main` (046786da), with their status on branch `fix/incr-prereqs`. Each has a minimal
 reproducer: one project with a `stag-project` file and a library `g`, built
 with `stag-build build`.
 
 ## A. A `yield_from` in argument position makes the frame uncopyable
+
+**Fixed** on stag `fix/incr-prereqs`.
 
 ```ocaml
 let child = fun (_ : unit) =>
@@ -33,6 +35,8 @@ Partial applications of known functions (and of toplevels) could be
 represented by their arguments, which would make them copyable.
 
 ## B. A sealing interface drops `Copy` from every coroutine frame it exports
+
+**Fixed** on stag `fix/incr-prereqs`.
 
 ```ocaml
 (* lib2/r.stag, library lib2 *)
@@ -67,6 +71,8 @@ with its `Copy` instance. The inferred interface should then carry it.
 
 ## C. `Return v -> absurd v` on a `never`-returning generic frame is "unused", but removing it is "non-exhaustive"
 
+**Fixed** on stag `fix/incr-prereqs`.
+
 ```ocaml
 let f {F : Free with type t = (unit =[int]=> never)['k]} (p : ptr[F.t] @ local) : int =
   match resume p () with
@@ -81,6 +87,8 @@ Return _`. The two checks disagree on whether `step[_, never]` has a
 stream runner hits this, so the build always prints that warning.)
 
 ## D. `yield_from` of a hand-written `Coroutine` instance makes the frame uncopyable
+
+**Fixed** on stag `fix/incr-prereqs`.
 
 ```ocaml
 type once = { started : bool }
@@ -116,6 +124,8 @@ DESIGN.md).
 
 ## E. Crash: Copy of a frame capturing `array[T]`, where T's `Copy` comes from a sealed file
 
+**Open**: it still crashes on stag `fix/incr-prereqs`.
+
 ```
 (* h/handle.stag *)
 type t['a] = {cell : ptr['a]}
@@ -150,3 +160,90 @@ depends on what other test files force. Until this is fixed, sink has **no
 `handle.stagi`** (a temporary workaround). Restore the interface (`type
 t['a]`, `implicit module Copy`, and the functions incr.stag uses) once this
 is fixed.
+
+## F. Compiled code segfaults when freeing snapshots of a frame holding `[_ : Copy]`-sealed child frames
+
+**Open** on stag `fix/incr-prereqs`. It crashes only with `-compiled`. The
+interpreter passes, and so does the compiled code if `h/h.stagi` is
+removed.
+
+```
+(* h/h.stag *)
+type t['a] = {cell : ptr['a]}
+implicit module T_copy ['a] : Copy with type t = t['a] = struct
+  type nonrec t = t['a]
+  let free (_ : t @ local) = ()
+  let copy (x : t) = x
+end
+let make (x : 'a) : t['a] = {cell = Ptr.make x}
+let read (n : t['a]) = fun (_ : unit) =>
+  yield 0;
+  n.cell.*
+(* h/h.stagi *)
+type t['a]
+implicit module T_copy ['a] : Copy with type t = t['a]
+val make : 'a -> t['a]
+val read : t['a] -> (unit =[int]=> 'a)[_ : Copy]
+(* g/a.stag (library g depends on h) *)
+module type R = sig
+  type k : unsized
+  val mut co : k
+  val restart : ptr[k] @ local -> unit
+  val step : ptr[k] @ local -> option[int]
+  val snapshot : ptr[k] @ local -> unit
+end
+
+let pack {C : Copy with type t = (unit =[int]=> int)['k]} (body : C.t) : (module R) =
+  (module struct
+    type k = C.t
+    let mut co = C.copy body
+    let snaps : array[box[C.t]] = [||]
+    let restart (p : ptr[C.t] @ local) =
+      let loop _ =
+        match Array.pop snaps with
+        | Some s -> C.free s.*; loop ()
+        | None -> ()
+      in
+      loop ();
+      C.free p.*;
+      p.* <- C.copy body
+    let step (p : ptr[C.t] @ local) =
+      match resume p () with
+      | Yield _ -> None
+      | Return r -> Some r
+    let snapshot (p : ptr[C.t] @ local) = Array.push snaps (Box.make (C.copy p.*))
+  end : R)
+
+let%expect_test "package, snapshots, restart" =
+  let inputs = Array.init 3 (fun (i : int) -> H.H.make (Int.add i 1)) in
+  let r = pack (fun (_ : unit) =>
+    let loop (i : int) (acc : int) =
+      match Int.lt i (Array.length inputs) with
+      | false -> acc
+      | true ->
+        let x = yield_from (H.H.read inputs.[i]) () in
+        loop (Int.add i 1) (Int.add (Int.mul acc 10) x)
+    in
+    loop 0 0) in
+  let module R = (val r : R) in
+  let run _ =
+    let loop _ =
+      match R.step (&R.co) with
+      | None -> R.snapshot (&R.co); loop ()
+      | Some v -> v
+    in
+    print_int (loop ())
+  in
+  run ();
+  R.restart (&R.co);
+  run ();
+  [%expect {| 123123 |}]
+```
+
+`stag-build test -compiled` fails with: `Crashed: killed by sigsegv`. The
+snapshots alone are fine. The crash is in `restart`, which `C.free`s the
+boxed snapshots (each suspended inside the sealed `read` child) and then the
+finished frame.
+
+Because of this, sink's `incr.stagi` makes every compiled test that restores
+or drops checkpoints crash. This is the only thing blocking the interface.

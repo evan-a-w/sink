@@ -103,8 +103,7 @@ let%expect_test "review: a cycle keeps itself necessary" =
   I.State.stabilize st;
   U.print_obs "a" o;
   I.Observer.disallow_future_use o;
-  print_endline
-    (show (I.Scope.is_necessary (I.Scope.Within (Sink.Handle.meta a))));
+  print_endline (show (I.Debug.is_necessary a));
   I.Var.set v 2;
   I.State.stabilize st;
   [%expect {|

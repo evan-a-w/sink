@@ -27,7 +27,7 @@ let o = I.Observer.create sum
 The commands use the `stag-build` binary from a stag checkout:
 
 ```sh
-stag-build test                                  # interpreter
+stag-build test                                  # interpreter (needs stag fix/incr-prereqs)
 nix develop ~/dev/stag -c stag-build test -compiled   # LLVM backend
 ```
 

@@ -44,7 +44,7 @@ module Cutoff = struct
 
   let never : t['a] = fun _ _ -> false
   let always : t['a] = fun _ _ -> true
-  let of_equal (f : 'a @ local -> 'a @ local -> bool) : t['a] = f
+  let of_equal (f : 'a @ local -> 'a @ local -> bool) : t['a] = fun a b -> f a b
   let equal {E : Eq} : t[E.t] = fun a b -> E.equal a b
 end
 
@@ -688,4 +688,6 @@ end
 module Debug = struct
   let invariant_violations (st : State.t) : array[string] =
     Scheduler.invariant_violations st
+
+  let is_necessary (n : t['a]) = Scheduler.is_necessary (Handle.meta n)
 end

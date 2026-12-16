@@ -1,0 +1,236 @@
+(* Self-adjusting computations whose node bodies are coroutines: see
+   DESIGN.md. *)
+
+module Req = Graph.Req
+
+module type RUNNER = Graph.RUNNER
+
+type req = Req.t
+type t['a] = Handle.t['a]
+
+val id : t['a] -> int
+val height : t['a] -> int
+
+module Value : sig
+  type t['a] = Value of 'a | Error of exn | Cycle
+
+  val get_exn : t['a] -> 'a
+end
+
+module Cutoff : sig
+  type t['a] = Graph.Cutoff.t['a]
+
+  val never : t['a]
+  val always : t['a]
+  val of_equal : ('a @ local -> 'a @ local -> bool) -> t['a]
+  val equal : {E : Eq} -> t[E.t]
+end
+
+module State : sig
+  module Config : sig
+    type t
+
+    val default : t
+
+    (* [create min_checkpoint_work max_checkpoint_frame_bytes
+       max_checkpoints_per_node]. *)
+    val create : int -> int -> int -> t
+  end
+
+  module Stats : sig
+    type t
+
+    val recomputes : t -> int
+    val verifications : t -> int
+    val restores : t -> int
+    val snapshots : t -> int
+    val cycles : t -> int
+  end
+
+  type t
+
+  val create_with : Config.t -> t
+  val create : unit -> t
+  val stabilize : t -> unit
+  val stabilize_with_fuel : t -> int -> [`Done | `Incomplete]
+  val is_stabilizing : t -> bool
+  val stabilization_num : t -> int
+  val stats : t -> Stats.t
+end
+
+val return : State.t -> 'a -> t['a]
+
+module Var : sig
+  type t['a]
+
+  implicit module Copy ['a] : Copy with type t = t['a]
+
+  val create_with : State.t -> Cutoff.t['a] -> 'a -> t['a]
+  val create : State.t -> 'a -> t['a]
+  val watch : t['a] -> Handle.t['a]
+
+  (* The latest value set. *)
+  val value : t['a] -> 'a
+
+  (* Takes effect at the next stabilization. *)
+  val set : t['a] -> 'a -> unit
+end
+
+module Observer : sig
+  type t['a]
+
+  val create : Handle.t['a] -> t['a]
+  val observing : t['a] -> Handle.t['a]
+
+  (* These raise while a stabilization is paused. *)
+  val value : t['a] -> Value.t['a]
+  val value_exn : t['a] -> 'a
+  val with_value : t['a] -> ('a @ local -> 'b) -> Value.t['b]
+
+  (* Runs after each stabilization in which the value changed. *)
+  val on_update_exn : t['a] -> (Value.t['a] -> unit) -> unit
+  val disallow_future_use : t['a] -> unit
+end
+
+val read : t['a] -> (unit =[Req.t]=> 'a)[_ : Copy]
+val read_result : t['a] -> (unit =[Req.t]=> Value.t['a])[_ : Copy]
+
+module Borrow : sig
+  type t['a]
+
+  implicit module Copy ['a] : Copy with type t = t['a]
+
+  val with_value : t['a] -> ('a @ local -> 'b) -> 'b
+end
+
+val read_local : t['a] -> (unit =[Req.t]=> Borrow.t['a])[_ : Copy]
+val checkpoint : unit -> (unit =[Req.t]=> unit)[_ : Copy]
+
+module Node_options : sig
+  type t['a] = {cutoff : Cutoff.t['a]; checkpoint : bool}
+
+  val default : unit -> t['a]
+end
+
+val node_with
+  :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+  -> State.t
+  -> Node_options.t['a]
+  -> C.t
+  -> t['a]
+
+val node
+  :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+  -> State.t
+  -> C.t
+  -> t['a]
+
+val map_with : Cutoff.t['b] -> t['a] -> ('a -> 'b) -> t['b]
+val map : t['a] -> ('a -> 'b) -> t['b]
+val map2_with : Cutoff.t['c] -> t['a] -> t['b] -> ('a -> 'b -> 'c) -> t['c]
+val map2 : t['a] -> t['b] -> ('a -> 'b -> 'c) -> t['c]
+val both : t['a] -> t['b] -> t['a * 'b]
+val bind_with : Cutoff.t['b] -> t['a] -> ('a -> t['b]) -> t['b]
+val bind : t['a] -> ('a -> t['b]) -> t['b]
+
+module Scope : sig
+  type t
+
+  val top : State.t -> t
+
+  (* The running computation's scope, or [top]. *)
+  val current : State.t -> t
+  val is_necessary : t -> bool
+end
+
+module Clock : sig
+  type t
+
+  val create : State.t -> int -> t
+  val now : t -> int
+  val watch_now : t -> Handle.t[int]
+
+  (* Raises if time would go backwards. *)
+  val advance : t -> int -> unit
+  val at : t -> int -> Handle.t[[`Before | `After]]
+  val step_function : t -> 'a -> list[int * 'a] -> Handle.t['a]
+end
+
+module Stream : sig
+  type emitter['a]
+
+  implicit module Emitter_copy ['a] : Copy with type t = emitter['a]
+
+  (* Sets the node's value, and ends the operator's epoch. *)
+  val emit : emitter['a] -> 'a -> (unit =[Req.t]=> unit)[_ : Copy]
+
+  val stateful_with
+    :  {F : Free with type t = (unit =[Req.t]=> never)['k]}
+    -> State.t
+    -> Cutoff.t['d]
+    -> (emitter['d] -> F.t)
+    -> Handle.t['d]
+
+  val stateful
+    :  {F : Free with type t = (unit =[Req.t]=> never)['k]}
+    -> State.t
+    -> (emitter['d] -> F.t)
+    -> Handle.t['d]
+end
+
+module Expert : sig
+  (* Nodes whose bodies may have effects: checkpointed only at explicit
+     [checkpoint ()]s, unless [Node_options.checkpoint]. *)
+  val node_with
+    :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    -> State.t
+    -> Node_options.t['a]
+    -> C.t
+    -> Handle.t['a]
+
+  val node
+    :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    -> State.t
+    -> C.t
+    -> Handle.t['a]
+
+  module Dependency : sig
+    type t['a]
+
+    val create : Handle.t['a] -> t['a]
+    val create_with_on_change : Handle.t['a] -> ('a @ local -> unit) -> t['a]
+    val value : t['a] -> 'a
+    val with_value : t['a] -> ('a @ local -> 'b) -> 'b
+  end
+
+  module Node : sig
+    type node['a] = Handle.t['a]
+    type t['a]
+
+    val watch : t['a] -> node['a]
+    val create_with : State.t -> Cutoff.t['a] -> (unit -> 'a) -> t['a]
+    val create : State.t -> (unit -> 'a) -> t['a]
+    val make_stale : t['a] -> unit
+
+    (* Edge changes take effect at the next stabilization. *)
+    val add_dependency : t['a] -> Dependency.t['b] -> unit
+    val remove_dependency : t['a] -> Dependency.t['b] -> unit
+    val set_cutoff : node['a] -> Cutoff.t['a] -> unit
+
+    (* Takes effect at the next stabilization. *)
+    val swap_runner : node['a] -> (module RUNNER) -> unit
+
+    val body_runner
+      :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+      -> node['a]
+      -> bool
+      -> C.t
+      -> (module RUNNER)
+  end
+end
+
+module Debug : sig
+  (* The violations of the scheduler's invariants (none: empty). *)
+  val invariant_violations : State.t -> array[string]
+  val is_necessary : t['a] -> bool
+end
