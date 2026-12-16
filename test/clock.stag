@@ -19,7 +19,9 @@ let%expect_test "at and step_function" =
       (Cons (Box.make ((5, 2), Cons (Box.make ((8, 3), Nil)))))
   in
   let ow = I.Observer.create watch in
-  let op = I.Observer.create (I.map price (fun p -> U.log "price changed"; p)) in
+  let op =
+    I.Observer.create (I.map price (fun p -> U.log "price changed"; p))
+  in
   let tick (t : int) =
     I.Clock.advance clock t;
     I.State.stabilize st;

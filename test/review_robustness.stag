@@ -1,0 +1,100 @@
+module I = Sink.Incr
+
+module U = Util
+
+let try_stabilize (st : I.State.t) =
+  match I.State.stabilize st with
+  | () -> U.log "stabilized"
+  | exception Failure s -> U.log (Core.String.concat "" ["raised: "; s])
+  | exception _ -> U.log "raised"
+
+(* An expert node's dependency list is mutated at once by remove_dependency,
+   while the static runner reading it may be suspended part-way (fuel): it
+   then indexes past the end of the list, from inside the scheduler. *)
+let%expect_test "review: remove_dependency while an expert node is suspended" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 10 in
+  let da = I.Expert.Dependency.create (I.Var.watch a) in
+  let db = I.Expert.Dependency.create (I.Var.watch b) in
+  let n = I.Expert.Node.create st (fun _ -> U.log "compute"; 0) in
+  I.Expert.Node.add_dependency n da;
+  I.Expert.Node.add_dependency n db;
+  let o = I.Observer.create (I.Expert.Node.watch n) in
+  I.State.stabilize st;
+  I.Var.set a 2;
+  (* Verify, start running, ask for a. *)
+  let _ = I.State.stabilize_with_fuel st 3 in
+  I.Expert.Node.remove_dependency n da;
+  I.Expert.Node.remove_dependency n db;
+  try_stabilize st;
+  print_endline (show (I.State.is_stabilizing st));
+  U.print_obs "n" o;
+  [%expect {|
+    compute
+    compute
+    stabilized
+    false
+    n = 0
+    |}]
+
+(* A cutoff runs outside the runner's exception handler: its exception
+   escapes stabilize and leaves the state stabilizing for good, with the node
+   on the stack, so every later stabilization raises again. *)
+let%expect_test "review: a raising cutoff wedges the state" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let n =
+    I.map_with (fun _ _ -> raise (Failure "cutoff")) wa (fun x -> Int.add x 1)
+  in
+  let other = I.map wa (fun x -> Int.mul x 100) in
+  let o = I.Observer.create n in
+  let oo = I.Observer.create other in
+  I.State.stabilize st;
+  I.Var.set a 2;
+  try_stabilize st;
+  print_endline (show (I.State.is_stabilizing st));
+  U.print_obs "n" o;
+  (* An error isn't a value, so the next value replaces it without the
+     cutoff. *)
+  I.Var.set a 3;
+  try_stabilize st;
+  U.print_obs "n" o;
+  U.print_obs "other" oo;
+  [%expect {|
+    stabilized
+    false
+    n = Error: cutoff
+    stabilized
+    n = 4
+    other = 300
+    |}]
+
+(* Nothing stops a node's computation from stabilizing the state it runs
+   in: the inner stabilization finishes the outer one's stack (the running
+   node included), then the outer one pops a stack that is already empty. *)
+let%expect_test "review: stabilize from inside a computation is not rejected" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let calls = Ptr.make 0 in
+  let n =
+    I.map
+      (I.Var.watch a)
+      (fun x ->
+         calls.* <- Int.add calls.* 1;
+         U.log "n";
+         (match Int.equal calls.* 1 with
+          | true -> try_stabilize st
+          | false -> ());
+         x)
+  in
+  let o = I.Observer.create n in
+  try_stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    n
+    raised: Incr: stabilize called during stabilization
+    stabilized
+    n = 1
+    |}]

@@ -14,9 +14,15 @@ module Cutoff = struct
   type t['a] = 'a @ local -> 'a @ local -> bool
 end
 
-(* What a node's body yields to the scheduler. *)
+(* What a node's body yields to the scheduler. [Poisoned d]: the body can't
+   go on, as its dependency [d] is on a cycle; a persistent operator stays
+   suspended there until [d] recovers. *)
 module Req = struct
-  type t = Need of ptr[Node_meta.t] | Checkpoint | Emit_changed of bool
+  type t =
+    | Need of ptr[Node_meta.t]
+    | Poisoned of ptr[Node_meta.t]
+    | Checkpoint
+    | Emit_changed of bool
 end
 
 (* What a runner's step reports to the scheduler. *)
@@ -24,17 +30,21 @@ module Run = struct
   type t = Need of ptr[Node_meta.t] | Checkpoint | Done of bool
 end
 
-(* How the latest [Need] was answered: [Cycle] when the needed node is itself
-   waiting, transitively, on the node that needs it. *)
+(* How a [Need] was answered: [Cycle] when the needed node is on the stack,
+   below the node needing it, so is itself waiting on it. *)
 module Answer = struct
   type t = Ready | Cycle
 end
 
-(* Where a (re)computation starts: from the body's start, or from a
-   checkpoint taken when [prefix] dependencies had been read, its body
-   suspended on [Need pending] (or on an explicit checkpoint, [None]). *)
+(* Where a (re)computation starts: from the body's start; from a checkpoint
+   taken when [prefix] reads had been made, its body suspended on
+   [Need pending] (or on an explicit checkpoint, [None]); or, for a
+   persistent operator, suspended on a [Need] still to be answered. *)
 module Start = struct
-  type t = Fresh | Restored of int * option[ptr[Node_meta.t]]
+  type t =
+    | Fresh
+    | Restored of int * option[ptr[Node_meta.t]]
+    | Waiting of ptr[Node_meta.t]
 end
 
 (* The [Need] a checkpointed body is suspended on, if any. *)
@@ -51,13 +61,27 @@ module type RUNNER = sig
   val adaptive : bool
   val start : ptr[k] @ local -> int -> Start.t
   val step : ptr[k] @ local -> Run.t
-  val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> unit
+  (* Whether the snapshot was kept. *)
+  val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> bool
 end
 
 module Node_state = struct
   type t = Clean | Stale | Verifying | Running
 end
 
+(* Edges: a computation's [reads] are logged in order (with repeats: the
+   index of a read locates checkpoints and the first changed dependency); its
+   [deps] are the distinct nodes it read. [parents] are the necessary nodes
+   whose [deps] hold this one. A node is necessary when observed or when it
+   has a parent: [parents] is kept exact (cycles included), so this needs no
+   count of its own.
+
+   Invariants, for a necessary node [n] that is not on the stack:
+   - if [n] is [Stale], it is in the heap, and none of its parents is
+     [Clean];
+   - [Verifying] and [Running] nodes are exactly those on the stack.
+   An unnecessary node has no parents, is not in the heap, and is known up to
+   date only if [Clean] with [verified_at] the current stabilization. *)
 module Node_meta = struct
   type t = {
     id : int;
@@ -66,18 +90,18 @@ module Node_meta = struct
     changed_at : int;
     recomputed_at : int;
     verified_at : int;
-    necessary_count : int;
+    observers : int;
     heap_index : int;
+    on_stack : bool;
     state : Node_state.t;
     force_recompute : bool;
     verify_index : int;
-    comp_stamp : int;
     work : int;
     mark : int;
-    read_mark : int;
     parents : array[ptr[t]];
-    children : array[ptr[t]];
-    new_children : array[ptr[t]];
+    reads : array[ptr[t]];
+    new_reads : array[ptr[t]];
+    deps : array[ptr[t]];
     runner : option[(module RUNNER)];
   }
 end
@@ -109,7 +133,42 @@ module Stats = struct
 end
 
 module Status = struct
-  type t = Idle | Stabilizing
+  type t = Idle | Stabilizing | Running_handlers
+end
+
+module Observer_entry = struct
+  type t = {
+    id : int;
+    meta : ptr[Node_meta.t];
+    active : bool;
+    handlers : array[unit -> unit];
+  }
+end
+
+(* Work lists of the graph traversals, kept to avoid allocating. Each belongs
+   to one traversal, none of which runs inside itself. *)
+module Scratch = struct
+  type t = {
+    stale : array[ptr[Node_meta.t]];
+    height : array[ptr[Node_meta.t]];
+    necessary : array[ptr[Node_meta.t]];
+    support : array[ptr[Node_meta.t]];
+    search : array[ptr[Node_meta.t]];
+    unsupported : array[ptr[Node_meta.t]];
+    link : array[ptr[Node_meta.t]];
+    unlink : array[ptr[Node_meta.t]];
+  }
+
+  let create (_ : unit) : t = {
+    stale = [||];
+    height = [||];
+    necessary = [||];
+    support = [||];
+    search = [||];
+    unsupported = [||];
+    link = [||];
+    unlink = [||];
+  }
 end
 
 module State_data = struct
@@ -122,9 +181,9 @@ module State_data = struct
     heap : array[ptr[Node_meta.t]];
     stack : array[ptr[Node_meta.t]];
     pending : array[unit -> unit];
-    after_stabilize : array[unit -> unit];
+    observers : array[ptr[Observer_entry.t]];
     current : option[ptr[Node_meta.t]];
-    answer : Answer.t;
+    scratch : Scratch.t;
     stats : Stats.t;
   }
 end
@@ -150,20 +209,20 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
       | true -> 0
       | false -> -1;
     verified_at = -1;
-    necessary_count = 0;
+    observers = 0;
     heap_index = -1;
+    on_stack = false;
     state =
       match leaf with
       | true -> Node_state.Clean
       | false -> Node_state.Stale;
     force_recompute = false;
     verify_index = 0;
-    comp_stamp = -1;
     work = 0;
     mark = -1;
-    read_mark = -1;
     parents = [||];
-    children = [||];
-    new_children = [||];
+    reads = [||];
+    new_reads = [||];
+    deps = [||];
     runner = None;
   }

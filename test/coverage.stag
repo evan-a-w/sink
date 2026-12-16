@@ -1,0 +1,296 @@
+module I = Sink.Incr
+
+module U = Util
+
+let fuel_until_done (st : I.State.t) (fuel : int) =
+  let loop (slices : int) =
+    match I.State.stabilize_with_fuel st fuel with
+    | `Done -> slices
+    | `Incomplete ->
+      U.check_invariants st;
+      loop (Int.add slices 1)
+  in
+  let n = loop 1 in
+  print_endline (Core.String.concat "" ["slices: "; Int.to_string n])
+
+let chain (st : I.State.t) (x : I.t[int]) (len : int) : I.t[int] =
+  let loop (i : int) (acc : I.t[int]) =
+    match Int.lt i len with
+    | false -> acc
+    | true -> loop (Int.add i 1) (I.map acc (fun v -> Int.add v 1))
+  in
+  let _ = st in
+  loop 0 x
+
+let%expect_test "observer changes while paused" =
+  let st = I.State.create () in
+  let a = I.Var.create st 0 in
+  let long = chain st (I.Var.watch a) 10 in
+  let other = I.map (I.Var.watch a) (fun x -> U.log "other"; Int.mul x 2) in
+  let o = I.Observer.create long in
+  (match I.State.stabilize_with_fuel st 3 with
+   | `Done -> U.log "done"
+   | `Incomplete -> U.log "paused");
+  (* Reading an observer while paused raises. *)
+  (match I.Observer.value o with
+   | _ -> U.log "read"
+   | exception Failure s -> U.log s);
+  let o2 = I.Observer.create other in
+  I.Observer.disallow_future_use o;
+  U.check_invariants st;
+  fuel_until_done st 3;
+  U.print_obs "other" o2;
+  U.check_invariants st;
+  [%expect {|
+    paused
+    Incr.Observer: value read during stabilization
+    other
+    slices: 10
+    other = 0
+    |}]
+
+let%expect_test "bind with checkpoints and fuel" =
+  let st = I.State.create_with (I.State.Config.create 1 4096 8) in
+  let which = I.Var.create st true in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 2 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let picked =
+    I.bind
+      (I.Var.watch which)
+      (fun w ->
+         match w with
+         | true -> chain st wa 3
+         | false -> chain st wb 3)
+  in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wa) () in
+         let p = yield_from (I.read picked) () in
+         U.log "n";
+         Int.add (Int.mul x 100) p)
+  in
+  let o = I.Observer.create n in
+  fuel_until_done st 2;
+  U.print_obs "n" o;
+  I.Var.set which false;
+  fuel_until_done st 2;
+  U.print_obs "n" o;
+  I.Var.set b 10;
+  fuel_until_done st 1;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    n
+    slices: 8
+    n = 104
+    n
+    slices: 9
+    n = 105
+    n
+    slices: 20
+    n = 113
+    recomputes=15 restores=3 snapshots=1 cycles=0
+    |}]
+
+let%expect_test "nested binds" =
+  let st = I.State.create () in
+  let outer = I.Var.create st 0 in
+  let inner = I.Var.create st 0 in
+  let leaves = Array.init 4 (fun (i : int) -> I.Var.create st (Int.mul i 10)) in
+  let n =
+    I.bind
+      (I.Var.watch outer)
+      (fun o ->
+         U.log "outer rhs";
+         I.bind
+           (I.Var.watch inner)
+           (fun i ->
+              U.log "inner rhs";
+              I.Var.watch leaves.[Int.add (Int.mul o 2) i]))
+  in
+  let ob = I.Observer.create n in
+  let step (o : int) (i : int) =
+    I.Var.set outer o;
+    I.Var.set inner i;
+    I.State.stabilize st;
+    U.print_obs "n" ob;
+    U.check_invariants st
+  in
+  step 0 0;
+  step 0 1;
+  step 1 1;
+  step 1 0;
+  (* A leaf no longer reachable through the binds doesn't recompute. *)
+  I.Var.set leaves.[1] 99;
+  I.State.stabilize st;
+  U.print_obs "n" ob;
+  [%expect {|
+    outer rhs
+    inner rhs
+    n = 0
+    inner rhs
+    outer rhs
+    inner rhs
+    n = 10
+    inner rhs
+    outer rhs
+    inner rhs
+    n = 30
+    inner rhs
+    outer rhs
+    inner rhs
+    n = 20
+    n = 20
+    |}]
+
+let%expect_test "bind_with cuts off equal results" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let n =
+    I.bind_with
+      (I.Cutoff.equal {Int_ord})
+      (I.Var.watch a)
+      (fun x -> I.return st (Int.rem x 2))
+  in
+  let after = I.map n (fun x -> U.log "after"; x) in
+  let o = I.Observer.create after in
+  I.State.stabilize st;
+  I.Var.set a 3;
+  I.State.stabilize st;
+  U.print_obs "after" o;
+  I.Var.set a 4;
+  I.State.stabilize st;
+  U.print_obs "after" o;
+  [%expect {|
+    after
+    after = 1
+    after
+    after = 0
+    |}]
+
+let%expect_test "streams and expert nodes under fuel" =
+  let st = I.State.create () in
+  let input = I.Var.create st 1 in
+  let wi = I.Var.watch input in
+  let sum =
+    I.Stream.stateful
+      st
+      (fun (e : I.Stream.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (acc : int) =
+             let x = yield_from (I.read wi) () in
+             let nonrec acc = Int.add acc x in
+             yield_from (I.Stream.emit e acc) ();
+             loop acc
+           in
+           loop 0)
+  in
+  let deps = Array.init 3 (fun (i : int) -> I.Var.create st i) in
+  let total = Ptr.make 0 in
+  let ex =
+    I.Expert.Node.create
+      st
+      (fun _ ->
+         total.* <- Int.add total.* 1;
+         Array.fold_left
+           (fun acc (v : I.Var.t[int]) -> Int.add acc (I.Var.value v))
+           0
+           deps)
+  in
+  Array.iter
+    (fun (v : I.Var.t[int]) ->
+       I.Expert.Node.add_dependency
+         ex
+         (I.Expert.Dependency.create (I.Var.watch v)))
+    deps;
+  let os = I.Observer.create (chain st sum 2) in
+  let oe = I.Observer.create (chain st (I.Expert.Node.watch ex) 2) in
+  fuel_until_done st 1;
+  U.print_obs "sum" os;
+  U.print_obs "expert" oe;
+  I.Var.set input 5;
+  I.Var.set deps.[2] 100;
+  fuel_until_done st 1;
+  U.print_obs "sum" os;
+  U.print_obs "expert" oe;
+  print_int total.*;
+  [%expect {|
+    slices: 19
+    sum = 3
+    expert = 5
+    slices: 27
+    sum = 8
+    expert = 103
+    2
+    |}]
+
+let%expect_test "raising on_update callbacks don't skip the others" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let o = I.Observer.create (I.Var.watch a) in
+  I.Observer.on_update_exn o (fun _ -> U.log "first");
+  I.Observer.on_update_exn o (fun _ -> raise (Failure "boom"));
+  I.Observer.on_update_exn o (fun _ -> U.log "third");
+  (match I.State.stabilize st with
+   | () -> U.log "stabilized"
+   | exception Failure s -> U.log (Core.String.concat "" ["raised: "; s]));
+  print_endline (show (I.State.is_stabilizing st));
+  (* After disallow_future_use, no callback runs. *)
+  I.Observer.disallow_future_use o;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.log "end";
+  [%expect {|
+    first
+    third
+    raised: boom
+    false
+    end
+    |}]
+
+let%expect_test "a stream recovers when its cycle is broken" =
+  let st = I.State.create () in
+  let through = I.Var.create st true in
+  let sheet : array[I.t[int]] = [||] in
+  let src = I.Var.create st 1 in
+  let ws = I.Var.watch src in
+  let picked =
+    I.bind
+      (I.Var.watch through)
+      (fun t ->
+         match t with
+         | true -> sheet.[0]
+         | false -> ws)
+  in
+  let s =
+    I.Stream.stateful
+      st
+      (fun (e : I.Stream.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (n : int) =
+             let x = yield_from (I.read picked) () in
+             yield_from (I.Stream.emit e (Int.add x n)) ();
+             loop (Int.add n 1)
+           in
+           loop 0)
+  in
+  Array.push sheet s;
+  let o = I.Observer.create s in
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set through false;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set src 10;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  [%expect {|
+    s = Cycle
+    s = 1
+    s = 11
+    |}]

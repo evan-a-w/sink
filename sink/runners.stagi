@@ -21,8 +21,15 @@ val static_runner
 
 val lift_value : (unit -> 'a) -> Graph.Node_value.t['a]
 
+module Bind_frame : sig
+  type t['b]
+
+  implicit module Free ['b] : Free with type t = t['b]
+end
+
 val bind_runner
-  :  ptr[Graph.Node_cell.t['b]]
+  :  {B : Free with type t = Bind_frame.t['b]}
+  -> ptr[Graph.Node_cell.t['b]]
   -> Handle.t['a]
   -> ('a -> Handle.t['b])
   -> (module Graph.RUNNER)

@@ -80,6 +80,8 @@ let value_runner
             let step (p : ptr[C.t] @ local) : Run.t =
               match resume p () with
               | Yield (Req.Need m) -> Run.Need m
+              | Yield (Req.Poisoned _) ->
+                Run.Done (Handle.set_cache cell Node_value.Cycle)
               | Yield Req.Checkpoint -> Run.Checkpoint
               | Yield (Req.Emit_changed _) ->
                 Run.Done
@@ -100,7 +102,7 @@ let value_runner
                 (pending : option[ptr[Node_meta.t]])
                 (max : int) =
               match Int.le max 0 with
-              | true -> ()
+              | true -> false
               | false ->
                 (match Int.ge (Array.length snaps) max with
                  | true ->
@@ -123,7 +125,8 @@ let value_runner
                     Snap.index = index;
                     pending = pending;
                     frame = Box.make (C.copy p.*);
-                  }
+                  };
+                true
           end : RUNNER)
 
 (* The Handle.state of a runner with a fixed sequence of dependencies: how many it
@@ -133,9 +136,9 @@ module Static = struct
 
   let initial : t = {stage = 0; cycle = false}
 
-  (* After asking for a dependency, notes the scheduler's answer. *)
-  let note (p : ptr[t] @ local) (st : ptr[Graph.State_data.t]) =
-    match Scheduler.take_answer st with
+  (* After asking for [d], notes the scheduler's answer. *)
+  let note (p : ptr[t] @ local) (d : ptr[Node_meta.t]) =
+    match Scheduler.answer d with
     | Answer.Cycle -> p.*.cycle <- true
     | Answer.Ready -> ()
 end
@@ -158,7 +161,7 @@ let static_runner
             let step (p : ptr[Static.t] @ local) : Run.t =
               let stage = p.*.stage in
               (match Int.gt stage 0 with
-               | true -> Static.note p (dep (Int.sub stage 1)).*.st
+               | true -> Static.note p (dep (Int.sub stage 1))
                | false -> ());
               match Int.lt stage (count ()) with
               | true ->
@@ -171,7 +174,7 @@ let static_runner
                 (_ : int)
                 (_ : option[ptr[Node_meta.t]])
                 (_ : int) =
-              ()
+              false
           end : RUNNER)
 
 let lift_value (f : unit -> 'b) : Node_value.t['b] =
@@ -186,73 +189,95 @@ let cell_rhs (f : unit -> 'r) : result['r, Node_value.t['b]] =
   | exception Graph.Cycle_error -> Error Node_value.Cycle
   | exception e -> Error (Node_value.Error e)
 
+module Bind_frame = struct
+  (* [stage] as in [Static]; [rhs] is the node the last [f] gave. *)
+  type t['b] = {stage : int; cycle : bool; rhs : option[Handle.t['b]]}
+
+  implicit module Free ['b] : Free with type t = t['b] = struct
+    type nonrec t = t['b]
+
+    let free (_ : t @ local) = ()
+  end
+end
+
 (* [f]'s result is read as a dynamic dependency, so the nodes of the result
    of an earlier [f] are no longer needed once it changes. *)
 let bind_runner
+    {B : Free with type t = Bind_frame.t['b]}
     (cell : ptr[Node_cell.t['b]])
     (a : Handle.t['a])
     (f : 'a -> Handle.t['b]) : (module RUNNER) =
-  let mut rhs : option[Handle.t['b]] = None in
   (module struct
-            type k = Static.t
+            type k = B.t
 
-            let mut co = Static.initial
+            let mut co = {Bind_frame.stage = 0; cycle = false; rhs = None}
             let frame_bytes = 0
             let adaptive = false
 
-            (* Unless its left-hand side changed, the right-hand side is kept, and
-               only re-read. *)
-            let start (p : ptr[Static.t] @ local) (k : int) : Start.t =
-              match rhs with
+            (* Unless its left-hand side changed (its first read), the
+               right-hand side is kept, and only re-read. *)
+            let start (p : ptr[k] @ local) (k : int) : Start.t =
+              p.*.cycle <- false;
+              match p.*.rhs with
               | Some r ->
                 (match Int.ge k 1 with
                  | true ->
-                   p.* <- {Static.stage = 2; cycle = false};
+                   p.*.stage <- 2;
                    Start.Restored (1, Some (Handle.meta r))
                  | false ->
-                   p.* <- Static.initial;
+                   p.*.stage <- 0;
                    Start.Fresh)
               | None ->
-                p.* <- Static.initial;
+                p.*.stage <- 0;
                 Start.Fresh
 
-            let step (p : ptr[Static.t] @ local) : Run.t =
+            let note (p : ptr[k] @ local) (d : ptr[Node_meta.t]) =
+              match Scheduler.answer d with
+              | Answer.Cycle -> p.*.cycle <- true
+              | Answer.Ready -> ()
+
+            let step (p : ptr[k] @ local) : Run.t =
               match p.*.stage with
               | 0 ->
                 p.*.stage <- 1;
                 Run.Need (Handle.meta a)
               | 1 ->
-                (Static.note p (Handle.state a);
+                (note p (Handle.meta a);
                  match p.*.cycle with
                  | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
                  | false ->
                    match cell_rhs (fun _ -> f (Handle.cache_exn a.cell)) with
                    | Ok r ->
-                     rhs <- Some r;
+                     p.*.rhs <- Some r;
                      p.*.stage <- 2;
                      Run.Need (Handle.meta r)
-                   | Error v -> Run.Done (Handle.set_cache cell v))
+                   | Error v ->
+                     p.*.rhs <- None;
+                     Run.Done (Handle.set_cache cell v))
               | _ ->
-                match rhs with
+                match p.*.rhs with
                 | None ->
                   Run.Done
                     (Handle.set_cache
                        cell
                        (Node_value.Error (Failure "Incr.bind")))
                 | Some r ->
-                  Static.note p (Handle.state a);
+                  note p (Handle.meta r);
                   match p.*.cycle with
                   | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
                   | false -> Run.Done (Handle.set_cache cell r.cell.*.cache)
 
             let snapshot
-                (_ : ptr[Static.t] @ local)
+                (_ : ptr[k] @ local)
                 (_ : int)
                 (_ : option[ptr[Node_meta.t]])
                 (_ : int) =
-              ()
+              false
           end : RUNNER)
 
+(* A persistent operator, resumed each epoch until it emits. A [Need]
+   answered by a cycle leaves it suspended on that [Need], with the node's
+   value [Cycle], to be asked again when the needed node changes. *)
 let stream_runner
     {F : Free with type t = (unit =[Req.t]=> never)['k]}
     (cell : ptr[Node_cell.t['d]])
@@ -264,29 +289,49 @@ let stream_runner
             let frame_bytes = Handle.size_behind &co
             let adaptive = false
             let mut ended = false
-            let start (_ : ptr[k] @ local) (_ : int) : Start.t = Start.Fresh
+            let mut waiting : option[ptr[Node_meta.t]] = None
+
+            let start (_ : ptr[k] @ local) (_ : int) : Start.t =
+              match waiting with
+              | Some d -> Start.Waiting d
+              | None -> Start.Fresh
 
             let ended_with (v : Node_value.t['d]) : Run.t =
               ended <- true;
               Run.Done (Handle.set_cache cell v)
+
+            let resume_body (p : ptr[k] @ local) : Run.t =
+              match resume p () with
+              | Yield (Req.Need m) ->
+                waiting <- Some m;
+                Run.Need m
+              | Yield (Req.Poisoned m) ->
+                waiting <- Some m;
+                Run.Done (Handle.set_cache cell Node_value.Cycle)
+              | Yield Req.Checkpoint -> Run.Checkpoint
+              | Yield (Req.Emit_changed changed) -> Run.Done changed
+              | Return v -> absurd v
+              | exception e -> ended_with (Node_value.Error e)
 
             (* Once ended, the operator keeps its last output (its error). *)
             let step (p : ptr[k] @ local) : Run.t =
               match ended with
               | true -> Run.Done false
               | false ->
-                match resume p () with
-                | Yield (Req.Need m) -> Run.Need m
-                | Yield Req.Checkpoint -> Run.Checkpoint
-                | Yield (Req.Emit_changed changed) -> Run.Done changed
-                | Return v -> absurd v
-                | exception Graph.Cycle_error -> ended_with Node_value.Cycle
-                | exception e -> ended_with (Node_value.Error e)
+                match waiting with
+                | None -> resume_body p
+                | Some d ->
+                  match Scheduler.answer d with
+                  | Answer.Cycle ->
+                    Run.Done (Handle.set_cache cell Node_value.Cycle)
+                  | Answer.Ready ->
+                    waiting <- None;
+                    resume_body p
 
             let snapshot
                 (_ : ptr[k] @ local)
                 (_ : int)
                 (_ : Pending.t)
                 (_ : int) =
-              ()
+              false
           end : RUNNER)

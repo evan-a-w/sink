@@ -1,0 +1,150 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* m reads d, then e (whose computation reads d too, overwriting d's
+   read_mark), then d again: m's children are [d; e; d]. Edges are added once
+   per distinct child (commit_children) but removed once per occurrence
+   (became_unnecessary), so dropping m's observer takes d's necessity away
+   from q, which still observes it. *)
+let%expect_test "review: an interleaved repeated read corrupts necessity counts" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let d = I.map (I.Var.watch v) (fun x -> U.log "d"; x) in
+  let e = I.map d (fun x -> Int.add x 1) in
+  let m =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read d) () in
+         let y = yield_from (I.read e) () in
+         let z = yield_from (I.read d) () in
+         Int.add x (Int.add y z))
+  in
+  let q = I.map d (fun x -> U.log "q"; Int.mul x 10) in
+  let oq = I.Observer.create q in
+  let om = I.Observer.create m in
+  I.State.stabilize st;
+  U.print_obs "q" oq;
+  U.print_obs "m" om;
+  I.Observer.disallow_future_use om;
+  I.Var.set v 2;
+  I.State.stabilize st;
+  U.print_obs "q" oq;
+  [%expect {|
+    d
+    q
+    q = 10
+    m = 4
+    d
+    q
+    q = 20
+    |}]
+
+(* x was verified in stabilization 2 (w changed); its child c was last
+   verified in 1. Re-observing x in the same idle period keeps x [Clean] but
+   marks c [Stale] without marking x: the invariant mark_stale relies on
+   (a stale node's necessary parents are stale) is broken, so a later change
+   under c stops at c and never reaches x. *)
+let%expect_test "review: re-observing leaves a stale child under a clean parent" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let w = I.Var.create st 0 in
+  let c = I.map (I.Var.watch v) (fun x -> U.log "c"; Int.add x 1) in
+  let x =
+    I.map2 c (I.Var.watch w) (fun a b -> U.log "x"; Int.add (Int.mul a 10) b)
+  in
+  let o = I.Observer.create x in
+  I.State.stabilize st;
+  I.Var.set w 1;
+  I.State.stabilize st;
+  U.print_obs "x" o;
+  I.Observer.disallow_future_use o;
+  let o = I.Observer.create x in
+  I.Var.set v 5;
+  I.State.stabilize st;
+  U.print_obs "x" o;
+  I.Var.set v 6;
+  I.State.stabilize st;
+  U.print_obs "x" o;
+  [%expect {|
+    c
+    x
+    x
+    x = 21
+    c
+    x
+    x = 61
+    c
+    x
+    x = 71
+    |}]
+
+(* Necessity is a reference count, and the nodes on a cycle reference each
+   other: once found, a cycle stays necessary (and keeps recomputing) after
+   its last observer is gone. *)
+let%expect_test "review: a cycle keeps itself necessary" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let wv = I.Var.watch v in
+  let sheet : array[I.t[int]] = [||] in
+  let a =
+    I.node
+      st
+      (fun (_ : unit) =>
+         U.log "a";
+         let x = yield_from (I.read wv) () in
+         let y = yield_from (I.read sheet.[0]) () in
+         Int.add x y)
+  in
+  let b = I.map a (fun x -> U.log "b"; Int.add x 1) in
+  Array.push sheet b;
+  let o = I.Observer.create a in
+  I.State.stabilize st;
+  U.print_obs "a" o;
+  I.Observer.disallow_future_use o;
+  print_endline
+    (show (I.Scope.is_necessary (I.Scope.Within (Sink.Handle.meta a))));
+  I.Var.set v 2;
+  I.State.stabilize st;
+  [%expect {|
+    a
+    a = Cycle
+    false
+    |}]
+
+(* p reads s only while flag is true. p is observed again (s becomes
+   necessary as p's old child, and is marked stale, but not scheduled), then s
+   is observed too (its count goes 1 -> 2, so add_observer doesn't schedule
+   it either). p recomputes without s: s is left necessary and stale with no
+   stale ancestor, so nothing ever recomputes it. *)
+let%expect_test "review: a node made stale by became_necessary can be orphaned" =
+  let st = I.State.create () in
+  let flag = I.Var.create st true in
+  let v = I.Var.create st 1 in
+  let wf = I.Var.watch flag in
+  let s = I.map (I.Var.watch v) (fun x -> U.log "s"; Int.mul x 10) in
+  let p =
+    I.node
+      st
+      (fun (_ : unit) =>
+         match yield_from (I.read wf) () with
+         | true -> yield_from (I.read s) ()
+         | false -> 0)
+  in
+  let op = I.Observer.create p in
+  I.State.stabilize st;
+  I.Observer.disallow_future_use op;
+  (* s changes while unobserved; flag changes so that p recomputes. *)
+  I.Var.set v 2;
+  I.Var.set flag false;
+  I.State.stabilize st;
+  let _op = I.Observer.create p in
+  let os = I.Observer.create s in
+  I.State.stabilize st;
+  U.print_obs "s" os;
+  [%expect {|
+    s
+    s
+    s = 20
+    |}]

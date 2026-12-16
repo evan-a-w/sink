@@ -24,22 +24,30 @@ let size_behind (_ : ptr['a] @ local) : int =
   Stag.Layout.size_of (type 'a : Stag.Type.t['a])
 
 (* Stores a node's new value, returning whether it changed: by its cutoff
-   between values, a cycle stays a cycle, and anything else changes. *)
+   between values, a cycle stays a cycle, and anything else changes. A cutoff
+   that raises makes the value that error. *)
 let set_cache (cell : ptr[Node_cell.t['a]]) (nv : Node_value.t['a]) : bool =
-  let changed =
+  let nonrec nv =
     match cell.*.cache with
     | Node_value.Value old ->
       (match nv with
-       | Node_value.Value nw -> Bool.not (cell.*.cutoff old nw)
-       | Node_value.Unset | Node_value.Error _ | Node_value.Cycle -> true)
+       | Node_value.Value nw ->
+         (match cell.*.cutoff old nw with
+          | true -> None
+          | false -> Some nv
+          | exception e -> Some (Node_value.Error e))
+       | Node_value.Unset | Node_value.Error _ | Node_value.Cycle -> Some nv)
     | Node_value.Cycle ->
       (match nv with
-       | Node_value.Cycle -> false
-       | Node_value.Unset | Node_value.Value _ | Node_value.Error _ -> true)
-    | Node_value.Unset | Node_value.Error _ -> true
+       | Node_value.Cycle -> None
+       | Node_value.Unset | Node_value.Value _ | Node_value.Error _ -> Some nv)
+    | Node_value.Unset | Node_value.Error _ -> Some nv
   in
-  cell.*.cache <- nv;
-  changed
+  match nv with
+  | None -> false
+  | Some v ->
+    cell.*.cache <- v;
+    true
 
 (* The value of a node read by a computation: an error or cycle propagates to
    the reader, as an exception its runner stores. *)

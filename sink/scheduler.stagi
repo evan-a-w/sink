@@ -7,13 +7,16 @@ val stabilize_with_fuel : ptr[Graph.State_data.t] -> int -> bool
 val enqueue : ptr[Graph.State_data.t] -> (unit -> unit) -> unit
 val leaf_changed : ptr[Graph.Node_meta.t] -> unit
 val force_stale : ptr[Graph.Node_meta.t] -> unit
-val add_observer : ptr[Graph.Node_meta.t] -> unit
-val remove_observer : ptr[Graph.Node_meta.t] -> unit
+val add_observer_entry : ptr[Graph.State_data.t] -> ptr[Graph.Observer_entry.t] -> unit
+val remove_observer_entry : ptr[Graph.State_data.t] -> ptr[Graph.Observer_entry.t] -> unit
 val is_necessary : ptr[Graph.Node_meta.t] -> bool
 
 (* From the running node's body: whether a node it reads can be read at once,
    with no suspension (the read is then recorded). *)
 val try_read_now : ptr[Graph.Node_meta.t] -> bool
 
-(* How the running node's last [Need] was answered. *)
-val take_answer : ptr[Graph.State_data.t] -> Graph.Answer.t
+(* How a [Need] of the node, by the running node, was answered. *)
+val answer : ptr[Graph.Node_meta.t] -> Graph.Answer.t
+
+(* The violations of the graph's invariants (none: empty). *)
+val invariant_violations : ptr[Graph.State_data.t] -> array[string]

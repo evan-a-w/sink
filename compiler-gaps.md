@@ -113,3 +113,40 @@ The parent frame should hold just the child (`once`), with the instance
 resolved statically. Because of this, Incr's `read` can't be a cheap
 hand-written state machine; it's a coroutine literal instead (see
 DESIGN.md).
+
+## E. Crash: Copy of a frame capturing `array[T]`, where T's `Copy` comes from a sealed file
+
+```
+(* h/handle.stag *)
+type t['a] = {cell : ptr['a]}
+implicit module Copy ['a] : Copy with type t = t['a] = struct
+  type nonrec t = t['a]
+  let free (_ : t @ local) = ()
+  let copy (x : t) = x
+end
+(* h/handle.stagi *)
+type t['a] = {cell : ptr['a]}
+implicit module Copy ['a] : Copy with type t = t['a]
+(* h/h.stag *)
+type t['a] = Handle.t['a]
+let read (n : t['a]) = fun (_ : unit) => yield 0; n.cell.*
+let node {C : Copy with type t = (unit =[int]=> 'a)['k]} (body : C.t) : C.t = C.copy body
+(* g/a.stag, library g depends on h *)
+let make (inputs : array[H.H.t[int]]) =
+  H.H.node (fun (_ : unit) =>
+    let loop (i : int) (acc : int) =
+      match Int.lt i (Array.length inputs) with
+      | false -> acc
+      | true ->
+        let x = yield_from (H.H.read inputs.[i]) () in
+        loop (Int.add i 1) (Int.add acc x)
+    in
+    loop 0 0)
+```
+
+The compiler crashes with `Uncaught exception: ("Program_env.toplevel: not
+found" (name H.Handle.Copy.free))`. It doesn't always happen in sink: it
+depends on what other test files force. Until this is fixed, sink has **no
+`handle.stagi`** (a temporary workaround). Restore the interface (`type
+t['a]`, `implicit module Copy`, and the functions incr.stag uses) once this
+is fixed.

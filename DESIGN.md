@@ -25,16 +25,76 @@ first (it may run other bodies) and resumes the reader, which reads the
 cache. If `m` is already up to date, the read returns at once without
 yielding.
 
-Each recomputation records the reads in order. When it finishes, the new
-read list is diffed with the old one: parents that are no longer read lose
-this node as a child (and their necessity), and new parents gain it. Heights
-are raised when needed, and lifted along the children.
+### Edges and necessity
 
-A cycle is found when a `Need` targets a node already on the stack of running
-computations. Every node on the cycle gets `Cycle`, and readers see it as
-`Cycle_error` (or as `Value.Cycle` through `read_result`). An exception
-escaping a body becomes `Error e` for that node only. Both recover when their
-inputs change.
+Each computation logs its reads in order, repeats included, in `reads`. The
+index of a read locates checkpoints and the first dependency that changed.
+`deps` holds the distinct nodes it read. When a computation finishes,
+`commit` diffs the new `deps` with the old ones, using marks rather than
+counts.
+
+`parents` holds the necessary nodes whose `deps` contain this one, and it's
+kept exact. A node is necessary when it is observed or has a parent. That is
+derived, not a count kept in sync by hand. When a node loses an observer or a
+parent, `lost_support` searches up its parents for an observed node. In an
+acyclic graph, every ancestor without parents is observed, so the search
+follows one path. A cycle that nothing observed reaches anymore is dropped as
+a whole, so a cycle can't keep itself necessary.
+
+### Invariants
+
+They're written down on `Graph.Node_meta`. In short:
+- A necessary `Stale` node is in the heap, and none of its parents is
+  `Clean`.
+- The `Verifying` and `Running` nodes are exactly those on the stack.
+- An unnecessary node has no parents and isn't in the heap.
+
+`mark_stale`, `became_necessary` and `drop` are the only functions that move
+nodes between these states. `Incr.Debug.invariant_violations` checks
+everything above, plus each node's height against its dependencies, and its
+`deps` against its dependencies' `parents`. The differential tests run it
+after every stabilization and between fuel slices.
+
+### Reads and cycles
+
+Reading a node that isn't up to date yields `Need m`. The scheduler brings
+`m` up to date first (running other bodies if it must) and resumes the reader.
+The reader learns how it was answered from the graph itself: if `m` is still
+on the stack, it is waiting on the reader, which is a cycle
+(`Scheduler.answer`). There's no side channel. A node already up to date is
+read without yielding.
+
+If a dependency is on a cycle (or its value is `Cycle`), `read` and
+`read_local` yield `Poisoned m`. A body node then becomes `Cycle`. A stream
+operator stays suspended on `m`, and carries on, state intact, once `m`
+recovers. `read_result` returns `Value.Cycle` instead. An exception escaping a
+body becomes `Error e` for that node only. A raising cutoff becomes `Error`
+for its node.
+
+### Robustness
+
+- **Exceptions escaping a stabilization.** These are a raising `Var.set`
+  callback in the queue, or an on-update handler. The stabilization aborts:
+  the computations on the stack are reset to restart from their start, and
+  the state is left paused but consistent, so the next `stabilize` finishes
+  it.
+- **Handlers.** On-update handlers run after the stabilization ends. Each
+  runs even if an earlier one raised, and the first exception is re-raised
+  afterwards. `disallow_future_use` removes an observer's handlers.
+- **Re-entrancy.** `stabilize` from inside a computation or a handler
+  raises.
+- **Reading while paused.** `Observer.value` and `with_value` raise while a
+  stabilization is paused.
+- **Changes between stabilizations.** `Var.set` and the Expert edge changes
+  are queued and applied at the start of the next stabilization. Each var is
+  queued at most once, and applies its latest value.
+
+### Scratch buffers
+
+The graph traversals (`mark_stale`, height propagation, `became_necessary`,
+`lost_support`, `commit`) reuse growable arrays kept in `State_data.scratch`.
+They aren't allocated per call. Stag's `region_`/`local` arrays can't grow,
+so a region-allocated scratch buffer would need a size bound.
 
 ### Adaptive checkpointing
 
@@ -90,8 +150,8 @@ without checkpointing.
    `yield_from` of a hand-written `Coroutine` instance makes the parent frame
    uncopyable (`compiler-gaps.md` D).
 8. **Resume argument is `unit`.** A body learns how its `Need` was answered
-   (ready, or a cycle) through `Scheduler.take_answer`, a per-state slot
-   written just before resuming it.
+   from the graph: the needed node still on the stack means a cycle (see
+   "Reads and cycles").
 9. **Errors.** `Value.t = Value | Error of exn | Cycle`. A cycle raises
    `Graph.Cycle_error` to readers and to `Observer.value_exn` (exceptions
    can't carry `'a`). `Observer.on_update_exn` runs after stabilization.
@@ -113,7 +173,10 @@ without checkpointing.
 13. **Partial interfaces.** `incr.stag` has no `.stagi`: sealing it, even
     with its own inferred interface, drops `Copy` from the frames `read`
     returns (`compiler-gaps.md` B). The other modules have interfaces.
-14. **`Scope`** is `top`, `current` (the running computation) and
+14. **`bind_with cutoff`** adds a cutoff on a bind's result. The bind's
+    right-hand side node is kept in its runner's frame (`Bind_frame`), and
+    its dependencies are derived from what it read.
+15. **`Scope`** is `top`, `current` (the running computation) and
     `is_necessary`. Nodes made by a `bind`'s right-hand side are dropped when
     the bind stops reading them, through ordinary necessity tracking. There's
     no separate scope invalidation.

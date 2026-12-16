@@ -212,6 +212,7 @@ let run (seed : int) (config : I.State.Config.t) (rounds : int) =
     in
     loop 0;
     I.State.stabilize st;
+    Util.check_invariants st;
     let expected = eval formulas values in
     let check (c : int) =
       match observers.[c] with

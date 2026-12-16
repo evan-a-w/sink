@@ -32,3 +32,11 @@ let print_stats (st : I.State.t) =
        ])
 
 let log (s : string) = print_endline s
+
+(* Prints each violation of the scheduler's invariants (nothing when they
+   hold). *)
+let check_invariants (st : I.State.t) =
+  Array.iter
+    (fun (v : string) ->
+       print_endline (Core.String.concat "" ["INVARIANT: "; v]))
+    (I.Debug.invariant_violations st)

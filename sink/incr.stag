@@ -91,9 +91,9 @@ module State = struct
         heap = [||];
         stack = [||];
         pending = [||];
-        after_stabilize = [||];
+        observers = [||];
         current = None;
-        answer = Answer.Ready;
+        scratch = Graph.Scratch.create ();
         stats = {
           Graph.Stats.recomputes = 0;
           verifications = 0;
@@ -114,7 +114,7 @@ module State = struct
   let is_stabilizing (st : t) =
     match st.*.status with
     | Status.Stabilizing -> true
-    | Status.Idle -> false
+    | Status.Idle | Status.Running_handlers -> false
 
   let stabilization_num (st : t) = st.*.stabilization
   let stats (st : t) : Stats.t = st.*.stats
@@ -125,7 +125,7 @@ let return (st : State.t) (x : 'a) : t['a] =
 
 module Var = struct
   module Cell = struct
-    type t['a] = {node : Node_cell.t['a]; latest : 'a}
+    type t['a] = {node : Node_cell.t['a]; latest : 'a; queued : bool}
   end
 
   type t['a] = {var : ptr[Cell.t['a]]}
@@ -139,44 +139,70 @@ module Var = struct
 
   let create_with (st : State.t) (cutoff : Cutoff.t['a]) (x : 'a) : t['a] =
     let node = Handle.leaf_cell st (Node_value.Value x) in
-    {var = Ptr.make {Cell.node = {node with cutoff = cutoff}; latest = x}}
+    {
+      var =
+        Ptr.make
+          {Cell.node = {node with cutoff = cutoff}; latest = x; queued = false};
+    }
 
   let create (st : State.t) (x : 'a) : t['a] = create_with st Cutoff.never x
   let watch (v : t['a]) : .Sink.Incr.t['a] = {cell = Ptr.at v.var (.node)}
   let value (v : t['a]) : 'a = v.var.*.latest
 
-  (* Takes effect at the next stabilization. *)
+  (* Takes effect at the next stabilization, with the latest value set. *)
   let set (v : t['a]) (x : 'a) =
     v.var.*.latest <- x;
-    let node = watch v in
-    Scheduler.enqueue
-      (Handle.state node)
-      (fun _ ->
-         match Handle.set_cache node.cell (Node_value.Value x) with
-         | true -> Scheduler.leaf_changed (Handle.meta node)
-         | false -> ())
+    match v.var.*.queued with
+    | true -> ()
+    | false ->
+      v.var.*.queued <- true;
+      let node = watch v in
+      Scheduler.enqueue
+        (Handle.state node)
+        (fun _ ->
+           v.var.*.queued <- false;
+           match
+             Handle.set_cache node.cell (Node_value.Value v.var.*.latest)
+           with
+           | true -> Scheduler.leaf_changed (Handle.meta node)
+           | false -> ())
 end
 
 module Observer = struct
-  module Data = struct
-    type t = {active : bool}
-  end
-
-  type t['a] = {node : .Sink.Incr.t['a]; data : ptr[Data.t]}
+  type t['a] = {node : .Sink.Incr.t['a]; entry : ptr[Graph.Observer_entry.t]}
 
   let create (n : .Sink.Incr.t['a]) : t['a] =
-    Scheduler.add_observer (Handle.meta n);
-    {node = n; data = Ptr.make {Data.active = true}}
+    let st = Handle.state n in
+    let entry =
+      Ptr.make
+        {
+          Graph.Observer_entry.id = Graph.fresh_stamp st;
+          meta = Handle.meta n;
+          active = true;
+          handlers = [||];
+        }
+    in
+    Scheduler.add_observer_entry st entry;
+    {node = n; entry = entry}
 
   let check_active (o : t['a]) =
-    match o.data.*.active with
+    match o.entry.*.active with
     | true -> ()
     | false -> raise (Failure "Incr.Observer: used after disallow_future_use")
+
+  (* Values are only read between stabilizations: during one, they may be
+     out of date. *)
+  let check_readable (o : t['a]) =
+    check_active o;
+    match (Handle.state o.node).*.status with
+    | Status.Stabilizing ->
+      raise (Failure "Incr.Observer: value read during stabilization")
+    | Status.Idle | Status.Running_handlers -> ()
 
   let observing (o : t['a]) : .Sink.Incr.t['a] = o.node
 
   let value (o : t['a]) : Value.t['a] =
-    check_active o;
+    check_readable o;
     match o.node.cell.*.cache with
     | Node_value.Unset -> raise (Failure "Incr.Observer.value: not stabilized")
     | v -> Value.of_node_value v
@@ -184,7 +210,7 @@ module Observer = struct
   let value_exn (o : t['a]) : 'a = Value.get_exn (value o)
 
   let with_value (o : t['a]) (f : 'a @ local -> 'b) : Value.t['b] =
-    check_active o;
+    check_readable o;
     match o.node.cell.*.cache with
     | Node_value.Value v -> Value.Value (f v)
     | Node_value.Error e -> Value.Error e
@@ -193,45 +219,65 @@ module Observer = struct
       raise (Failure "Incr.Observer.with_value: not stabilized")
 
   (* [f] runs after each stabilization in which the node's value changed
-     (the first after it was computed included). *)
+     (the first after it was computed included), until the observer is
+     disallowed. *)
   let on_update_exn (o : t['a]) (f : Value.t['a] -> unit) =
     check_active o;
     let m = Handle.meta o.node in
     let last = Ptr.make (-1) in
     Array.push
-      m.*.st.*.after_stabilize
+      o.entry.*.handlers
       (fun _ ->
-         match o.data.*.active with
-         | false -> ()
-         | true ->
-           match o.node.cell.*.cache with
-           | Node_value.Unset -> ()
-           | v ->
-             match Int.gt m.*.changed_at last.* with
-             | false -> ()
-             | true ->
-               last.* <- m.*.st.*.stabilization;
-               f (Value.of_node_value v))
+         match o.node.cell.*.cache with
+         | Node_value.Unset -> ()
+         | v ->
+           match Int.gt m.*.changed_at last.* with
+           | false -> ()
+           | true ->
+             last.* <- m.*.st.*.stabilization;
+             f (Value.of_node_value v))
 
   let disallow_future_use (o : t['a]) =
-    match o.data.*.active with
-    | false -> ()
-    | true ->
-      o.data.*.active <- false;
-      Scheduler.remove_observer (Handle.meta o.node)
+    Scheduler.remove_observer_entry (Handle.state o.node) o.entry
 end
 
 (* Reading primitives, run with [yield_from]. A read of a node already up to
    date returns at once, without suspending the body. *)
+(* Waits until [n] is up to date and not on a cycle. *)
+let await (n : t['a]) =
+  fun (_ : unit) =>
+    let loop _ =
+      let ready =
+        match Scheduler.try_read_now (Handle.meta n) with
+        | true -> true
+        | false ->
+          yield Req.Need (Handle.meta n);
+          match Scheduler.answer (Handle.meta n) with
+          | Answer.Cycle -> false
+          | Answer.Ready -> true
+      in
+      let cycle =
+        match n.cell.*.cache with
+        | Node_value.Cycle -> true
+        | Node_value.Unset | Node_value.Value _ | Node_value.Error _ -> false
+      in
+      match ready with
+      | true ->
+        (match cycle with
+         | false -> ()
+         | true ->
+           yield Req.Poisoned (Handle.meta n);
+           loop ())
+      | false ->
+        yield Req.Poisoned (Handle.meta n);
+        loop ()
+    in
+    loop ()
+
 let read (n : t['a]) =
   fun (_ : unit) =>
-    match Scheduler.try_read_now (Handle.meta n) with
-    | true -> Handle.cache_exn n.cell
-    | false ->
-      yield Req.Need (Handle.meta n);
-      match Scheduler.take_answer (Handle.state n) with
-      | Answer.Cycle -> raise Graph.Cycle_error
-      | Answer.Ready -> Handle.cache_exn n.cell
+    yield_from (await n) ();
+    Handle.cache_exn n.cell
 
 let read_result (n : t['a]) =
   fun (_ : unit) =>
@@ -239,7 +285,7 @@ let read_result (n : t['a]) =
     | true -> Value.of_node_value n.cell.*.cache
     | false ->
       yield Req.Need (Handle.meta n);
-      match Scheduler.take_answer (Handle.state n) with
+      match Scheduler.answer (Handle.meta n) with
       | Answer.Cycle -> Value.Cycle
       | Answer.Ready -> Value.of_node_value n.cell.*.cache
 
@@ -267,14 +313,8 @@ end
 
 let read_local (n : t['a]) =
   fun (_ : unit) =>
-    let b = {Borrow.node = n} in
-    match Scheduler.try_read_now (Handle.meta n) with
-    | true -> b
-    | false ->
-      yield Req.Need (Handle.meta n);
-      match Scheduler.take_answer (Handle.state n) with
-      | Answer.Cycle -> raise Graph.Cycle_error
-      | Answer.Ready -> b
+    yield_from (await n) ();
+    {Borrow.node = n}
 
 let checkpoint (_ : unit) = fun (_ : unit) => yield Req.Checkpoint
 
@@ -350,9 +390,11 @@ let both (a : t['a]) (b : t['b]) : t['a * 'b] = map2 a b (fun x y -> (x, y))
 
 (* [f]'s result is read as a dynamic dependency, so the nodes of the result
    of an earlier [f] are no longer needed once it changes. *)
-let bind (a : t['a]) (f : 'a -> t['b]) : t['b] =
-  let cell = Handle.computed_cell (Handle.state a) Cutoff.never in
+let bind_with (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> t['b]) : t['b] =
+  let cell = Handle.computed_cell (Handle.state a) cutoff in
   Handle.install cell (Runners.bind_runner cell a f)
+
+let bind (a : t['a]) (f : 'a -> t['b]) : t['b] = bind_with Cutoff.never a f
 
 module Scope = struct
   type t = Top of State.t | Within of ptr[Node_meta.t]
@@ -434,9 +476,7 @@ module Clock = struct
         | false ->
           match l with
           | Nil -> acc
-          | Cons b ->
-            match b.* with
-            | (_, v), rest -> loop (Int.sub k 1) v rest
+          | Cons b -> match b.* with (_, v), rest -> loop (Int.sub k 1) v rest
       in
       loop i init steps
     in
@@ -542,17 +582,20 @@ module Expert = struct
       let m = Ptr.at cell (.meta) in
       let compute (cycle : bool) =
         let since = m.*.recomputed_at in
-        Array.iter
-          (fun (e : Edge.t) ->
-             match Int.gt e.meta.*.changed_at since with
-             | true -> e.changed ()
-             | false -> ())
-          (Array.copy edges);
+        let run _ =
+          Array.iter
+            (fun (e : Edge.t) ->
+               match Int.gt e.meta.*.changed_at since with
+               | true -> e.changed ()
+               | false -> ())
+            edges;
+          f ()
+        in
         Handle.set_cache
           cell
           (match cycle with
            | true -> Node_value.Cycle
-           | false -> Runners.lift_value f)
+           | false -> Runners.lift_value run)
       in
       let node =
         Handle.install
@@ -572,45 +615,52 @@ module Expert = struct
       let m = Handle.meta n.node in
       Scheduler.enqueue m.*.st (fun _ -> Scheduler.force_stale m)
 
+    (* Changes to the dependencies, like those to variables, take effect at
+       the next stabilization, as a computation of the node may be under
+       way. *)
     let add_dependency (n : t['a]) (d : Dependency.t['b]) =
-      Array.push
-        n.edges
-        {
-          Edge.id = d.id;
-          meta = Handle.meta d.node;
-          changed =
-            fun _ ->
-              match d.on_change with
-              | None -> ()
-              | Some f ->
-                match d.node.cell.*.cache with
-                | Node_value.Value v -> f v
-                | Node_value.Unset | Node_value.Error _ | Node_value.Cycle ->
-                  ();
-        };
-      make_stale n
+      let m = Handle.meta n.node in
+      let edge = {
+        Edge.id = d.id;
+        meta = Handle.meta d.node;
+        changed =
+          fun _ ->
+            match d.on_change with
+            | None -> ()
+            | Some f ->
+              match d.node.cell.*.cache with
+              | Node_value.Value v -> f v
+              | Node_value.Unset | Node_value.Error _ | Node_value.Cycle -> ();
+      } in
+      Scheduler.enqueue
+        m.*.st
+        (fun _ -> Array.push n.edges edge; Scheduler.force_stale m)
 
     let remove_dependency (n : t['a]) (d : Dependency.t['b]) =
-      let len = Array.length n.edges in
-      let loop i =
-        match Int.lt i len with
-        | false -> ()
-        | true ->
-          match Int.equal n.edges.[i].id d.id with
-          | true ->
-            let shift j =
-              match Int.lt j (Int.sub len 1) with
-              | false -> ()
-              | true ->
-                n.edges.[j] <- n.edges.[Int.add j 1];
-                shift (Int.add j 1)
-            in
-            shift i;
-            let _ = Array.pop n.edges in
-            make_stale n
-          | false -> loop (Int.add i 1)
-      in
-      loop 0
+      let m = Handle.meta n.node in
+      Scheduler.enqueue
+        m.*.st
+        (fun _ ->
+           let len = Array.length n.edges in
+           let shift j =
+             match Int.lt j (Int.sub len 1) with
+             | false -> ()
+             | true ->
+               n.edges.[j] <- n.edges.[Int.add j 1];
+               shift (Int.add j 1)
+           in
+           let loop i =
+             match Int.lt i len with
+             | false -> ()
+             | true ->
+               match Int.equal n.edges.[i].id d.id with
+               | true ->
+                 shift i;
+                 let _ = Array.pop n.edges in
+                 Scheduler.force_stale m
+               | false -> loop (Int.add i 1)
+           in
+           loop 0)
 
     let set_cutoff (n : node['a]) (c : Cutoff.t['a]) = n.cell.*.cutoff <- c
 
@@ -632,4 +682,10 @@ module Expert = struct
         (body : C.t) : (module RUNNER) =
       Runners.value_runner {C} n.cell adaptive body
   end
+end
+
+(* Checks of the scheduler's invariants, for tests. *)
+module Debug = struct
+  let invariant_violations (st : State.t) : array[string] =
+    Scheduler.invariant_violations st
 end
