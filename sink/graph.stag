@@ -115,6 +115,16 @@ module Component = struct
        is split into its strongly connected components once none is, or
        before a read relies on it being one. *)
     needs_split : bool;
+    (* For a cycle, when [out_valid]: the dependencies of its members (in
+       it or not, possibly repeated), running members' new reads included.
+       Edges are added as they're read; dropping one invalidates it. *)
+    out : array[ptr[Node_meta.t]];
+    out_valid : bool;
+    (* Scratch for finding cycles. *)
+    scc_stamp : int;
+    scc_index : int;
+    scc_low : int;
+    scc_on_stack : bool;
   }
 end
 
@@ -241,7 +251,6 @@ end
    to one traversal, none of which runs inside itself. *)
 module Scratch = struct
   type t = {
-    stale : array[ptr[Node_meta.t]];
     comps : array[ptr[Component.t]];
     dropped : array[ptr[Component.t]];
     unlink : array[int];
@@ -251,7 +260,6 @@ module Scratch = struct
   }
 
   let create (_ : unit) : t = {
-    stale = [||];
     comps = [||];
     dropped = [||];
     unlink = [||];
@@ -336,6 +344,12 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
           busy_since = -1;
           adjust_index = -1;
           needs_split = false;
+          out = [||];
+          out_valid = false;
+          scc_stamp = -1;
+          scc_index = 0;
+          scc_low = 0;
+          scc_on_stack = false;
           mark = -1;
         };
     changed_at = 0;

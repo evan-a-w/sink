@@ -113,10 +113,9 @@ let%expect_test "review3: splits forget the verifications of unnecessary nodes" 
 
 (* A flower: h (an expert node, which asks for all its dependencies even on
    a cycle) reads n petals p_i = h + 1. Each petal closes a new cycle
-   through h, found one at a time: each [found_cycle] searches the whole
-   component found so far (Tarjan from h), so building the component costs
-   n^2/2. Known gap (DESIGN.md): it needs the search to skip known
-   components, through their outgoing edges. *)
+   through h, found one at a time. The search treats the cycle found so far
+   as one vertex, through its edges out, and merges the petal into it (small
+   into large), so each costs O(1). *)
 let flower (n : int) : int =
   let st = I.State.create () in
   let hs : array[I.t[int]] = [||] in
@@ -140,7 +139,7 @@ let flower (n : int) : int =
 
 let%expect_test "review3: a cycle found one petal at a time" =
   scaling "flower" 100 flower;
-  [%expect {| flower: x3.9 SUPERLINEAR |}]
+  [%expect {| flower: x1.9 linear |}]
 
 (* A ring of n expert nodes, each also reading the node two ahead (a chord).
    Removing every chord leaves the ring a cycle. The edges dropped while its

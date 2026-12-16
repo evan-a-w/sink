@@ -186,6 +186,15 @@ node of a strongly connected component is `Cycle`.
 - `read_result` catches only cycles the reader isn't part of: a dependency
   whose value is `Cycle` gives `Value.Cycle`, but a cycle through the reader
   poisons it like `read`.
+- Finding a cycle searches the graph of components, not of nodes: a known
+  cycle is a single vertex, whose edges out are its `out` list (its
+  members' dependencies and running members' new reads, appended as they're
+  read, pruned of edges within it as the search meets them, rebuilt after
+  an edge of a member is dropped). The cycle's components are merged into
+  the one with the most members (small into large), whose support, height
+  and `out` are updated from the smaller ones' members alone. So a cycle
+  grown one edge at a time costs O(1) per edge (`test/review3_perf.stag`,
+  flower), not a search of the whole cycle each time.
 - A merge changes the meaning of the members computed as if not on the
   cycle: those off the stack are forced to rerun, and a verification that
   reaches a read of a member of the verifier's cycle, without the verifier
@@ -260,13 +269,6 @@ opaque to the library.
 
 ### Known gaps
 
-- Finding a cycle searches the strongly connected component of the needed
-  node from scratch (Tarjan, bounded by heights), including the members of
-  components it already knows are cycles. A cycle grown one edge at a time
-  (an expert node reading n nodes that each read it) costs n^2/2
-  (`test/review3_perf.stag`, flower). The fix is to skip known components
-  through lists of their outgoing edges, maintained across commits and
-  merges (small into large).
 - Stabilizing a state from within a node's body of another state, whose
   bodies then read nodes of the first, isn't detected: the fast path of such
   a read trusts the first state's running computation (the outer body),

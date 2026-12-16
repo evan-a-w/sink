@@ -253,6 +253,12 @@ let fresh_comp
       busy_since = Graph.fresh_stamp st;
       adjust_index = -1;
       needs_split = false;
+      out = [||];
+      out_valid = false;
+      scc_stamp = -1;
+      scc_index = 0;
+      scc_low = 0;
+      scc_on_stack = false;
       mark = -1;
     }
 
@@ -283,7 +289,10 @@ let set_height (st : ptr[State_data.t]) (c : ptr[Component.t]) (h : int) =
 
 (* The height [c] needs: above its members' dependencies in other
    components. *)
-let required_height (c : ptr[Component.t]) : int =
+let required_height_of
+    (c : ptr[Component.t])
+    (members : array[ptr[Node_meta.t]])
+    (least : int) : int =
   Array.fold_left
     (fun acc (m : ptr[Node_meta.t]) ->
        Array.fold_left
@@ -293,8 +302,11 @@ let required_height (c : ptr[Component.t]) : int =
             | false -> Core.Int.max acc (Int.add (height d.node) 1))
          acc
          m.*.deps)
-    0
-    c.*.members
+    least
+    members
+
+let required_height (c : ptr[Component.t]) : int =
+  required_height_of c c.*.members 0
 
 (* The adjust-heights heap: components bucketed by height, processed in
    increasing order, each raising its parents in other components above it.
@@ -524,7 +536,18 @@ let unlink
    once they have theirs (children first, as in Incremental). A member not
    known up to date becomes [Stale], and so does one reading a [Stale]
    dependency. *)
-let became_necessary (st : ptr[State_data.t]) (c : ptr[Component.t]) =
+(* [c] became necessary, or (when [partial]) its [members], whose
+   dependencies aren't linked, did as part of it. *)
+let became_necessary_members
+    (st : ptr[State_data.t])
+    (c : ptr[Component.t])
+    (members : array[ptr[Node_meta.t]])
+    (partial : bool) =
+  let members_of (t : ptr[Component.t]) =
+    match Int.equal t.*.id c.*.id with
+    | true -> members
+    | false -> t.*.members
+  in
   (* [mark]: [pushed] while waiting to be expanded, [expanded] while its
      dependencies are, [finished] after. *)
   let pushed = Graph.fresh_stamp st in
@@ -536,7 +559,14 @@ let became_necessary (st : ptr[State_data.t]) (c : ptr[Component.t]) =
   Array.push work c;
   let finish (t : ptr[Component.t]) =
     t.*.mark <- finished;
-    let h = required_height t in
+    let h =
+      match (partial, Int.equal t.*.id c.*.id) with
+      | true, true ->
+        (* Its other members were necessary: their dependencies are below
+           its height. *)
+        required_height_of t members t.*.height
+      | _ -> required_height t
+    in
     (match Int.equal h t.*.height with
      | true -> ()
      | false -> set_height st t h);
@@ -570,7 +600,7 @@ let became_necessary (st : ptr[State_data.t]) (c : ptr[Component.t]) =
                 | false -> mark_stale x)
            | Node_state.Stale -> mark_stale x
            | Node_state.Verifying | Node_state.Running -> ())
-      t.*.members
+      (members_of t)
   in
   let loop _ =
     let n = Array.length work in
@@ -612,10 +642,13 @@ let became_necessary (st : ptr[State_data.t]) (c : ptr[Component.t]) =
                     each (Int.add j 1)
                 in
                 each 0)
-             t.*.members);
+             (members_of t));
       loop ()
   in
   loop ()
+
+let became_necessary (st : ptr[State_data.t]) (c : ptr[Component.t]) =
+  became_necessary_members st c c.*.members false
 
 (* Drops the components of [st.scratch.dropped] that are still unsupported:
    their members leave the heap and unlink their dependencies, which may
@@ -877,14 +910,77 @@ let sccs (st : ptr[State_data.t]) (c : ptr[Component.t]) =
     (fun (y : ptr[Node_meta.t]) -> Int.equal y.*.comp.*.id c.*.id)
     c.*.members
 
-(* The nodes on a cycle with [root] in the graph of dependencies and the
-   running nodes' new reads. A necessary node's dependencies are necessary,
-   and those in other components lower (heights invariant): a path from a
-   necessary node back to [root] or to the stack (the nodes with other
-   edges) only goes through nodes at least as high as a necessary one of
-   them, so the search skips lower necessary nodes. Unnecessary nodes have
-   no maintained heights, and are all searched. *)
-let cycle_with (st : ptr[State_data.t]) (root : ptr[Node_meta.t]) =
+(* The edges of a cycle [c] leaving it (and possibly some within it, and
+   repeated), from [out]: rebuilt if invalid, and pruned of those within it
+   (each pruned once, until [c] changes). *)
+let out_edges (st : ptr[State_data.t]) (c : ptr[Component.t]) =
+  let out = c.*.out in
+  (match c.*.out_valid with
+   | true -> ()
+   | false ->
+     Array.clear out;
+     Array.iter
+       (fun (x : ptr[Node_meta.t]) ->
+          let n = edge_count x in
+          let loop i =
+            match Int.lt i n with
+            | false -> ()
+            | true ->
+              tick st;
+              Array.push out (edge x i);
+              loop (Int.add i 1)
+          in
+          loop 0)
+       c.*.members;
+     c.*.out_valid <- true);
+  let n = Array.length out in
+  let loop i k =
+    match Int.lt i n with
+    | false -> k
+    | true ->
+      tick st;
+      let y = out.[i] in
+      match Int.equal y.*.comp.*.id c.*.id with
+      | true -> loop (Int.add i 1) k
+      | false ->
+        out.[k] <- y;
+        loop (Int.add i 1) (Int.add k 1)
+  in
+  let k = loop 0 0 in
+  let drop _ =
+    match Int.gt (Array.length out) k with
+    | false -> ()
+    | true ->
+      let _ = Array.pop out in
+      drop ()
+  in
+  drop ();
+  out
+
+(* The [i]th edge out of a component: a single node's edges, a cycle's
+   [out]. *)
+let comp_edge_count (c : ptr[Component.t]) =
+  match Array.length c.*.members with
+  | 1 -> edge_count c.*.members.[0]
+  | _ -> Array.length c.*.out
+
+let comp_edge (c : ptr[Component.t]) (i : int) =
+  match Array.length c.*.members with
+  | 1 -> edge c.*.members.[0] i
+  | _ -> c.*.out.[i]
+
+(* The components on a cycle with [root]'s in the graph of components (the
+   dependencies and the running nodes' new reads between them; a known
+   cycle is a single vertex, through its [out] edges). A necessary
+   component's dependencies are necessary, and those in other components
+   lower (heights invariant): a path from a necessary component back to
+   [root] or to the stack (the nodes with other edges) only goes through
+   components at least as high as a necessary one of them, so the search
+   skips lower necessary ones. Unnecessary components have no maintained
+   heights, and are all searched. *)
+let cycle_with
+    (st : ptr[State_data.t])
+    (root : ptr[Node_meta.t]) : array[ptr[Component.t]] =
   let lowest (acc : int) (x : ptr[Node_meta.t]) =
     match is_necessary x with
     | true -> Core.Int.min acc (height x)
@@ -893,44 +989,255 @@ let cycle_with (st : ptr[State_data.t]) (root : ptr[Node_meta.t]) =
   let floor =
     Array.fold_left lowest (lowest Core.Int.max_value root) st.*.stack
   in
-  let within (y : ptr[Node_meta.t]) =
-    match is_necessary y with
+  let within (c : ptr[Component.t]) =
+    match Int.gt c.*.support 0 with
     | false -> true
-    | true -> Int.ge (height y) floor
+    | true -> Int.ge c.*.height floor
   in
-  let parts = tarjan st within [|root|] in
-  parts.[Int.sub (Array.length parts) 1]
-
-(* Merges the components of the nodes on a cycle with [root] into one. *)
-let merge_cycle (st : ptr[State_data.t]) (root : ptr[Node_meta.t]) =
   let stamp = Graph.fresh_stamp st in
-  let olds : array[ptr[Component.t]] = [||] in
-  let members : array[ptr[Node_meta.t]] = [||] in
+  let stack = st.*.scratch.comps in
+  Array.clear stack;
+  let work : array[ptr[Component.t]] = [||] in
+  let pos = st.*.scratch.scc_pos in
+  Array.clear pos;
+  let counter = Ptr.make 0 in
+  let result : array[ptr[Component.t]] = [||] in
+  let visit (c : ptr[Component.t]) =
+    (match Int.gt (Array.length c.*.members) 1 with
+     | true ->
+       let _ = out_edges st c in
+       ()
+     | false -> ());
+    c.*.scc_stamp <- stamp;
+    c.*.scc_index <- counter.*;
+    c.*.scc_low <- counter.*;
+    counter.* <- Int.add counter.* 1;
+    c.*.scc_on_stack <- true;
+    Array.push stack c;
+    Array.push work c;
+    Array.push pos 0
+  in
+  visit root.*.comp;
+  let loop _ =
+    let n = Array.length work in
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      let x = work.[Int.sub n 1] in
+      let i = pos.[Int.sub n 1] in
+      tick st;
+      (match Int.lt i (comp_edge_count x) with
+       | true ->
+         (pos.[Int.sub n 1] <- Int.add i 1;
+          let y = (comp_edge x i).*.comp in
+          match (Int.equal y.*.id x.*.id, within y) with
+          | true, _ | _, false -> ()
+          | false, true ->
+            match Int.equal y.*.scc_stamp stamp with
+            | false -> visit y
+            | true ->
+              match y.*.scc_on_stack with
+              | true -> x.*.scc_low <- Core.Int.min x.*.scc_low y.*.scc_index
+              | false -> ())
+       | false ->
+         let _ = Array.pop work in
+         let _ = Array.pop pos in
+         (match Int.gt n 1 with
+          | true ->
+            let p = work.[Int.sub n 2] in
+            p.*.scc_low <- Core.Int.min p.*.scc_low x.*.scc_low
+          | false -> ());
+         match Int.equal x.*.scc_low x.*.scc_index with
+         | false -> ()
+         | true ->
+           Array.clear result;
+           let pop_until _ =
+             match Array.pop stack with
+             | None -> ()
+             | Some y ->
+               y.*.scc_on_stack <- false;
+               Array.push result y;
+               match Int.equal y.*.id x.*.id with
+               | true -> ()
+               | false -> pop_until ()
+           in
+           pop_until ());
+      loop ()
+  in
+  loop ();
+  (* The root's is the last found. *)
+  result
+
+(* Merges [comps] into the one with the most members, the others' members
+   moving into it (small into large: each node moves O(log n) times),
+   keeping its support (less the edges between them, now within it), height
+   and edges out. *)
+let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
+  let big =
+    Array.fold_left
+      (fun (acc : ptr[Component.t]) (c : ptr[Component.t]) ->
+         match
+           Int.gt (Array.length c.*.members) (Array.length acc.*.members)
+         with
+         | true -> c
+         | false -> acc)
+      comps.[0]
+      comps
+  in
+  let was_single = Int.equal (Array.length big.*.members) 1 in
+  let big_was_necessary = Int.gt big.*.support 0 in
+  let stamp = Graph.fresh_stamp st in
+  let smalls : array[ptr[Component.t]] = [||] in
   Array.iter
-    (fun (x : ptr[Node_meta.t]) ->
-       tick st;
-       let c = x.*.comp in
-       match Int.equal c.*.mark stamp with
+    (fun (c : ptr[Component.t]) ->
+       match Int.equal c.*.id big.*.id with
        | true -> ()
        | false ->
          c.*.mark <- stamp;
-         Array.push olds c;
-         Array.iter
-           (fun (y : ptr[Node_meta.t]) -> Array.push members y)
-           c.*.members)
-    (cycle_with st root);
-  match Int.gt (Array.length olds) 1 with
+         Array.push smalls c)
+    comps;
+  let support = Ptr.make big.*.support in
+  let any_was = Ptr.make big_was_necessary in
+  let needs_split = Ptr.make big.*.needs_split in
+  let on_stack = Ptr.make big.*.on_stack in
+  let moved : array[ptr[Node_meta.t]] = [||] in
+  let newly_needed : array[ptr[Node_meta.t]] = [||] in
+  let in_heap : array[ptr[Node_meta.t]] = [||] in
+  Array.iter
+    (fun (s : ptr[Component.t]) ->
+       let necessary = Int.gt s.*.support 0 in
+       support.* <- Int.add support.* s.*.support;
+       (match necessary with
+        | true -> any_was.* <- true
+        | false -> ());
+       (match s.*.needs_split with
+        | true -> needs_split.* <- true
+        | false -> ());
+       on_stack.* <- Int.add on_stack.* s.*.on_stack;
+       Array.iter
+         (fun (x : ptr[Node_meta.t]) ->
+            tick st;
+            Array.push moved x;
+            (match necessary with
+             | true -> ()
+             | false -> Array.push newly_needed x);
+            (* Linked edges into [x] from the others, and from [x] into
+               [big], are now within. *)
+            Array.iter
+              (fun (p : Parent.t) ->
+                 let pc = p.node.*.comp in
+                 match Int.equal pc.*.id s.*.id with
+                 | true -> ()
+                 | false ->
+                   match
+                     (match Int.equal pc.*.id big.*.id with
+                      | true -> true
+                      | false -> Int.equal pc.*.mark stamp)
+                   with
+                   | true -> support.* <- Int.sub support.* 1
+                   | false -> ())
+              x.*.parents;
+            Array.iter
+              (fun (d : Dep.t) ->
+                 match
+                   (Int.ge d.parent_index 0,
+                    Int.equal d.node.*.comp.*.id big.*.id)
+                 with
+                 | true, true -> support.* <- Int.sub support.* 1
+                 | _ -> ())
+              x.*.deps)
+         s.*.members)
+    smalls;
+  (* The smalls' heights hold for their necessary members' dependencies. *)
+  let h =
+    Array.fold_left
+      (fun acc (s : ptr[Component.t]) ->
+         match Int.gt s.*.support 0 with
+         | true -> Core.Int.max acc s.*.height
+         | false -> acc)
+      big.*.height
+      smalls
+  in
+  Array.iter
+    (fun (x : ptr[Node_meta.t]) ->
+       (match Recompute_heap.mem x with
+        | true ->
+          Recompute_heap.remove st x;
+          Array.push in_heap x
+        | false -> ());
+       x.*.comp <- big;
+       Array.push big.*.members x;
+       match big.*.out_valid with
+       | false -> ()
+       | true ->
+         let n = edge_count x in
+         let loop i =
+           match Int.lt i n with
+           | false -> ()
+           | true ->
+             Array.push big.*.out (edge x i);
+             loop (Int.add i 1)
+         in
+         loop 0)
+    moved;
+  (match was_single with
+   | true -> big.*.out_valid <- false
+   | false -> ());
+  big.*.support <- support.*;
+  big.*.needs_split <- needs_split.*;
+  big.*.on_stack <- on_stack.*;
+  big.*.busy_since <- Graph.fresh_stamp st;
+  let before = big.*.height in
+  (match Int.gt h before with
+   | true -> set_height st big h
+   | false -> ());
+  Array.iter schedule in_heap;
+  (match (Int.gt big.*.support 0, big_was_necessary) with
+   | true, true -> became_necessary_members st big newly_needed true
+   | true, false -> became_necessary st big
+   | false, _ ->
+     match any_was.* with
+     | true -> Array.push st.*.scratch.dropped big
+     | false -> ());
+  drop_all st;
+  (* Parents in other components above it: all of them if it rose, else
+     those of the members that moved in. *)
+  (match Int.gt big.*.height before with
+   | true -> adjust_heights st [|big|]
+   | false ->
+     let raised : array[ptr[Component.t]] = [||] in
+     Array.iter
+       (fun (x : ptr[Node_meta.t]) ->
+          Array.iter
+            (fun (p : Parent.t) ->
+               let pc = p.node.*.comp in
+               match
+                 (Int.equal pc.*.id big.*.id, Int.le pc.*.height big.*.height)
+               with
+               | false, true ->
+                 set_height st pc (Int.add big.*.height 1);
+                 Array.push raised pc
+               | _ -> ())
+            x.*.parents)
+       moved;
+     adjust_heights st raised);
+  (* The cycle changes the meaning of its members computed as if not on
+     it. *)
+  let force (x : ptr[Node_meta.t]) =
+    match (x.*.cycle_answered, x.*.on_stack) with
+    | false, false -> force_stale x
+    | _ -> ()
+  in
+  Array.iter force moved;
+  match was_single with
+  | true -> force big.*.members.[0]
   | false -> ()
-  | true ->
-    reassign st olds [|fresh_comp st members|];
-    (* The cycle changes the meaning of its members computed as if not on
-       it. *)
-    Array.iter
-      (fun (x : ptr[Node_meta.t]) ->
-         match (x.*.cycle_answered, x.*.on_stack) with
-         | false, false -> force_stale x
-         | _ -> ())
-      members
+
+let merge_cycle (st : ptr[State_data.t]) (root : ptr[Node_meta.t]) =
+  let comps = cycle_with st root in
+  match Int.gt (Array.length comps) 1 with
+  | false -> ()
+  | true -> merge_comps st comps
 
 (* The nodes of the stack from [d] up wait each on the next, and the top
    needs [d]: a cycle, whose strongly connected component becomes one
@@ -1017,6 +1324,9 @@ let drop_new_reads (m : ptr[Node_meta.t]) =
    with
    | true -> want_split m.*.st m.*.comp
    | false -> ());
+  (match Int.gt (Array.length m.*.new_reads) 0 with
+   | true -> m.*.comp.*.out_valid <- false
+   | false -> ());
   Array.clear m.*.new_reads
 
 (* Puts [m] in the list of nodes whose handlers may run at the end of the
@@ -1042,7 +1352,11 @@ let record_read (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
   tick m.*.st;
   m.*.work <- Int.add m.*.work 1;
   note_read_out m d;
-  Array.push m.*.new_reads d
+  Array.push m.*.new_reads d;
+  let c = m.*.comp in
+  match (c.*.out_valid, Int.gt (Array.length c.*.members) 1) with
+  | true, true -> Array.push c.*.out d
+  | _ -> ()
 
 let wants_checkpoint (m : ptr[Node_meta.t]) =
   let st = m.*.st in
@@ -1247,6 +1561,9 @@ let commit (m : ptr[Node_meta.t]) =
       collect (Int.add j 1)
   in
   collect 0;
+  (match Int.gt (Array.length removed) 0 with
+   | true -> m.*.comp.*.out_valid <- false
+   | false -> ());
   let cut =
     Array.fold_left
       (fun acc (j : int) ->
