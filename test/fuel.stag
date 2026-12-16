@@ -74,23 +74,23 @@ let%expect_test "stabilizing with fuel pauses and resumes" =
   I.State.stabilize st;
   U.print_obs "total" o;
   [%expect {|
-    n0
-    paused; stabilizing=true
     n4
     paused; stabilizing=true
-    paused; stabilizing=true
     n3
+    paused; stabilizing=true
     paused; stabilizing=true
     n2
     paused; stabilizing=true
     n1
+    paused; stabilizing=true
+    n0
     paused; stabilizing=true
     done after 7 rounds
     total = 60
-    n0
     n4
     n3
     n2
     n1
+    n0
     total = 510
     |}]

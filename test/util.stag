@@ -37,6 +37,7 @@ let log (s : string) = print_endline s
    hold). *)
 let check_invariants (st : I.State.t) =
   Array.iter
-    (fun (v : string) ->
-       print_endline (Core.String.concat "" ["INVARIANT: "; v]))
+    (fun (v : I.Debug.Violation.t) ->
+       print_endline
+         (Core.String.concat "" ["INVARIANT: "; I.Debug.Violation.to_string v]))
     (I.Debug.invariant_violations st)

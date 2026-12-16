@@ -6,10 +6,17 @@ val stabilize_with_fuel : ptr[Graph.State_data.t] -> int -> bool
 (* Runs [f] at the start of the next stabilization. *)
 val enqueue : ptr[Graph.State_data.t] -> (unit -> unit) -> unit
 val leaf_changed : ptr[Graph.Node_meta.t] -> unit
+
+(* Makes a node run at its next stabilization: from its start if its runner
+   rewinds, else resumed. *)
 val force_stale : ptr[Graph.Node_meta.t] -> unit
 val add_observer_entry : ptr[Graph.State_data.t] -> ptr[Graph.Observer_entry.t] -> unit
 val remove_observer_entry : ptr[Graph.State_data.t] -> ptr[Graph.Observer_entry.t] -> unit
+
+(* A handler was added to an observer of the node. *)
+val note_handler : ptr[Graph.Node_meta.t] -> unit
 val is_necessary : ptr[Graph.Node_meta.t] -> bool
+val height : ptr[Graph.Node_meta.t] -> int
 
 (* From the running node's body: whether a node it reads can be read at once,
    with no suspension (the read is then recorded). *)
@@ -19,4 +26,4 @@ val try_read_now : ptr[Graph.Node_meta.t] -> bool
 val answer : ptr[Graph.Node_meta.t] -> Graph.Answer.t
 
 (* The violations of the graph's invariants (none: empty). *)
-val invariant_violations : ptr[Graph.State_data.t] -> array[string]
+val invariant_violations : ptr[Graph.State_data.t] -> array[Graph.Violation.t]

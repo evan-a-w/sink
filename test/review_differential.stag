@@ -326,11 +326,13 @@ let run (seed : int) (config : I.State.Config.t) (rounds : int) =
            " mismatches";
          ])
 
+(* The oracle runs after every fuel slice; in the interpreter it dominates,
+   so the seeds are fewer than [review2_differential]'s. *)
 let%expect_test "review: random graphs with binds, cutoffs, fuel and churn" =
   let checkpointing = I.State.Config.create 1 4096 4 in
   let plain = I.State.Config.create 1000000 4096 4 in
   let loop (seed : int) =
-    match Int.le seed 60 with
+    match Int.le seed 10 with
     | false -> ()
     | true ->
       run seed checkpointing 80;

@@ -20,7 +20,7 @@ type req = Req.t
 type t['a] = Handle.t['a]
 
 let id (x : t['a]) = (Handle.meta x).*.id
-let height (x : t['a]) = (Handle.meta x).*.height
+let height (x : t['a]) = Scheduler.height (Handle.meta x)
 
 module Value = struct
   type t['a] = Value of 'a | Error of exn | Cycle
@@ -76,6 +76,7 @@ module State = struct
     let restores (s : t) = s.restores
     let snapshots (s : t) = s.snapshots
     let cycles (s : t) = s.cycles
+    let ops (s : t) = s.ops
   end
 
   type t = ptr[State_data.t]
@@ -85,13 +86,21 @@ module State = struct
       {
         State_data.config = config;
         stabilization = 0;
+        started_at = 0;
+        verify_epoch = 0;
         status = Status.Idle;
+        settled = false;
         next_id = 0;
-        next_stamp = 0;
+        next_stamp = 1;
         heap = [||];
+        heap_size = 0;
+        heap_min = 0;
+        adjust = [||];
         stack = [||];
         pending = [||];
         observers = [||];
+        changed = [||];
+        changed_epoch = 0;
         current = None;
         scratch = Graph.Scratch.create ();
         stats = {
@@ -100,6 +109,7 @@ module State = struct
           restores = 0;
           snapshots = 0;
           cycles = 0;
+          ops = 0;
         };
       }
 
@@ -121,7 +131,9 @@ module State = struct
 end
 
 let return (st : State.t) (x : 'a) : t['a] =
-  {cell = Ptr.make (Handle.leaf_cell st (Node_value.Value x))}
+  let cell = Ptr.make (Handle.leaf_cell st (Node_value.Value x)) in
+  Graph.register (Ptr.at cell (.meta));
+  {cell = cell}
 
 module Var = struct
   module Cell = struct
@@ -139,11 +151,12 @@ module Var = struct
 
   let create_with (st : State.t) (cutoff : Cutoff.t['a]) (x : 'a) : t['a] =
     let node = Handle.leaf_cell st (Node_value.Value x) in
-    {
-      var =
-        Ptr.make
-          {Cell.node = {node with cutoff = cutoff}; latest = x; queued = false};
-    }
+    let var =
+      Ptr.make
+        {Cell.node = {node with cutoff = cutoff}; latest = x; queued = false}
+    in
+    Graph.register (Ptr.at (Ptr.at var (.node)) (.meta));
+    {var = var}
 
   let create (st : State.t) (x : 'a) : t['a] = create_with st Cutoff.never x
   let watch (v : t['a]) : .Sink.Incr.t['a] = {cell = Ptr.at v.var (.node)}
@@ -180,6 +193,8 @@ module Observer = struct
           meta = Handle.meta n;
           active = true;
           handlers = [||];
+          index = -1;
+          node_index = -1;
         }
     in
     Scheduler.add_observer_entry st entry;
@@ -223,19 +238,18 @@ module Observer = struct
      disallowed. *)
   let on_update_exn (o : t['a]) (f : Value.t['a] -> unit) =
     check_active o;
-    let m = Handle.meta o.node in
-    let last = Ptr.make (-1) in
     Array.push
       o.entry.*.handlers
-      (fun _ ->
-         match o.node.cell.*.cache with
-         | Node_value.Unset -> ()
-         | v ->
-           match Int.gt m.*.changed_at last.* with
-           | false -> ()
-           | true ->
-             last.* <- m.*.st.*.stabilization;
-             f (Value.of_node_value v))
+      {
+        Graph.Handler.fire =
+          fun _ ->
+            match o.node.cell.*.cache with
+            | Node_value.Unset -> false
+            | v ->
+              (f (Value.of_node_value v); true);
+        fired = false;
+      };
+    Scheduler.note_handler (Handle.meta o.node)
 
   let disallow_future_use (o : t['a]) =
     Scheduler.remove_observer_entry (Handle.state o.node) o.entry
@@ -243,7 +257,10 @@ end
 
 (* Reading primitives, run with [yield_from]. A read of a node already up to
    date returns at once, without suspending the body. *)
-(* Waits until [n] is up to date and not on a cycle. *)
+(* Waits until [n] is up to date, and neither on a cycle with the reader
+   (which the scheduler answers) nor depending on one (its value [Cycle]):
+   either poisons the reader, a persistent operator staying suspended here
+   until [n] recovers. *)
 let await (n : t['a]) =
   fun (_ : unit) =>
     let loop _ =
@@ -256,18 +273,16 @@ let await (n : t['a]) =
           | Answer.Cycle -> false
           | Answer.Ready -> true
       in
-      let cycle =
-        match n.cell.*.cache with
-        | Node_value.Cycle -> true
-        | Node_value.Unset | Node_value.Value _ | Node_value.Error _ -> false
+      let clear =
+        match ready with
+        | false -> false
+        | true ->
+          match n.cell.*.cache with
+          | Node_value.Cycle -> false
+          | Node_value.Unset | Node_value.Value _ | Node_value.Error _ -> true
       in
-      match ready with
-      | true ->
-        (match cycle with
-         | false -> ()
-         | true ->
-           yield Req.Poisoned (Handle.meta n);
-           loop ())
+      match clear with
+      | true -> ()
       | false ->
         yield Req.Poisoned (Handle.meta n);
         loop ()
@@ -285,9 +300,14 @@ let read_result (n : t['a]) =
     | true -> Value.of_node_value n.cell.*.cache
     | false ->
       yield Req.Need (Handle.meta n);
-      match Scheduler.answer (Handle.meta n) with
-      | Answer.Cycle -> Value.Cycle
-      | Answer.Ready -> Value.of_node_value n.cell.*.cache
+      let loop _ =
+        match Scheduler.answer (Handle.meta n) with
+        | Answer.Cycle ->
+          yield Req.Poisoned (Handle.meta n);
+          loop ()
+        | Answer.Ready -> Value.of_node_value n.cell.*.cache
+      in
+      loop ()
 
 (* A dependency read without copying its value out: [with_value] lends it.
    It reads the node's current value, which a tracked dependency keeps up to
@@ -686,7 +706,9 @@ end
 
 (* Checks of the scheduler's invariants, for tests. *)
 module Debug = struct
-  let invariant_violations (st : State.t) : array[string] =
+  module Violation = Graph.Violation
+
+  let invariant_violations (st : State.t) : array[Violation.t] =
     Scheduler.invariant_violations st
 
   let is_necessary (n : t['a]) = Scheduler.is_necessary (Handle.meta n)

@@ -35,9 +35,9 @@ let%expect_test "formulas recompute only what changed" =
   U.print_obs "D1" od;
   U.print_obs "E1" oe;
   [%expect {|
+    E1
     D1
     C1
-    E1
     D1 = 6
     E1 = 10
     |}];

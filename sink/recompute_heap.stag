@@ -1,104 +1,85 @@
-(* A binary min-heap of nodes by height, each node knowing its index in it
-   ([heap_index], -1 when absent), so that it can be removed or moved when its
-   height changes. *)
+(* The necessary stale nodes, bucketed by height (as Jane Street
+   Incremental's recompute heap): O(1) add and remove, each node knowing its
+   position in its bucket ([heap_index], -1 when absent); [pop_min] scans up
+   from the lowest non-empty height, which only increases between adds below
+   it. *)
 
 module Node_meta = Graph.Node_meta
 
-let height (m : ptr[Node_meta.t]) = m.*.height
+module State_data = Graph.State_data
 
-let swap (h : array[ptr[Node_meta.t]]) (i : int) (j : int) =
-  let a = h.[i] in
-  let b = h.[j] in
-  h.[i] <- b;
-  h.[j] <- a;
-  b.*.heap_index <- i;
-  a.*.heap_index <- j
+let height (m : ptr[Node_meta.t]) = m.*.comp.*.height
 
-let sift_up (h : array[ptr[Node_meta.t]]) (i : int) =
-  let loop i =
-    match Int.gt i 0 with
-    | false -> ()
-    | true ->
-      let parent = Int.div (Int.sub i 1) 2 in
-      match Int.lt (height h.[i]) (height h.[parent]) with
-      | true ->
-        swap h i parent;
-        loop parent
-      | false -> ()
-  in
-  loop i
-
-let sift_down (h : array[ptr[Node_meta.t]]) (i : int) =
-  let n = Array.length h in
-  let loop i =
-    let l = Int.add (Int.mul i 2) 1 in
-    let r = Int.add l 1 in
-    let smallest =
-      match Int.lt l n with
-      | true ->
-        (match Int.lt (height h.[l]) (height h.[i]) with
-         | true -> l
-         | false -> i)
-      | false -> i
-    in
-    let nonrec smallest =
-      match Int.lt r n with
-      | true ->
-        (match Int.lt (height h.[r]) (height h.[smallest]) with
-         | true -> r
-         | false -> smallest)
-      | false -> smallest
-    in
-    match Int.equal smallest i with
+let bucket (st : ptr[State_data.t]) (h : int) : array[ptr[Node_meta.t]] =
+  let loop _ =
+    match Int.lt h (Array.length st.*.heap) with
     | true -> ()
     | false ->
-      swap h i smallest;
-      loop smallest
+      Array.push st.*.heap [||];
+      loop ()
   in
-  loop i
+  loop ();
+  st.*.heap.[h]
 
 let mem (m : ptr[Node_meta.t]) = Int.ge m.*.heap_index 0
 
-let add (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =
+let add (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   match mem m with
   | true -> ()
   | false ->
-    let i = Array.length h in
-    Array.push h m;
-    m.*.heap_index <- i;
-    sift_up h i
-
-let remove (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =
-  match mem m with
-  | false -> ()
-  | true ->
-    let i = m.*.heap_index in
-    let last = Int.sub (Array.length h) 1 in
-    (match Int.equal i last with
-     | true -> ()
-     | false -> swap h i last);
-    let _ = Array.pop h in
-    m.*.heap_index <- -1;
-    match Int.lt i last with
-    | true ->
-      let moved = h.[i] in
-      sift_up h i;
-      sift_down h moved.*.heap_index
+    Graph.tick st;
+    let h = height m in
+    let b = bucket st h in
+    m.*.heap_index <- Array.length b;
+    Array.push b m;
+    st.*.heap_size <- Int.add st.*.heap_size 1;
+    match Int.lt h st.*.heap_min with
+    | true -> st.*.heap_min <- h
     | false -> ()
 
-(* Restores the order after [m]'s height changed. *)
-let update (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =
+(* Removes [m] from the bucket of height [h]. *)
+let remove_at (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) (h : int) =
+  Graph.tick st;
+  let b = st.*.heap.[h] in
+  let i = m.*.heap_index in
+  (match Array.pop b with
+   | Some last ->
+     (match Int.lt i (Array.length b) with
+      | true ->
+        b.[i] <- last;
+        last.*.heap_index <- i
+      | false -> ())
+   | None -> ());
+  m.*.heap_index <- -1;
+  st.*.heap_size <- Int.sub st.*.heap_size 1
+
+let remove (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
+  match mem m with
+  | false -> ()
+  | true -> remove_at st m (height m)
+
+(* Moves [m] after its height changed from [old]. *)
+let moved (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) (old : int) =
   match mem m with
   | false -> ()
   | true ->
-    let i = m.*.heap_index in
-    sift_up h i;
-    sift_down h m.*.heap_index
+    remove_at st m old;
+    add st m
 
-let pop_min (h : array[ptr[Node_meta.t]]) : option[ptr[Node_meta.t]] =
-  match Int.equal (Array.length h) 0 with
+let pop_min (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] =
+  match Int.equal st.*.heap_size 0 with
   | true -> None
   | false ->
-    let m = h.[0] in
-    remove h m;
-    Some m
+    let loop h =
+      match Array.length st.*.heap.[h] with
+      | 0 ->
+        Graph.tick st;
+        loop (Int.add h 1)
+      | _ ->
+        st.*.heap_min <- h;
+        let b = st.*.heap.[h] in
+        let m = b.[Int.sub (Array.length b) 1] in
+        remove_at st m h;
+        Some m
+    in
+    loop st.*.heap_min

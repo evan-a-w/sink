@@ -1,0 +1,162 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* m = IFERROR(d, 5) and d = m + 1: a circular reference. Its result depends
+   on which of the two is computed first. Observing d first, m is pulled from
+   d and gets Cycle for d (on the stack) from read_result, so m = 5 and then
+   d = 6. Observing m first, d is pulled from m and is poisoned by it, so
+   d = Cycle while m = 5, although d's only dependency m has the value 5.
+   Both graphs are the same: the values should not depend on the order (and
+   d = Cycle next to m = 5 is inconsistent with d = m + 1). The expectation
+   below is the order-independent semantics of spreadsheets: every node of a
+   strongly connected component is Cycle, read_result catching only cycles
+   it is not part of. *)
+let cycle_through_read_result (observe_d_first : bool) =
+  let st = I.State.create () in
+  let sheet : array[I.t[int]] = [||] in
+  let m =
+    I.node
+      st
+      (fun (_ : unit) =>
+         match yield_from (I.read_result sheet.[0]) () with
+         | I.Value.Value x -> x
+         | I.Value.Error _ | I.Value.Cycle -> 5)
+  in
+  let d =
+    I.node
+      st
+      (fun (_ : unit) => let x = yield_from (I.read m) () in Int.add x 1)
+  in
+  Array.push sheet d;
+  let first =
+    match observe_d_first with
+    | true -> I.Observer.create d
+    | false -> I.Observer.create m
+  in
+  I.State.stabilize st;
+  let om =
+    match observe_d_first with
+    | true -> I.Observer.create m
+    | false -> first
+  in
+  let od =
+    match observe_d_first with
+    | true -> first
+    | false -> I.Observer.create d
+  in
+  I.State.stabilize st;
+  U.print_obs "m" om;
+  U.print_obs "d" od;
+  U.check_invariants st
+
+let%expect_test "review2: a cycle broken by read_result depends on evaluation order" =
+  print_endline "observing d first:";
+  cycle_through_read_result true;
+  print_endline "observing m first:";
+  cycle_through_read_result false;
+  [%expect {|
+    observing d first:
+    m = Cycle
+    d = Cycle
+    observing m first:
+    m = Cycle
+    d = Cycle
+    |}]
+
+(* A cycle that recomputes used to keep raising its members' heights (the
+   cycle's cut moving each time), and with them everything above. Members
+   now share their component's height, one above their dependencies outside
+   it, so 20 recomputations leave the heights as they were. *)
+let%expect_test "review2: heights on a recomputing cycle stay bounded" =
+  let st = I.State.create () in
+  let v = I.Var.create st 0 in
+  let wv = I.Var.watch v in
+  let sheet : array[I.t[int]] = [||] in
+  let a =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wv) () in
+         match yield_from (I.read_result sheet.[0]) () with
+         | I.Value.Value y -> Int.add x y
+         | I.Value.Error _ | I.Value.Cycle -> x)
+  in
+  let b = I.map a (fun x -> Int.add x 1) in
+  Array.push sheet b;
+  let top = I.map b (fun x -> x) in
+  let o = I.Observer.create top in
+  let loop (i : int) =
+    match Int.lt i 20 with
+    | false -> ()
+    | true ->
+      I.Var.set v i;
+      I.State.stabilize st;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  let _ = I.Observer.value o in
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "heights a=";
+         Int.to_string (I.height a);
+         " b=";
+         Int.to_string (I.height b);
+         " top=";
+         Int.to_string (I.height top);
+       ]);
+  U.check_invariants st;
+  [%expect {| heights a=1 b=1 top=2 |}]
+
+(* d = e / b with e an error, and b = d + 1: d is on a cycle, and reads an
+   error first. A static node gives a cycle priority over its inputs' errors
+   only when the cycle is found by its own read (the dependency on the
+   stack), so d is Cycle when pulled from b, and its error when computed
+   first. *)
+let static_cycle_or_error (observe_b_first : bool) =
+  let st = I.State.create () in
+  let v = I.Var.create st 0 in
+  let e = I.map (I.Var.watch v) (fun _ -> raise (Failure "e")) in
+  let sheet : array[I.t[int]] = [||] in
+  let b =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read sheet.[0]) () in
+         Int.add x 1)
+  in
+  let d = I.map2 e b (fun x y -> Int.div x y) in
+  Array.push sheet d;
+  let first =
+    match observe_b_first with
+    | true -> I.Observer.create b
+    | false -> I.Observer.create d
+  in
+  I.State.stabilize st;
+  let other =
+    match observe_b_first with
+    | true -> I.Observer.create d
+    | false -> I.Observer.create b
+  in
+  I.State.stabilize st;
+  let od =
+    match observe_b_first with
+    | true -> other
+    | false -> first
+  in
+  U.print_obs "d" od;
+  U.check_invariants st
+
+let%expect_test "review2: a node on a cycle is Cycle or its error by evaluation order" =
+  print_endline "observing b first:";
+  static_cycle_or_error true;
+  print_endline "observing d first:";
+  static_cycle_or_error false;
+  [%expect {|
+    observing b first:
+    d = Cycle
+    observing d first:
+    d = Cycle
+    |}]

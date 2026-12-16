@@ -53,12 +53,15 @@ module Pending = struct
 end
 
 (* A node's computation, type-erased. The frame [co] is held inline; its
-   checkpoints are kept by the runner itself, as their type is [k]. *)
+   checkpoints are kept by the runner itself, as their type is [k].
+   [rewinds]: whether a computation can restart from its start (or a
+   checkpoint); a persistent operator can't, and is only ever resumed. *)
 module type RUNNER = sig
   type k : unsized
   val mut co : k
   val frame_bytes : int
   val adaptive : bool
+  val rewinds : bool
   val start : ptr[k] @ local -> int -> Start.t
   val step : ptr[k] @ local -> Run.t
   (* Whether the snapshot was kept. *)
@@ -69,39 +72,89 @@ module Node_state = struct
   type t = Clean | Stale | Verifying | Running
 end
 
+(* An edge from a node to one of its dependencies, [parent_index] being the
+   node's position in the dependency's [parents] while linked (-1 when not). *)
+module Dep = struct
+  type t = {node : ptr[Node_meta.t]; parent_index : int}
+end
+
+(* An edge from a dependency to a node reading it, [dep_index] being the
+   dependency's position in the node's [deps]. *)
+module Parent = struct
+  type t = {node : ptr[Node_meta.t]; dep_index : int}
+end
+
+(* A strongly connected component of the dependency graph: a single node, or
+   the nodes of a cycle. Its members share its height, and it is necessary
+   when [support], the number of observers of its members plus the linked
+   edges into its members from other components, is positive. *)
+module Component = struct
+  type t = {
+    id : int;
+    members : array[ptr[Node_meta.t]];
+    height : int;
+    support : int;
+    (* How many members are on the stack. *)
+    on_stack : int;
+    (* The position in the adjust-heights heap's bucket, -1 when absent. *)
+    adjust_index : int;
+    mark : int;
+  }
+end
+
 (* Edges: a computation's [reads] are logged in order (with repeats: the
    index of a read locates checkpoints and the first changed dependency); its
-   [deps] are the distinct nodes it read. [parents] are the necessary nodes
-   whose [deps] hold this one. A node is necessary when observed or when it
-   has a parent: [parents] is kept exact (cycles included), so this needs no
-   count of its own.
+   [deps] are the distinct nodes it read, in order of first read. While the
+   node is necessary, each dependency lists it in its [parents] (an indexed
+   set: [Dep.parent_index] and [Parent.dep_index] locate an edge in both, for
+   O(1) removal).
 
-   Invariants, for a necessary node [n] that is not on the stack:
-   - if [n] is [Stale], it is in the heap, and none of its parents is
-     [Clean];
-   - [Verifying] and [Running] nodes are exactly those on the stack.
+   Invariants (checked by [Scheduler.invariant_violations]), for a necessary
+   node [n] not on the stack:
+   - if [n] is [Stale], it is in the recompute heap, and none of its parents
+     is [Clean];
+   - [Verifying] and [Running] nodes are exactly those on the stack;
+   - no [Clean] node outside a cycle reaches it while one of its members is
+     on the stack (members of such a busy cycle are not up to date for
+     others: reading one recomputes it);
+   - an edge to a dependency in another component goes to a lower height.
    An unnecessary node has no parents, is not in the heap, and is known up to
-   date only if [Clean] with [verified_at] the current stabilization. *)
+   date only if [Clean] with [verified_at] the state's [verify_epoch]. *)
 module Node_meta = struct
   type t = {
     id : int;
     st : ptr[State_data.t];
-    height : int;
+    comp : ptr[Component.t];
     changed_at : int;
     recomputed_at : int;
     verified_at : int;
     observers : int;
+    observer_entries : array[ptr[Observer_entry.t]];
+    (* The position in the recompute heap's bucket, -1 when absent. *)
     heap_index : int;
     on_stack : bool;
+    (* Its current or last computation was answered [Cycle]: its value
+       assumed it is on a cycle. *)
+    cycle_answered : bool;
     state : Node_state.t;
     force_recompute : bool;
     verify_index : int;
     work : int;
     mark : int;
-    parents : array[ptr[t]];
+    (* The [changed] list this node was last put in. *)
+    changed_mark : int;
+    (* Scratch for [commit]: the node's position in the committing node's
+       old [deps], valid while [mark] is that commit's. *)
+    slot : int;
+    (* Tarjan's algorithm, valid while [scc_stamp] is the current search's. *)
+    scc_stamp : int;
+    scc_index : int;
+    scc_low : int;
+    scc_on_stack : bool;
+    parents : array[Parent.t];
     reads : array[ptr[t]];
     new_reads : array[ptr[t]];
-    deps : array[ptr[t]];
+    deps : array[Dep.t];
     runner : option[(module RUNNER)];
   }
 end
@@ -129,6 +182,10 @@ module Stats = struct
     restores : int;
     snapshots : int;
     cycles : int;
+    (* Elementary operations of the graph's maintenance (edges linked and
+       unlinked, nodes visited by traversals, heap moves, height raises):
+       what the scaling tests count. *)
+    ops : int;
   }
 end
 
@@ -136,12 +193,22 @@ module Status = struct
   type t = Idle | Stabilizing | Running_handlers
 end
 
+module Handler = struct
+  (* [fire] runs the handler on the node's value, returning whether it did
+     (not before the node has a value). *)
+  type t = {fire : unit -> bool; fired : bool}
+end
+
 module Observer_entry = struct
   type t = {
     id : int;
     meta : ptr[Node_meta.t];
     active : bool;
-    handlers : array[unit -> unit];
+    handlers : array[Handler.t];
+    (* Positions in the state's [observers] and the node's
+       [observer_entries]. *)
+    index : int;
+    node_index : int;
   }
 end
 
@@ -150,24 +217,22 @@ end
 module Scratch = struct
   type t = {
     stale : array[ptr[Node_meta.t]];
-    height : array[ptr[Node_meta.t]];
-    necessary : array[ptr[Node_meta.t]];
-    support : array[ptr[Node_meta.t]];
-    search : array[ptr[Node_meta.t]];
-    unsupported : array[ptr[Node_meta.t]];
-    link : array[ptr[Node_meta.t]];
-    unlink : array[ptr[Node_meta.t]];
+    comps : array[ptr[Component.t]];
+    dropped : array[ptr[Component.t]];
+    unlink : array[int];
+    scc_stack : array[ptr[Node_meta.t]];
+    scc_work : array[ptr[Node_meta.t]];
+    scc_pos : array[int];
   }
 
   let create (_ : unit) : t = {
     stale = [||];
-    height = [||];
-    necessary = [||];
-    support = [||];
-    search = [||];
-    unsupported = [||];
-    link = [||];
+    comps = [||];
+    dropped = [||];
     unlink = [||];
+    scc_stack = [||];
+    scc_work = [||];
+    scc_pos = [||];
   }
 end
 
@@ -175,13 +240,33 @@ module State_data = struct
   type t = {
     config : Config.t;
     stabilization : int;
+    (* Logical time: [next_stamp] orders changes, recomputations and
+       verifications ([changed_at], [recomputed_at], [verified_at]).
+       [started_at]: the current (or last) stabilization's start. An
+       unnecessary node is known up to date if verified at [verify_epoch],
+       which moves when nodes may have become out of date within a
+       stabilization. *)
+    started_at : int;
+    verify_epoch : int;
     status : Status.t;
+    (* Stabilized, and nothing changed since. *)
+    settled : bool;
     next_id : int;
     next_stamp : int;
-    heap : array[ptr[Node_meta.t]];
+    (* The recompute heap: necessary stale nodes, bucketed by height. *)
+    heap : array[array[ptr[Node_meta.t]]];
+    heap_size : int;
+    heap_min : int;
+    (* The adjust-heights heap: components whose height was raised, whose
+       parents are still to be raised above them. *)
+    adjust : array[array[ptr[Component.t]]];
     stack : array[ptr[Node_meta.t]];
     pending : array[unit -> unit];
     observers : array[ptr[Observer_entry.t]];
+    (* The nodes with observers whose value changed (or with a new handler),
+       for the handlers to run at the end of the stabilization. *)
+    changed : array[ptr[Node_meta.t]];
+    changed_epoch : int;
     current : option[ptr[Node_meta.t]];
     scratch : Scratch.t;
     stats : Stats.t;
@@ -193,16 +278,29 @@ let fresh_stamp (st : ptr[State_data.t]) : int =
   st.*.next_stamp <- Int.add s 1;
   s
 
+let tick (st : ptr[State_data.t]) = st.*.stats.ops <- Int.add st.*.stats.ops 1
+
 (* A leaf (a variable or constant) has no runner and is always clean; a
    computed node gets its runner once its cell exists, as the runner holds
-   it. *)
+   it. The node is in a component of its own, which [register] fills once
+   the node's metadata has its final address. *)
 let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
   let id = st.*.next_id in
   st.*.next_id <- Int.add id 1;
   {
     Node_meta.id = id;
     st = st;
-    height = 0;
+    comp =
+      Ptr.make
+        {
+          Component.id = fresh_stamp st;
+          members = [||];
+          height = 0;
+          support = 0;
+          on_stack = 0;
+          adjust_index = -1;
+          mark = -1;
+        };
     changed_at = 0;
     recomputed_at =
       match leaf with
@@ -210,8 +308,10 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
       | false -> -1;
     verified_at = -1;
     observers = 0;
+    observer_entries = [||];
     heap_index = -1;
     on_stack = false;
+    cycle_answered = false;
     state =
       match leaf with
       | true -> Node_state.Clean
@@ -220,9 +320,67 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
     verify_index = 0;
     work = 0;
     mark = -1;
+    changed_mark = -1;
+    slot = -1;
+    scc_stamp = -1;
+    scc_index = 0;
+    scc_low = 0;
+    scc_on_stack = false;
     parents = [||];
     reads = [||];
     new_reads = [||];
     deps = [||];
     runner = None;
   }
+
+let register (m : ptr[Node_meta.t]) = Array.push m.*.comp.*.members m
+
+(* A violation of the graph's invariants, found by
+   [Scheduler.invariant_violations]; nodes by id. *)
+module Violation = struct
+  type t =
+    | Not_necessary of int
+    | Wrongly_necessary of int
+    | Support of int
+    | Component_not_scc of int
+    | Height of int * int
+    | Unlinked of int * int
+    | Stray_parent of int * int
+    | Deps_not_reads of int
+    | Heap of int
+    | Stack of int
+    | Stale_under_clean of int * int
+    | Not_clean_when_settled of int
+    | Pending_when_settled
+    | Observers of int
+
+  let to_string (v : t) : string =
+    let node (what : string) (i : int) =
+      Core.String.concat "" ["node "; Int.to_string i; ": "; what]
+    in
+    let edge (what : string) (i : int) (j : int) =
+      Core.String.concat
+        ""
+        ["node "; Int.to_string i; " -> "; Int.to_string j; ": "; what]
+    in
+    match v with
+    | Not_necessary i -> node "observed (transitively) but not necessary" i
+    | Wrongly_necessary i -> node "necessary but not observed (transitively)" i
+    | Support i -> node "its component's support is miscounted" i
+    | Component_not_scc i ->
+      node "its component is not its strongly connected component" i
+    | Height (i, j) -> edge "not above its dependency" i j
+    | Unlinked (i, j) ->
+      edge "necessary but not in its dependency's parents" i j
+    | Stray_parent (i, j) -> edge "a parent that is not a linked reader" i j
+    | Deps_not_reads i -> node "deps are not its distinct reads" i
+    | Heap i -> node "in the heap iff necessary, stale and off the stack: no" i
+    | Stack i ->
+      node
+        "the stack, its flags and the verifying and running states disagree"
+        i
+    | Stale_under_clean (i, j) -> edge "clean, over a stale dependency" i j
+    | Not_clean_when_settled i -> node "not clean, though settled" i
+    | Pending_when_settled -> "changes pending, though settled"
+    | Observers i -> node "observer lists and counts disagree" i
+end

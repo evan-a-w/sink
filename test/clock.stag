@@ -44,8 +44,8 @@ let%expect_test "at and step_function" =
   tick 10;
   tick 20;
   [%expect {|
-    deadline changed
     price changed
+    deadline changed
     t=0 Before price=1
     t=4 Before price=1
     price changed

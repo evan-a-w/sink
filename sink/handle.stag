@@ -71,12 +71,16 @@ let leaf_cell
 let computed_cell
     (st : ptr[Graph.State_data.t])
     (cutoff : Graph.Cutoff.t['a]) : ptr[Node_cell.t['a]] =
-  Ptr.make
-    {
-      Node_cell.meta = Graph.new_meta st false;
-      cache = Node_value.Unset;
-      cutoff = cutoff;
-    }
+  let cell =
+    Ptr.make
+      {
+        Node_cell.meta = Graph.new_meta st false;
+        cache = Node_value.Unset;
+        cutoff = cutoff;
+      }
+  in
+  Graph.register (Ptr.at cell (.meta));
+  cell
 
 let install (cell : ptr[Node_cell.t['a]]) (r : (module RUNNER)) : t['a] =
   (Ptr.at cell (.meta)).*.runner <- Some r;

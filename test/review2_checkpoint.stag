@@ -1,0 +1,65 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* Node bodies are pure: what they compute depends only on what they read
+   through Incr and on immutable captured data. A checkpoint snapshot copies
+   the frame, captured data included (Stag's ownership semantics), so a body
+   mutating, or seeing mutated, a captured container breaks the contract:
+   with [owned], the fresh run sees the caller's mutation but the restored
+   one the checkpoint's copy. Data shared with the outside (or too large to
+   copy per checkpoint) is captured through a [Shared.t] handle, whose copy
+   aliases: restored and fresh runs agree (both see 1000), and a snapshot
+   costs a pointer. *)
+let run_with_shared (shared : bool) =
+  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let v = I.Var.create st 1 in
+  let w = I.Var.create st 1 in
+  let wv = I.Var.watch v in
+  let ww = I.Var.watch w in
+  let owned = Array.init 1 (fun (_ : int) -> 10) in
+  let handle = Shared.make (Array.init 1 (fun (_ : int) -> 10)) in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let a = yield_from (I.read wv) () in
+         let b = yield_from (I.read ww) () in
+         let x =
+           match shared with
+           | true -> (Shared.get handle).[0]
+           | false -> owned.[0]
+         in
+         Int.add (Int.add a b) x)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  owned.[0] <- 1000;
+  (Shared.get handle).[0] <- 1000;
+  I.Var.set w 2;
+  I.State.stabilize st;
+  U.print_obs "n, restored" o;
+  I.Var.set w 3;
+  I.Var.set v 10;
+  I.State.stabilize st;
+  U.print_obs "n, fresh" o;
+  U.print_stats st
+
+let%expect_test "review2: captured data is copied by snapshots unless shared" =
+  print_endline "owned (contract broken: the checkpoint's copy is seen):";
+  run_with_shared false;
+  print_endline "shared:";
+  run_with_shared true;
+  [%expect {|
+    owned (contract broken: the checkpoint's copy is seen):
+    n = 12
+    n, restored = 13
+    n, fresh = 1013
+    recomputes=3 restores=1 snapshots=2 cycles=0
+    shared:
+    n = 12
+    n, restored = 1003
+    n, fresh = 1013
+    recomputes=3 restores=1 snapshots=2 cycles=0
+    |}]

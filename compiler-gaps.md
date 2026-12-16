@@ -124,7 +124,7 @@ DESIGN.md).
 
 ## E. Crash: Copy of a frame capturing `array[T]`, where T's `Copy` comes from a sealed file
 
-**Open**: it still crashes on stag `fix/incr-prereqs`.
+**Open**: it still crashes on stag `fix/incr-prereqs` (46367923).
 
 ```
 (* h/handle.stag *)
@@ -163,9 +163,10 @@ is fixed.
 
 ## F. Compiled code segfaults when freeing snapshots of a frame holding `[_ : Copy]`-sealed child frames
 
-**Open** on stag `fix/incr-prereqs`. It crashes only with `-compiled`. The
-interpreter passes, and so does the compiled code if `h/h.stagi` is
-removed.
+**Fixed** on stag `fix/incr-prereqs` (46367923): the reproducer and
+sink's whole suite pass with `-compiled`. It crashed only with
+`-compiled`; the interpreter passed, and so did the compiled code if
+`h/h.stagi` was removed.
 
 ```
 (* h/h.stag *)

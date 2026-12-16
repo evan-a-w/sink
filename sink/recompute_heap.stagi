@@ -1,9 +1,10 @@
-(* A binary min-heap of nodes by height. Each node records its index in the
-   heap ([heap_index], -1 when absent). *)
+(* The necessary stale nodes, bucketed by height, each node knowing its
+   position in its bucket ([heap_index], -1 when absent). *)
 
-val add : array[ptr[Graph.Node_meta.t]] -> ptr[Graph.Node_meta.t] -> unit
-val remove : array[ptr[Graph.Node_meta.t]] -> ptr[Graph.Node_meta.t] -> unit
+val mem : ptr[Graph.Node_meta.t] -> bool
+val add : ptr[Graph.State_data.t] -> ptr[Graph.Node_meta.t] -> unit
+val remove : ptr[Graph.State_data.t] -> ptr[Graph.Node_meta.t] -> unit
 
-(* Restores the order after a node's height changed. *)
-val update : array[ptr[Graph.Node_meta.t]] -> ptr[Graph.Node_meta.t] -> unit
-val pop_min : array[ptr[Graph.Node_meta.t]] -> option[ptr[Graph.Node_meta.t]]
+(* Moves a node after its height changed from the given one. *)
+val moved : ptr[Graph.State_data.t] -> ptr[Graph.Node_meta.t] -> int -> unit
+val pop_min : ptr[Graph.State_data.t] -> option[ptr[Graph.Node_meta.t]]

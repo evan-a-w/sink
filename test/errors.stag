@@ -130,8 +130,8 @@ let%expect_test "a cycle poisons the nodes on it, and breaking it recovers" =
   I.State.stabilize st;
   show ();
   [%expect {|
-    x
     y
+    x
     x = 11
     y = 10
     unrelated = 1001
@@ -168,6 +168,8 @@ let%expect_test "a cycle poisons the nodes on it, and breaking it recovers" =
     unrelated = 1002
     |}]
 
+(* A node reading itself is on a cycle: [read_result] catches only cycles
+   the reader is not part of, so the node is [Cycle]. *)
 let%expect_test "a node reading itself" =
   let st = I.State.create () in
   let sheet : array[I.t[int]] = [||] in
@@ -184,4 +186,4 @@ let%expect_test "a node reading itself" =
   let o = I.Observer.create n in
   I.State.stabilize st;
   U.print_obs "n" o;
-  [%expect {| n = 7 |}]
+  [%expect {| n = Cycle |}]

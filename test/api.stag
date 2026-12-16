@@ -37,8 +37,8 @@ let%expect_test "with_value, cutoffs, stabilization numbers" =
   U.print_obs "after_tens" o2;
   print_int (I.State.stabilization_num st);
   [%expect {|
-    after always
     after tens
+    after always
     after tens
     after_always = 1
     after_tens = 15

@@ -45,6 +45,7 @@ module State : sig
     val restores : t -> int
     val snapshots : t -> int
     val cycles : t -> int
+    val ops : t -> int
   end
 
   type t
@@ -230,7 +231,9 @@ module Expert : sig
 end
 
 module Debug : sig
+  module Violation = Graph.Violation
+
   (* The violations of the scheduler's invariants (none: empty). *)
-  val invariant_violations : State.t -> array[string]
+  val invariant_violations : State.t -> array[Violation.t]
   val is_necessary : t['a] -> bool
 end

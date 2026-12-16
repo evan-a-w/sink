@@ -1,0 +1,59 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* The oracle checks "clean when settled" only once a stabilization has
+   finished with nothing changed since: a node observed between
+   stabilizations is necessary and stale (scheduled, as it should be), which
+   is no violation. *)
+let%expect_test "review2: the oracle accepts a node observed between stabilizations" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let a = I.map (I.Var.watch v) (fun x -> Int.add x 1) in
+  I.State.stabilize st;
+  U.check_invariants st;
+  let o = I.Observer.create a in
+  U.check_invariants st;
+  I.State.stabilize st;
+  U.check_invariants st;
+  U.print_obs "a" o;
+  [%expect {| a = 2 |}]
+
+(* An observer made by an on-update handler, after the stabilization's
+   nodes were brought up to date: the state is no longer settled. *)
+let%expect_test "review2: the oracle accepts an observer made by a handler" =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let a = I.map (I.Var.watch v) (fun x -> Int.add x 1) in
+  let b = I.map (I.Var.watch v) (fun x -> Int.mul x 10) in
+  let ob : array[I.Observer.t[int]] = [||] in
+  let o = I.Observer.create a in
+  I.Observer.on_update_exn
+    o
+    (fun _ ->
+       match Int.equal (Array.length ob) 0 with
+       | true -> Array.push ob (I.Observer.create b)
+       | false -> ());
+  I.State.stabilize st;
+  U.check_invariants st;
+  I.State.stabilize st;
+  U.check_invariants st;
+  U.print_obs "b" ob.[0];
+  [%expect {| b = 10 |}]
+
+(* The oracle checks every node, observed or not: violations are values, so
+   a test can show which. *)
+let%expect_test "review2: violations are printed by kind" =
+  Array.iter
+    (fun (v : I.Debug.Violation.t) ->
+       print_endline (I.Debug.Violation.to_string v))
+    [|
+      I.Debug.Violation.Height (3, 2);
+      I.Debug.Violation.Not_clean_when_settled 4;
+      I.Debug.Violation.Pending_when_settled;
+    |];
+  [%expect {|
+    node 3 -> 2: not above its dependency
+    node 4: not clean, though settled
+    changes pending, though settled
+    |}]

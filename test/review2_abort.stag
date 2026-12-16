@@ -1,0 +1,141 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* A value whose copy raises once armed: a node body holding it in its frame
+   makes the checkpoint at its next read raise, out of the stabilization. *)
+module Bomb = struct
+  type t = {x : int; armed : ptr[bool]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (_ : t @ local) = ()
+
+    let copy (b : t) =
+      match b.armed.* with
+      | true ->
+        b.armed.* <- false;
+        raise (Failure "copy")
+      | false -> {x = b.x; armed = b.armed}
+  end
+end
+
+(* The stream reads n only once a >= 2, so n is not necessary (nor
+   scheduled) before. a and v change: the stream runs (its first read, a,
+   changed), reads a (at once: it is up to date), then pulls n, whose
+   checkpoint raises. The abort restarts the stream's epoch suspended on its
+   Need of n, with only n in its reads: its read of a is forgotten, so a
+   later change of a does not wake the operator. *)
+let%expect_test "review2: an abort forgets a stream's reads from before its Need" =
+  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let a = I.Var.create st 1 in
+  let v = I.Var.create st 10 in
+  let wa = I.Var.watch a in
+  let wv = I.Var.watch v in
+  let c = I.map wv (fun x -> Int.add x 1) in
+  let armed = Ptr.make false in
+  let bomb = {Bomb.x = 100; armed = armed} in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wv) () in
+         let y = yield_from (I.read c) () in
+         Int.add bomb.x (Int.add x y))
+  in
+  let s =
+    I.Stream.stateful
+      st
+      (fun (e : I.Stream.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop _ =
+             let x = yield_from (I.read wa) () in
+             let y =
+               match Int.ge x 2 with
+               | true -> yield_from (I.read n) ()
+               | false -> 0
+             in
+             yield_from (I.Stream.emit e (Int.add (Int.mul x 1000) y)) ();
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  armed.* <- true;
+  I.Var.set a 2;
+  I.Var.set v 20;
+  (match I.State.stabilize st with
+   | () -> print_endline "no exception"
+   | exception Failure m ->
+     print_endline (Core.String.concat "" ["raised "; m]));
+  U.check_invariants st;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set a 3;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  [%expect {|
+    s = 1000
+    raised copy
+    s = 2141
+    s = 3141
+    |}]
+
+(* As above, with a body node instead of the stream: it restarts from its
+   start, so it reads a again. *)
+let%expect_test "review2: an abort restarts a body node from its start" =
+  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let a = I.Var.create st 1 in
+  let v = I.Var.create st 10 in
+  let wa = I.Var.watch a in
+  let wv = I.Var.watch v in
+  let c = I.map wv (fun x -> Int.add x 1) in
+  let armed = Ptr.make false in
+  let bomb = {Bomb.x = 100; armed = armed} in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wv) () in
+         let y = yield_from (I.read c) () in
+         Int.add bomb.x (Int.add x y))
+  in
+  let s =
+    I.Expert.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wa) () in
+         let y =
+           match Int.ge x 2 with
+           | true -> yield_from (I.read n) ()
+           | false -> 0
+         in
+         Int.add (Int.mul x 1000) y)
+  in
+  let o = I.Observer.create s in
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  armed.* <- true;
+  I.Var.set a 2;
+  I.Var.set v 20;
+  (match I.State.stabilize st with
+   | () -> print_endline "no exception"
+   | exception Failure m ->
+     print_endline (Core.String.concat "" ["raised "; m]));
+  U.check_invariants st;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set a 3;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  [%expect {|
+    s = 1000
+    raised copy
+    s = 2141
+    s = 3141
+    |}]

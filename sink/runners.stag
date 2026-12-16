@@ -38,6 +38,7 @@ let value_runner
             let mut co = C.copy body
             let frame_bytes = Handle.size_behind &co
             let nonrec adaptive = adaptive
+            let rewinds = true
             let snaps : array[Snap.t[C.t]] = [||]
 
             let drop_from (n : int) =
@@ -153,6 +154,7 @@ let static_runner
             let mut co = Static.initial
             let frame_bytes = 0
             let adaptive = false
+            let rewinds = true
 
             let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
               p.* <- Static.initial;
@@ -213,6 +215,7 @@ let bind_runner
             let mut co = {Bind_frame.stage = 0; cycle = false; rhs = None}
             let frame_bytes = 0
             let adaptive = false
+            let rewinds = true
 
             (* Unless its left-hand side changed (its first read), the
                right-hand side is kept, and only re-read. *)
@@ -288,6 +291,7 @@ let stream_runner
             let mut co = body
             let frame_bytes = Handle.size_behind &co
             let adaptive = false
+            let rewinds = false
             let mut ended = false
             let mut waiting : option[ptr[Node_meta.t]] = None
 

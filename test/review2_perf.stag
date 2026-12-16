@@ -1,0 +1,283 @@
+(* Scaling tests: each scenario is linear work for an incremental engine (as
+   Jane Street Incremental's algorithms make it). They count the graph's
+   elementary operations ([Stats.ops]: edges linked and unlinked, traversal
+   visits, heap moves, height raises), not time, at n and 2n: a superlinear
+   regression shows as a ratio well above 2. Before the scheduler's rework,
+   several were quadratic (a chain of n maps raised heights n(n-1)/2 times;
+   dropping a shared dependency searched n(n-1)/2 nodes). *)
+
+module I = Sink.Incr
+
+module U = Util
+
+let ops (st : I.State.t) = I.State.Stats.ops (I.State.stats st)
+
+(* Prints the ratio of the counts at 2n and n, to a tenth, and whether it
+   is linear (at most 2.2). *)
+let scaling (name : string) (n : int) (run : int -> int) =
+  let a = run n in
+  let b = run (Int.mul n 2) in
+  let tenths = Int.div (Int.mul b 10) a in
+  let linear =
+    match Int.le tenths 22 with
+    | true -> "linear"
+    | false -> "SUPERLINEAR"
+  in
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         name;
+         ": x";
+         Int.to_string (Int.div tenths 10);
+         ".";
+         Int.to_string (Int.rem tenths 10);
+         " ";
+         linear;
+       ])
+
+let sum_node (st : I.State.t) (cells : Shared.t[array[I.t[int]]]) : I.t[int] =
+  I.node
+    st
+    (fun (_ : unit) =>
+       let loop (i : int) (acc : int) =
+         match Int.lt i (Array.length (Shared.get cells)) with
+         | false -> acc
+         | true ->
+           let x = yield_from (I.read (Shared.get cells).[i]) () in
+           loop (Int.add i 1) (Int.rem (Int.add acc x) 1000003)
+       in
+       loop 0 0)
+
+let cond_cell
+    (st : I.State.t)
+    (flag : I.t[bool])
+    (k : I.t[int])
+    (below : option[I.t[int]])
+    (i : int) : I.t[int] =
+  I.node
+    st
+    (fun (_ : unit) =>
+       let b =
+         match below with
+         | None -> 0
+         | Some c -> yield_from (I.read c) ()
+       in
+       match yield_from (I.read flag) () with
+       | true ->
+         let x = yield_from (I.read k) () in
+         Int.rem (Int.add (Int.add x b) i) 1000003
+       | false -> Int.rem (Int.add b i) 1000003)
+
+(* A chain of n maps: built, stabilized, its bottom changed twice. *)
+let chain (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let loop (i : int) (x : I.t[int]) =
+    match Int.lt i n with
+    | false -> x
+    | true ->
+      loop (Int.add i 1) (I.map x (fun y -> Int.rem (Int.add y 1) 1000003))
+  in
+  let top = loop 0 (I.Var.watch v) in
+  let o = I.Observer.create top in
+  I.State.stabilize st;
+  I.Var.set v 2;
+  I.State.stabilize st;
+  I.Var.set v 3;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  ops st
+
+(* One node read by n maps, each observed. *)
+let fan_out (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let k = I.map (I.Var.watch v) (fun x -> x) in
+  let obs =
+    Array.init
+      n
+      (fun (i : int) -> I.Observer.create (I.map k (fun x -> Int.add x i)))
+  in
+  I.State.stabilize st;
+  I.Var.set v 2;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn obs.[0] in
+  ops st
+
+(* n maps of n variables, summed by one body node; one variable changes,
+   and the sum recomputes, reading the n cells. *)
+let fan_in (n : int) : int =
+  let st = I.State.create_with (I.State.Config.create 100000000 4096 4) in
+  let vs = Array.init n (fun (i : int) -> I.Var.create st i) in
+  let cells =
+    Array.map (fun (v : I.Var.t[int]) -> I.map (I.Var.watch v) (fun x -> x)) vs
+  in
+  let o = I.Observer.create (sum_node st (Shared.make cells)) in
+  I.State.stabilize st;
+  I.Var.set vs.[0] 7;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  ops st
+
+(* n cells over k, summed, observed, unobserved while k changes, and
+   observed again. *)
+let reobserve (n : int) : int =
+  let st = I.State.create_with (I.State.Config.create 100000000 4096 4) in
+  let v = I.Var.create st 1 in
+  let k = I.map (I.Var.watch v) (fun x -> x) in
+  let cells = Array.init n (fun (i : int) -> I.map k (fun x -> Int.add x i)) in
+  let sum = sum_node st (Shared.make cells) in
+  let o = I.Observer.create sum in
+  I.State.stabilize st;
+  I.Observer.disallow_future_use o;
+  I.Var.set v 2;
+  I.State.stabilize st;
+  let o = I.Observer.create sum in
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  ops st
+
+(* n observers, one per cell, all disallowed, then made again. *)
+let churn (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let k = I.Var.watch v in
+  let cells = Array.init n (fun (i : int) -> I.map k (fun x -> Int.add x i)) in
+  let obs = Array.map (fun (c : I.t[int]) -> I.Observer.create c) cells in
+  I.State.stabilize st;
+  Array.iter
+    (fun (o : I.Observer.t[int]) -> I.Observer.disallow_future_use o)
+    obs;
+  I.State.stabilize st;
+  let obs = Array.map (fun (c : I.t[int]) -> I.Observer.create c) cells in
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn obs.[0] in
+  ops st
+
+(* n cells read k while a flag is set, summed; the flag is cleared (each
+   drops k) and set again. *)
+let drop_shared (n : int) : int =
+  let st = I.State.create () in
+  let f = I.Var.create st true in
+  let v = I.Var.create st 1 in
+  let k = I.map (I.Var.watch v) (fun x -> x) in
+  let cells =
+    Array.init n (fun (i : int) -> cond_cell st (I.Var.watch f) k None i)
+  in
+  let o = I.Observer.create (sum_node st (Shared.make cells)) in
+  I.State.stabilize st;
+  I.Var.set f false;
+  I.State.stabilize st;
+  I.Var.set f true;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  ops st
+
+(* A chain of n nodes, observed at its top, each reading k while a flag is
+   set; the flag is cleared and set again. *)
+let chain_drop_shared (n : int) : int =
+  let st = I.State.create () in
+  let f = I.Var.create st true in
+  let v = I.Var.create st 1 in
+  let k = I.map (I.Var.watch v) (fun x -> x) in
+  let fl = I.Var.watch f in
+  let loop (i : int) (below : option[I.t[int]]) =
+    let c = cond_cell st fl k below i in
+    match Int.lt (Int.add i 1) n with
+    | false -> c
+    | true -> loop (Int.add i 1) (Some c)
+  in
+  let o = I.Observer.create (loop 0 None) in
+  I.State.stabilize st;
+  I.Var.set f false;
+  I.State.stabilize st;
+  I.Var.set f true;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  ops st
+
+(* n observed cells with on-update handlers, n stabilizations each changing
+   one: only the changed cell's handler runs. *)
+let handlers (n : int) : int =
+  let st = I.State.create () in
+  let vs = Array.init n (fun (i : int) -> I.Var.create st i) in
+  let count = Ptr.make 0 in
+  let obs =
+    Array.map
+      (fun (v : I.Var.t[int]) ->
+         let o =
+           I.Observer.create (I.map (I.Var.watch v) (fun x -> Int.add x 1))
+         in
+         I.Observer.on_update_exn o (fun _ -> count.* <- Int.add count.* 1);
+         o)
+      vs
+  in
+  I.State.stabilize st;
+  let loop (i : int) =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      I.Var.set vs.[i] (Int.add i 7);
+      I.State.stabilize st;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  let _ = obs in
+  (* Each handler ran twice: on the first value, and on its change. *)
+  match Int.equal count.* (Int.mul n 2) with
+  | true -> Int.add (ops st) count.*
+  | false -> raise (Failure "handlers: wrong count")
+
+(* A body node checkpointing as it reads n cells, captured by a shared
+   handle: each snapshot copies the frame, not the cells. *)
+let checkpointed (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let k = I.map (I.Var.watch v) (fun x -> x) in
+  let cells = Array.init n (fun (i : int) -> I.map k (fun x -> Int.add x i)) in
+  let o = I.Observer.create (sum_node st (Shared.make cells)) in
+  I.State.stabilize st;
+  I.Var.set v 2;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  Int.add (ops st) (I.State.Stats.snapshots (I.State.stats st))
+
+let%expect_test "review2 perf: graph maintenance scales linearly" =
+  scaling "chain" 1000 chain;
+  scaling "fan-out" 1000 fan_out;
+  scaling "fan-in" 1000 fan_in;
+  scaling "re-observe" 1000 reobserve;
+  scaling "observer churn" 1000 churn;
+  scaling "dropping a shared dependency" 1000 drop_shared;
+  scaling "a chain dropping a shared dependency" 1000 chain_drop_shared;
+  scaling "handlers" 1000 handlers;
+  scaling "checkpointed reads" 1000 checkpointed;
+  [%expect {|
+    chain: x1.9 linear
+    fan-out: x1.9 linear
+    fan-in: x1.9 linear
+    re-observe: x1.9 linear
+    observer churn: x1.9 linear
+    dropping a shared dependency: x1.9 linear
+    a chain dropping a shared dependency: x1.9 linear
+    handlers: x1.9 linear
+    checkpointed reads: x1.9 linear
+    |}]
+
+(* At n = 10k, the counts per node. *)
+let%expect_test "review2 perf: 10k nodes" =
+  let per (name : string) (n : int) (count : int) =
+    print_endline
+      (Core.String.concat
+         ""
+         [name; ": "; Int.to_string (Int.div count n); " ops per node"])
+  in
+  per "chain" 10000 (chain 10000);
+  per "fan-out" 10000 (fan_out 10000);
+  per "observer churn" 10000 (churn 10000);
+  [%expect {|
+    chain: 20 ops per node
+    fan-out: 16 ops per node
+    observer churn: 19 ops per node
+    |}]
