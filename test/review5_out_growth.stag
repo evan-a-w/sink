@@ -2,14 +2,14 @@ module I = Sink.Incr
 
 module U = Incr_harness.Util
 
-(* Review 5: a cycle's [Component.out] gets every read of a running member
+(* Review 5: a cycle's [Cycle_data.out] gets every read of a running member
    appended ([record_read]), with repeats, and is only pruned (of edges
    within the cycle; repeats of edges leaving it stay) when [cycle_with]
    visits it. A long-lived cycle whose members recompute reading an outside
    node keeps growing it: memory O(reads ever made), and the next search
    through it O(that) too, not O(edges). *)
 let out_len (n : I.t[int]) : int =
-  Array.length (Sink.Handle.meta n).*.comp.*.out
+  Array.length (Sink.Graph.cycle_exn (Sink.Handle.meta n).*.comp).*.out
 
 let%expect_test "a cycle's out list grows with every recomputation" =
   let st = I.State.create () in

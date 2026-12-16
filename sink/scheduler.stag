@@ -41,20 +41,18 @@ let tarjan = Scc.tarjan
 let sccs = Scc.sccs
 
 let runner_exn (m : ptr[Node_meta.t]) : (module RUNNER) =
-  match m.*.runner with
-  | Some r -> r
-  | None -> raise (Failure "Incr: a leaf node has no runner")
+  (Graph.computed_exn m).*.runner
 
 let is_leaf (m : ptr[Node_meta.t]) =
-  match m.*.runner with
+  match m.*.computed with
   | None -> true
   | Some _ -> false
 
 let rewinds (m : ptr[Node_meta.t]) =
-  match m.*.runner with
+  match m.*.computed with
   | None -> true
-  | Some r ->
-    let module R = (val r : RUNNER) in
+  | Some c ->
+    let module R = (val c.*.runner : RUNNER) in
     R.rewinds
 
 let height (m : ptr[Node_meta.t]) = m.*.comp.*.height
@@ -130,7 +128,8 @@ let is_clean (m : ptr[Node_meta.t]) =
        | false ->
          match is_necessary m with
          | true -> fresh m
-         | false -> Int.equal m.*.verified_at m.*.st.*.verify_epoch)
+         | false ->
+           Int.equal (Graph.computed_exn m).*.verified_at m.*.st.*.verify_epoch)
   | Node_state.Stale | Node_state.Verifying | Node_state.Running -> false
 
 module Read = struct
@@ -149,7 +148,9 @@ let classify (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) : Read.t =
     | true ->
       (match d.*.state with
        | Node_state.Clean ->
-         (match Int.gt d.*.checked_at d.*.comp.*.busy_since with
+         (match
+            Int.gt d.*.checked_at (Graph.cycle_exn d.*.comp).*.busy_since
+          with
           | true -> Read.Ready
           | false -> Read.Pending)
        | Node_state.Stale | Node_state.Verifying | Node_state.Running ->
@@ -174,7 +175,7 @@ let answer (d : ptr[Node_meta.t]) : Answer.t =
     in
     match cycle with
     | true ->
-      m.*.cycle_answered <- true;
+      (Graph.computed_exn m).*.cycle_answered <- true;
       Answer.Cycle
     | false -> Answer.Ready
 
@@ -231,8 +232,8 @@ let parents_stale (m : ptr[Node_meta.t]) =
            | Some w ->
              (match same w x with
               | true -> ()
-              | false -> x.*.rerun <- true)
-           | None -> x.*.rerun <- true)
+              | false -> (Graph.computed_exn x).*.rerun <- true)
+           | None -> (Graph.computed_exn x).*.rerun <- true)
     m.*.parents
 
 (* Forces [m] to run at its next step: from its start (or a checkpoint) if
@@ -241,7 +242,7 @@ let force_stale (m : ptr[Node_meta.t]) =
   match is_leaf m with
   | true -> ()
   | false ->
-    m.*.force_recompute <- true;
+    (Graph.computed_exn m).*.force_recompute <- true;
     invalidated m.*.st;
     mark_stale m
 
@@ -253,28 +254,18 @@ let replace_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
   Graph.set_runner m r;
   force_stale m
 
+(* A component for [members]: a single node's own, or a new cycle. *)
 let fresh_comp
     (st : ptr[State_data.t])
     (members : array[ptr[Node_meta.t]]) : ptr[Component.t] =
-  Ptr.make
-    {
-      Component.id = Graph.fresh_stamp st;
-      members = members;
-      height = 0;
-      support = 0;
-      on_stack = 0;
-      busy_since = Graph.fresh_stamp st;
-      adjust_index = -1;
-      needs_split = false;
-      out = [||];
-      out_valid = false;
-      out_compacted = 0;
-      scc_stamp = -1;
-      scc_index = 0;
-      scc_low = 0;
-      scc_on_stack = false;
-      mark = -1;
-    }
+  match Array.length members with
+  | 1 -> Graph.reset_own st members.[0]
+  | _ ->
+    Ptr.make
+      {(Graph.singleton st) with
+        members = members;
+        cycle = Some (Graph.new_cycle_data st);
+      }
 
 (* Sets [c]'s height, moving its members in the recompute heap. *)
 (* The [stack_min] entry for [m] pushed on the stack. A necessary node
@@ -323,7 +314,7 @@ let required_height_of
             | true -> acc
             | false -> Core.Int.max acc (Int.add (height d.node) 1))
          acc
-         m.*.deps)
+         (Graph.deps m))
     least
     members
 
@@ -418,7 +409,9 @@ let rebuild_heights (st : ptr[State_data.t]) =
            c.*.mark <- expanded;
            Array.iter
              (fun (m : ptr[Node_meta.t]) ->
-                Array.iter (fun (d : Dep.t) -> visit d.node.*.comp) m.*.deps)
+                Array.iter
+                  (fun (d : Dep.t) -> visit d.node.*.comp)
+                  (Graph.deps m))
              c.*.members);
       loop ()
   in
@@ -510,9 +503,9 @@ let adjust_heights (st : ptr[State_data.t]) (seeds : array[ptr[Component.t]]) =
    dependency's component if that made it necessary. *)
 let link (m : ptr[Node_meta.t]) (j : int) : option[ptr[Component.t]] =
   tick m.*.st;
-  let d = m.*.deps.[j].node in
+  let d = (Graph.deps m).[j].node in
   let ps = d.*.parents in
-  m.*.deps.[j] <- {Dep.node = d; parent_index = Array.length ps};
+  (Graph.deps m).[j] <- {Dep.node = d; parent_index = Array.length ps};
   Array.push ps {Parent.node = m; dep_index = j};
   match same_comp m d with
   | true -> None
@@ -540,7 +533,7 @@ let unlink
       | true ->
         ps.[i] <- last;
         let q = last.node in
-        q.*.deps.[last.dep_index] <- {Dep.node = d; parent_index = i}
+        (Graph.deps q).[last.dep_index] <- {Dep.node = d; parent_index = i}
       | false -> ())
    | None -> ());
   deps.[j] <- {Dep.node = d; parent_index = -1};
@@ -616,14 +609,18 @@ let became_necessary_members
                     | Node_state.Running ->
                       false)
                false
-               x.*.deps
+               (Graph.deps x)
            in
            match x.*.state with
            | Node_state.Clean ->
              (match stale_dep with
               | true -> mark_stale x
               | false ->
-                match Int.equal x.*.verified_at st.*.verify_epoch with
+                match
+                  Int.equal
+                    (Graph.computed_exn x).*.verified_at
+                    st.*.verify_epoch
+                with
                 | true -> ()
                 | false -> mark_stale x)
            | Node_state.Stale -> mark_stale x
@@ -652,18 +649,18 @@ let became_necessary_members
               pushed again, so that it is finished before [t]. *)
            Array.iter
              (fun (x : ptr[Node_meta.t]) ->
-                let k = Array.length x.*.deps in
+                let k = Array.length (Graph.deps x) in
                 let each j =
                   match Int.lt j k with
                   | false -> ()
                   | true ->
-                    (match Int.lt x.*.deps.[j].parent_index 0 with
+                    (match Int.lt (Graph.deps x).[j].parent_index 0 with
                      | false -> ()
                      | true ->
                        match link x j with
                        | Some dc -> dc.*.mark <- pushed
                        | None -> ());
-                    let dc = x.*.deps.[j].node.*.comp in
+                    let dc = (Graph.deps x).[j].node.*.comp in
                     (match Int.equal dc.*.mark pushed with
                      | true -> Array.push work dc
                      | false -> ());
@@ -709,19 +706,22 @@ let drop_all (st : ptr[State_data.t]) =
                        | true -> false
                        | false -> fresh x)
                   with
-                  | true -> x.*.verified_at <- st.*.verify_epoch
+                  | true ->
+                    (match x.*.computed with
+                     | Some c -> c.*.verified_at <- st.*.verify_epoch
+                     | None -> ())
                   | false -> set_stale x)
                | Node_state.Stale | Node_state.Verifying | Node_state.Running ->
                  ());
-              let k = Array.length x.*.deps in
+              let k = Array.length (Graph.deps x) in
               let each j =
                 match Int.lt j k with
                 | false -> ()
                 | true ->
-                  (match Int.ge x.*.deps.[j].parent_index 0 with
+                  (match Int.ge (Graph.deps x).[j].parent_index 0 with
                    | false -> ()
                    | true ->
-                     match unlink x x.*.deps j with
+                     match unlink x (Graph.deps x) j with
                      | Some dc -> Array.push work dc
                      | None -> ());
                   each (Int.add j 1)
@@ -762,7 +762,7 @@ let reassign
   (* All of [old]'s members were necessary, or none (and no new component
      can be: its only linked edges in are from members of the others). *)
   let was = Int.gt old.*.support 0 in
-  old.*.needs_split <- false;
+  Graph.set_needs_split old false;
   let in_heap : array[ptr[Node_meta.t]] = [||] in
   Array.iter
     (fun (x : ptr[Node_meta.t]) ->
@@ -809,7 +809,7 @@ let reassign
    repeated), from [out]: rebuilt if invalid, and pruned of those within it
    (each pruned once, until [c] changes). *)
 let compact_out (st : ptr[State_data.t]) (c : ptr[Component.t]) =
-  let out = c.*.out in
+  let out = (Graph.cycle_exn c).*.out in
   let stamp = Graph.fresh_stamp st in
   let n = Array.length out in
   let loop i k =
@@ -834,26 +834,28 @@ let compact_out (st : ptr[State_data.t]) (c : ptr[Component.t]) =
       drop ()
   in
   drop ();
-  c.*.out_compacted <- k
+  (Graph.cycle_exn c).*.out_compacted <- k
 
 (* Appends an edge out of [c] (when its [out] is kept). *)
 let add_out
     (st : ptr[State_data.t])
     (c : ptr[Component.t])
     (d : ptr[Node_meta.t]) =
-  match c.*.out_valid with
+  match (Graph.cycle_exn c).*.out_valid with
   | false -> ()
   | true ->
-    Array.push c.*.out d;
+    Array.push (Graph.cycle_exn c).*.out d;
     match
-      Int.gt (Array.length c.*.out) (Int.add (Int.mul 2 c.*.out_compacted) 16)
+      Int.gt
+        (Array.length (Graph.cycle_exn c).*.out)
+        (Int.add (Int.mul 2 (Graph.cycle_exn c).*.out_compacted) 16)
     with
     | true -> compact_out st c
     | false -> ()
 
 let out_edges (st : ptr[State_data.t]) (c : ptr[Component.t]) =
-  let out = c.*.out in
-  (match c.*.out_valid with
+  let out = (Graph.cycle_exn c).*.out in
+  (match (Graph.cycle_exn c).*.out_valid with
    | true -> ()
    | false ->
      Array.clear out;
@@ -870,7 +872,7 @@ let out_edges (st : ptr[State_data.t]) (c : ptr[Component.t]) =
           in
           loop 0)
        c.*.members;
-     c.*.out_valid <- true);
+     (Graph.cycle_exn c).*.out_valid <- true);
   compact_out st c;
   out
 
@@ -879,12 +881,12 @@ let out_edges (st : ptr[State_data.t]) (c : ptr[Component.t]) =
 let comp_edge_count (c : ptr[Component.t]) =
   match Array.length c.*.members with
   | 1 -> edge_count c.*.members.[0]
-  | _ -> Array.length c.*.out
+  | _ -> Array.length (Graph.cycle_exn c).*.out
 
 let comp_edge (c : ptr[Component.t]) (i : int) =
   match Array.length c.*.members with
   | 1 -> edge c.*.members.[0] i
-  | _ -> c.*.out.[i]
+  | _ -> (Graph.cycle_exn c).*.out.[i]
 
 (* The components on a cycle with [root]'s in the graph of components (the
    dependencies and the running nodes' new reads between them; a known
@@ -989,8 +991,25 @@ let cycle_with
    moving into it (small into large: each node moves O(log n) times),
    keeping its support (less the edges between them, now within it), height
    and edges out. *)
+(* A component of its own, with cycle data, for the single node [c] is the
+   component of: a cycle grows from it, and a node's own component never
+   holds a cycle (a split resets it). Not in the adjust-heights heap
+   (merges happen between its passes). *)
+let promote (st : ptr[State_data.t]) (c : ptr[Component.t]) : ptr[Component.t] =
+  let x = c.*.members.[0] in
+  let p =
+    Ptr.make
+      {c.* with
+        id = Graph.fresh_stamp st;
+        members = [|x|];
+        cycle = Some (Graph.new_cycle_data st);
+      }
+  in
+  x.*.comp <- p;
+  p
+
 let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
-  let big =
+  let largest =
     Array.fold_left
       (fun (acc : ptr[Component.t]) (c : ptr[Component.t]) ->
          match
@@ -1001,13 +1020,18 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
       comps.[0]
       comps
   in
-  let was_single = Int.equal (Array.length big.*.members) 1 in
+  let was_single = Int.equal (Array.length largest.*.members) 1 in
+  let big =
+    match was_single with
+    | true -> promote st largest
+    | false -> largest
+  in
   let big_was_necessary = Int.gt big.*.support 0 in
   let stamp = Graph.fresh_stamp st in
   let smalls : array[ptr[Component.t]] = [||] in
   Array.iter
     (fun (c : ptr[Component.t]) ->
-       match Int.equal c.*.id big.*.id with
+       match Int.equal c.*.id largest.*.id with
        | true -> ()
        | false ->
          c.*.mark <- stamp;
@@ -1015,7 +1039,7 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
     comps;
   let support = Ptr.make big.*.support in
   let any_was = Ptr.make big_was_necessary in
-  let needs_split = Ptr.make big.*.needs_split in
+  let needs_split = Ptr.make (Graph.needs_split big) in
   let on_stack = Ptr.make big.*.on_stack in
   let moved : array[ptr[Node_meta.t]] = [||] in
   let newly_needed : array[ptr[Node_meta.t]] = [||] in
@@ -1027,7 +1051,7 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
        (match necessary with
         | true -> any_was.* <- true
         | false -> ());
-       (match s.*.needs_split with
+       (match Graph.needs_split s with
         | true -> needs_split.* <- true
         | false -> ());
        on_stack.* <- Int.add on_stack.* s.*.on_stack;
@@ -1062,7 +1086,7 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
                  with
                  | true, true -> support.* <- Int.sub support.* 1
                  | _ -> ())
-              x.*.deps)
+              (Graph.deps x))
          s.*.members)
     smalls;
   (* The smalls' heights hold for their necessary members' dependencies. *)
@@ -1095,12 +1119,12 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
        loop 0)
     moved;
   (match was_single with
-   | true -> big.*.out_valid <- false
+   | true -> (Graph.cycle_exn big).*.out_valid <- false
    | false -> ());
   big.*.support <- support.*;
-  big.*.needs_split <- needs_split.*;
+  Graph.set_needs_split big needs_split.*;
   big.*.on_stack <- on_stack.*;
-  big.*.busy_since <- Graph.fresh_stamp st;
+  (Graph.cycle_exn big).*.busy_since <- Graph.fresh_stamp st;
   let before = big.*.height in
   (match Int.gt h before with
    | true -> set_height st big h
@@ -1138,7 +1162,7 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
   (* The cycle changes the meaning of its members computed as if not on
      it. *)
   let force (x : ptr[Node_meta.t]) =
-    match (x.*.cycle_answered, x.*.on_stack) with
+    match ((Graph.computed_exn x).*.cycle_answered, x.*.on_stack) with
     | false, false -> force_stale x
     | _ -> ()
   in
@@ -1170,10 +1194,13 @@ let found_cycle (st : ptr[State_data.t]) (d : ptr[Node_meta.t]) =
 let note_read_out (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
   match same_comp m d with
   | true -> ()
-  | false -> d.*.read_out_at <- Graph.fresh_stamp m.*.st
+  | false ->
+    match d.*.computed with
+    | Some c -> c.*.read_out_at <- Graph.fresh_stamp m.*.st
+    | None -> ()
 
 let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
-  c.*.needs_split <- false;
+  Graph.set_needs_split c false;
   match Int.gt (Array.length c.*.members) 1 with
   | false -> ()
   | true ->
@@ -1186,7 +1213,7 @@ let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
       let forced : array[ptr[Node_meta.t]] = [||] in
       Array.iter
         (fun (x : ptr[Node_meta.t]) ->
-           match x.*.cycle_answered with
+           match (Graph.computed_exn x).*.cycle_answered with
            | true -> Array.push forced x
            | false -> ())
         members;
@@ -1200,8 +1227,10 @@ let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
               | true -> true
               | false ->
                 Int.gt
-                  x.*.read_out_at
-                  (Core.Int.max x.*.recomputed_at st.*.started_at))
+                  (Graph.computed_exn x).*.read_out_at
+                  (Core.Int.max
+                     (Graph.computed_exn x).*.recomputed_at
+                     st.*.started_at))
            false
            forced
        with
@@ -1214,13 +1243,13 @@ let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
    (all edges dropped in the meantime then split it once). *)
 let want_split (st : ptr[State_data.t]) (c : ptr[Component.t]) =
   match Int.gt c.*.on_stack 0 with
-  | true -> c.*.needs_split <- true
+  | true -> Graph.set_needs_split c true
   | false -> split_comp st c
 
 (* Splits [c] if it waits to be, before a read relies on its members being
    on a cycle. *)
 let settle (st : ptr[State_data.t]) (c : ptr[Component.t]) =
-  match c.*.needs_split with
+  match Graph.needs_split c with
   | true -> split_comp st c
   | false -> ()
 
@@ -1239,20 +1268,20 @@ let drop_new_reads (m : ptr[Node_meta.t]) =
           | true -> true
           | false -> same_cycle m d)
        false
-       m.*.new_reads
+       (Graph.new_reads m)
    with
    | true -> want_split m.*.st m.*.comp
    | false -> ());
-  (match Int.gt (Array.length m.*.new_reads) 0 with
-   | true -> m.*.comp.*.out_valid <- false
+  (match Int.gt (Array.length (Graph.new_reads m)) 0 with
+   | true -> Graph.invalidate_out m.*.comp
    | false -> ());
-  Array.clear m.*.new_reads
+  Array.clear (Graph.new_reads m)
 
 (* Puts [m] in the list of nodes whose handlers may run at the end of the
    stabilization. *)
 let note_changed (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  match Int.equal (Array.length m.*.observer_entries) 0 with
+  match Int.equal (Array.length (Graph.observer_entries m)) 0 with
   | true -> ()
   | false ->
     match Int.equal m.*.changed_mark st.*.changed_epoch with
@@ -1270,8 +1299,8 @@ let leaf_changed (m : ptr[Node_meta.t]) =
 (* Records that the running node [m] reads [d]. *)
 let record_read (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
   tick m.*.st;
-  m.*.work <- Int.add m.*.work 1;
-  Array.push m.*.new_reads d;
+  (Graph.computed_exn m).*.work <- Int.add (Graph.computed_exn m).*.work 1;
+  Array.push (Graph.new_reads m) d;
   let c = m.*.comp in
   match Int.gt (Array.length c.*.members) 1 with
   | true -> add_out m.*.st c d
@@ -1280,18 +1309,23 @@ let record_read (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
 (* Snapshots of [m] may be kept at all. *)
 let may_snapshot (m : ptr[Node_meta.t]) =
   let config = m.*.st.*.config in
-  match m.*.checkpoint with
+  match (Graph.computed_exn m).*.checkpoint with
   | Checkpoint_mode.Off -> false
   | Checkpoint_mode.Explicit | Checkpoint_mode.Adaptive ->
     match Int.gt config.max_checkpoints_per_node 0 with
     | false -> false
-    | true -> Int.le m.*.frame_bytes config.max_checkpoint_frame_bytes
+    | true ->
+      Int.le
+        (Graph.computed_exn m).*.frame_bytes
+        config.max_checkpoint_frame_bytes
 
 let wants_checkpoint (m : ptr[Node_meta.t]) =
-  match m.*.checkpoint with
+  match (Graph.computed_exn m).*.checkpoint with
   | Checkpoint_mode.Off | Checkpoint_mode.Explicit -> false
   | Checkpoint_mode.Adaptive ->
-    match Int.ge m.*.work m.*.st.*.config.min_checkpoint_work with
+    match
+      Int.ge (Graph.computed_exn m).*.work m.*.st.*.config.min_checkpoint_work
+    with
     | false -> false
     | true -> may_snapshot m
 
@@ -1323,21 +1357,24 @@ let snapshot (m : ptr[Node_meta.t]) (pending : option[ptr[Node_meta.t]]) =
     match
       R.snapshot
         &R.co
-        (Array.length m.*.new_reads)
+        (Array.length (Graph.new_reads m))
         pending
         st.*.config.max_checkpoints_per_node
     with
     | false -> ()
     | true ->
-      m.*.work <- 0;
+      (Graph.computed_exn m).*.work <- 0;
       st.*.stats.snapshots <- Int.add st.*.stats.snapshots 1
 
 let push (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   Recompute_heap.remove st m;
   m.*.on_stack <- true;
-  m.*.rerun <- false;
+  (Graph.computed_exn m).*.rerun <- false;
   (match m.*.comp.*.on_stack with
-   | 0 -> m.*.comp.*.busy_since <- Graph.fresh_stamp st
+   | 0 ->
+     (match m.*.comp.*.cycle with
+      | Some y -> y.*.busy_since <- Graph.fresh_stamp st
+      | None -> ())
    | _ -> ());
   m.*.comp.*.on_stack <- Int.add m.*.comp.*.on_stack 1;
   Array.push st.*.stack_min (stack_min_with st m);
@@ -1362,11 +1399,11 @@ let pop (st : ptr[State_data.t]) =
    old ones if [m] is necessary, and raising its height if needed. *)
 let commit (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  let old = m.*.deps in
-  let reads = m.*.new_reads in
-  m.*.new_reads <- m.*.reads;
-  m.*.reads <- reads;
-  Array.clear m.*.new_reads;
+  let old = Graph.deps m in
+  let reads = Graph.new_reads m in
+  (Graph.computed_exn m).*.new_reads <- (Graph.computed_exn m).*.reads;
+  (Graph.computed_exn m).*.reads <- reads;
+  Array.clear (Graph.new_reads m);
   let in_old = Graph.fresh_stamp st in
   let in_new = Graph.fresh_stamp st in
   let k = Array.length old in
@@ -1412,7 +1449,7 @@ let commit (m : ptr[Node_meta.t]) =
   in
   collect 0;
   (match Int.gt (Array.length removed) 0 with
-   | true -> m.*.comp.*.out_valid <- false
+   | true -> Graph.invalidate_out m.*.comp
    | false -> ());
   let cut =
     Array.fold_left
@@ -1423,7 +1460,7 @@ let commit (m : ptr[Node_meta.t]) =
       false
       removed
   in
-  m.*.deps <- deps;
+  (Graph.computed_exn m).*.deps <- deps;
   (match is_necessary m with
    | false -> ()
    | true ->
@@ -1472,7 +1509,7 @@ let become_clean (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   m.*.state <- Node_state.Clean;
   pop st;
   let stale =
-    match m.*.force_recompute with
+    match (Graph.computed_exn m).*.force_recompute with
     | true -> true
     | false ->
       Array.fold_left
@@ -1485,14 +1522,14 @@ let become_clean (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
              | Node_state.Clean | Node_state.Verifying | Node_state.Running ->
                false)
         false
-        m.*.deps
+        (Graph.deps m)
   in
   let nonrec stale =
     match stale with
     | true -> true
-    | false -> m.*.rerun
+    | false -> (Graph.computed_exn m).*.rerun
   in
-  m.*.rerun <- false;
+  (Graph.computed_exn m).*.rerun <- false;
   match stale with
   | true -> mark_stale m
   | false -> m.*.checked_at <- Graph.fresh_stamp st
@@ -1500,8 +1537,8 @@ let become_clean (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
 let finish_running (m : ptr[Node_meta.t]) (changed : bool) =
   let st = m.*.st in
   let now = Graph.fresh_stamp st in
-  m.*.recomputed_at <- now;
-  m.*.verified_at <- st.*.verify_epoch;
+  (Graph.computed_exn m).*.recomputed_at <- now;
+  (Graph.computed_exn m).*.verified_at <- st.*.verify_epoch;
   commit m;
   (match changed with
    | true ->
@@ -1550,22 +1587,22 @@ let start_running (m : ptr[Node_meta.t]) (k : int) =
   let st = m.*.st in
   st.*.stats.recomputes <- Int.add st.*.stats.recomputes 1;
   m.*.state <- Node_state.Running;
-  m.*.cycle_answered <- false;
-  m.*.work <- 0;
+  (Graph.computed_exn m).*.cycle_answered <- false;
+  (Graph.computed_exn m).*.work <- 0;
   drop_new_reads m;
   let nonrec k =
-    match m.*.force_recompute with
+    match (Graph.computed_exn m).*.force_recompute with
     | true -> -1
     | false -> k
   in
-  m.*.force_recompute <- false;
+  (Graph.computed_exn m).*.force_recompute <- false;
   let copy_reads (n : int) =
-    let old = m.*.reads in
+    let old = (Graph.computed_exn m).*.reads in
     let loop i =
       match Int.lt i n with
       | false -> ()
       | true ->
-        Array.push m.*.new_reads old.[i];
+        Array.push (Graph.new_reads m) old.[i];
         loop (Int.add i 1)
     in
     loop 0
@@ -1574,10 +1611,10 @@ let start_running (m : ptr[Node_meta.t]) (k : int) =
   match R.start &R.co k with
   | Start.Fresh -> ()
   | Start.Waiting d ->
-    let n = Array.length m.*.reads in
+    let n = Array.length (Graph.computed_exn m).*.reads in
     (match Int.gt n 0 with
      | true ->
-       (match same m.*.reads.[Int.sub n 1] d with
+       (match same (Graph.computed_exn m).*.reads.[Int.sub n 1] d with
         | true -> copy_reads (Int.sub n 1)
         | false -> copy_reads n)
      | false -> ());
@@ -1602,11 +1639,11 @@ let run_step (m : ptr[Node_meta.t]) =
    brought up to date first. *)
 let verify_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  let i = m.*.verify_index in
-  let reads = m.*.reads in
+  let i = (Graph.computed_exn m).*.verify_index in
+  let reads = (Graph.computed_exn m).*.reads in
   match Int.lt i (Array.length reads) with
   | false ->
-    m.*.verified_at <- st.*.verify_epoch;
+    (Graph.computed_exn m).*.verified_at <- st.*.verify_epoch;
     become_clean st m
   | true ->
     let c = reads.[i] in
@@ -1616,17 +1653,17 @@ let verify_step (m : ptr[Node_meta.t]) =
     | Read.Ready ->
       (note_read_out m c;
        let changed =
-         match Int.gt c.*.changed_at m.*.recomputed_at with
+         match Int.gt c.*.changed_at (Graph.computed_exn m).*.recomputed_at with
          | true -> true
          | false ->
            (* [m] joined [c]'s cycle since it ran. *)
            match same_cycle m c with
-           | true -> Bool.not m.*.cycle_answered
+           | true -> Bool.not (Graph.computed_exn m).*.cycle_answered
            | false -> false
        in
        match changed with
        | true -> start_running m i
-       | false -> m.*.verify_index <- Int.add i 1)
+       | false -> (Graph.computed_exn m).*.verify_index <- Int.add i 1)
     | Read.Cycle -> start_running m i
     | Read.Pending ->
       set_stale c;
@@ -1639,14 +1676,14 @@ let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
     match m.*.state with
     | Node_state.Clean | Node_state.Stale ->
       (st.*.stats.verifications <- Int.add st.*.stats.verifications 1;
-       match Int.lt m.*.recomputed_at 0 with
+       match Int.lt (Graph.computed_exn m).*.recomputed_at 0 with
        | true -> start_running m (-1)
        | false ->
-         match m.*.force_recompute with
+         match (Graph.computed_exn m).*.force_recompute with
          | true -> start_running m (-1)
          | false ->
            m.*.state <- Node_state.Verifying;
-           m.*.verify_index <- 0)
+           (Graph.computed_exn m).*.verify_index <- 0)
     | Node_state.Verifying -> verify_step m
     | Node_state.Running -> run_step m
 
@@ -1709,7 +1746,7 @@ let end_stabilization (st : ptr[State_data.t]) =
   Array.iter
     (fun (m : ptr[Node_meta.t]) ->
        let now = Int.gt m.*.changed_at st.*.started_at in
-       let entries = Array.copy m.*.observer_entries in
+       let entries = Array.copy (Graph.observer_entries m) in
        Array.iter
          (fun (e : ptr[Observer_entry.t]) ->
             let hs = e.*.handlers in
@@ -1757,7 +1794,7 @@ let abort (st : ptr[State_data.t]) =
          (match rewinds m with
           | true -> drop_new_reads m
           | false -> commit m);
-         m.*.force_recompute <- true
+         (Graph.computed_exn m).*.force_recompute <- true
        | Node_state.Clean | Node_state.Stale | Node_state.Verifying -> ());
       set_stale m;
       pop st;
@@ -1829,8 +1866,16 @@ let add_observer_entry (st : ptr[State_data.t]) (e : ptr[Observer_entry.t]) =
   let m = e.*.meta in
   e.*.index <- Array.length st.*.observers;
   Array.push st.*.observers e;
-  e.*.node_index <- Array.length m.*.observer_entries;
-  Array.push m.*.observer_entries e;
+  let entries =
+    match m.*.observer_entries with
+    | Some es -> es
+    | None ->
+      let es : array[ptr[Observer_entry.t]] = [||] in
+      m.*.observer_entries <- Some es;
+      es
+  in
+  e.*.node_index <- Array.length entries;
+  Array.push entries e;
   m.*.observers <- Int.add m.*.observers 1;
   let c = m.*.comp in
   c.*.support <- Int.add c.*.support 1;
@@ -1855,7 +1900,7 @@ let remove_observer_entry (st : ptr[State_data.t]) (e : ptr[Observer_entry.t]) =
           last.*.index <- e.*.index
         | false -> ())
      | None -> ());
-    let es = m.*.observer_entries in
+    let es = Graph.observer_entries m in
     (match Array.pop es with
      | Some last ->
        (match Int.lt e.*.node_index (Array.length es) with

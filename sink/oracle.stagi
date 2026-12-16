@@ -1,2 +1,7 @@
 (* The violations of the scheduler's invariants (none: empty). *)
 val invariant_violations : ptr[Graph.State_data.t] -> array[Graph.Violation.t]
+
+(* For measurements: the words a node owns besides its cell (its share of
+   its component, its arrays), counting each block's header. *)
+val words_besides_cell : ptr[Graph.Node_meta.t] -> int
+val block : int -> int

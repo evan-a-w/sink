@@ -16,15 +16,15 @@ let same (a : ptr[Node_meta.t]) (b : ptr[Node_meta.t]) = Int.equal a.*.id b.*.id
 let edge_count (x : ptr[Node_meta.t]) =
   match x.*.state with
   | Node_state.Running ->
-    Int.add (Array.length x.*.deps) (Array.length x.*.new_reads)
+    Int.add (Array.length (Graph.deps x)) (Array.length (Graph.new_reads x))
   | Node_state.Clean | Node_state.Stale | Node_state.Verifying ->
-    Array.length x.*.deps
+    Array.length (Graph.deps x)
 
 let edge (x : ptr[Node_meta.t]) (i : int) =
-  let k = Array.length x.*.deps in
+  let k = Array.length (Graph.deps x) in
   match Int.lt i k with
-  | true -> x.*.deps.[i].node
-  | false -> x.*.new_reads.[Int.sub i k]
+  | true -> (Graph.deps x).[i].node
+  | false -> (Graph.new_reads x).[Int.sub i k]
 
 (* Tarjan's algorithm from each of [roots], over the nodes [within] admits
    and the edges between them: the strongly connected components,
@@ -41,11 +41,11 @@ let tarjan
   Array.clear stack;
   let counter = Ptr.make 0 in
   let visit (x : ptr[Node_meta.t]) =
-    x.*.scc_stamp <- stamp;
-    x.*.scc_index <- counter.*;
-    x.*.scc_low <- counter.*;
+    (Graph.computed_exn x).*.scc_stamp <- stamp;
+    (Graph.computed_exn x).*.scc_index <- counter.*;
+    (Graph.computed_exn x).*.scc_low <- counter.*;
     counter.* <- Int.add counter.* 1;
-    x.*.scc_on_stack <- true;
+    (Graph.computed_exn x).*.scc_on_stack <- true;
     Array.push stack x;
     Array.push work x;
     Array.push pos 0
@@ -69,11 +69,15 @@ let tarjan
             match within y with
             | false -> ()
             | true ->
-              match Int.equal y.*.scc_stamp stamp with
+              match Int.equal (Graph.computed_exn y).*.scc_stamp stamp with
               | false -> visit y
               | true ->
-                match y.*.scc_on_stack with
-                | true -> x.*.scc_low <- Core.Int.min x.*.scc_low y.*.scc_index
+                match (Graph.computed_exn y).*.scc_on_stack with
+                | true ->
+                  (Graph.computed_exn x).*.scc_low <-
+                    Core.Int.min
+                      (Graph.computed_exn x).*.scc_low
+                      (Graph.computed_exn y).*.scc_index
                 | false -> ())
          | false ->
            let _ = Array.pop work in
@@ -81,9 +85,16 @@ let tarjan
            (match Int.gt n 1 with
             | true ->
               let p = work.[Int.sub n 2] in
-              p.*.scc_low <- Core.Int.min p.*.scc_low x.*.scc_low
+              (Graph.computed_exn p).*.scc_low <-
+                Core.Int.min
+                  (Graph.computed_exn p).*.scc_low
+                  (Graph.computed_exn x).*.scc_low
             | false -> ());
-           match Int.equal x.*.scc_low x.*.scc_index with
+           match
+             Int.equal
+               (Graph.computed_exn x).*.scc_low
+               (Graph.computed_exn x).*.scc_index
+           with
            | false -> ()
            | true ->
              let scc : array[ptr[Node_meta.t]] = [||] in
@@ -91,7 +102,7 @@ let tarjan
                match Array.pop stack with
                | None -> ()
                | Some y ->
-                 y.*.scc_on_stack <- false;
+                 (Graph.computed_exn y).*.scc_on_stack <- false;
                  Array.push scc y;
                  match same y x with
                  | true -> ()
@@ -105,7 +116,7 @@ let tarjan
   in
   Array.iter
     (fun (x : ptr[Node_meta.t]) ->
-       match Int.equal x.*.scc_stamp stamp with
+       match Int.equal (Graph.computed_exn x).*.scc_stamp stamp with
        | true -> ()
        | false -> run x)
     roots;

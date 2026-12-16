@@ -10,7 +10,7 @@ differs from that document, and why.
 
 | File | Contents |
 |---|---|
-| `graph.stag` | Shared types: `Node_meta` (per-node metadata), `Node_cell` (metadata and typed cache in one block), `Component`, `Dep`/`Parent` (indexed edges), `Node_value`, `Req`, `Run`, `Start`, `Answer`, the `RUNNER` existential, `State_data`, `Config`, `Stats`, `Handler`, `Violation`, `Cycle_error`. |
+| `graph.stag` | Shared types: `Node_meta` (per-node metadata), `Node_cell` (metadata and typed cache in one block), `Component` (inline per node; cycles carry `Cycle_data`), `Computed` (a computed node's runner and computation state), `Dep`/`Parent` (indexed edges), `Node_value`, `Req`, `Run`, `Start`, `Answer`, the `RUNNER` existential, `State_data`, `Config`, `Stats`, `Handler`, `Violation`, `Cycle_error`. |
 | `recompute_heap` | The recompute heap: necessary stale nodes in buckets indexed by height, each node knowing its position (`.stagi`). |
 | `scheduler` | Stabilization: the stack of suspended computations, components (cycles), reference-counted necessity, dependency diffing, the adjust-heights heap, fuel and checkpoint decisions (`.stagi`). |
 | `running` | The stack of states whose bodies are running (innermost last) and the state id counter: how a read finds its reader and checks its state (`.stagi`). |
@@ -275,6 +275,41 @@ worklist, `commit`'s removed edges, Tarjan's stacks). They aren't allocated
 per call. Stag's `region_`/`local` arrays can't grow, so a region-allocated
 scratch buffer would need a size bound. A merge or split allocates its new
 components and member arrays.
+
+### Node footprint
+
+A node pays only for what it uses:
+
+- Its component is held inline (`Node_meta.own`). A cycle gets its own
+  separately allocated `Component.t`, which carries `Cycle_data.t`
+  (`busy_since`, `needs_split` and the `out` edge list). When a singleton
+  joins a cycle, the merge promotes it to a fresh standalone component,
+  because a node's own component never holds a cycle. When a split leaves
+  a single member, that member's own component is reset (`Graph.reset_own`).
+- Computation state (runner, read log, deps, verification stamps, Tarjan
+  fields, checkpoints) lives in `Computed.t`, allocated by
+  `Graph.set_runner`. Leaves have none: `Graph.deps`, `Graph.reads` and
+  `Graph.new_reads` return shared empty arrays for them, which must never
+  be written to.
+- Observer entries are allocated with the first observer.
+- Until it is registered, a node's component is the state's `unregistered`
+  placeholder (members: none).
+
+Words per node, counting block headers (`test/footprint.stag`,
+`Debug.words`):
+
+| node | before | after |
+|---|---|---|
+| unobserved var | 66 | 36 |
+| var read by three nodes | 72 | 42 |
+| map | 70 | 65 |
+| map2 | 73 | 68 |
+| node reading two | 73 | 68 |
+
+A computed node still has three arrays (ordered read log, new reads,
+distinct deps) and four Tarjan fields. Moving the Tarjan fields to
+scratch arrays, and storing a static node's single dependency inline,
+would save more.
 
 ### Pure nodes and captured data
 

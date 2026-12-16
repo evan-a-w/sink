@@ -1,0 +1,41 @@
+module I = Sink.Incr
+
+(* The words each kind of node owns once stabilized (besides its value's
+   own blocks): what lighter leaves are measured by. *)
+let%expect_test "words per node" =
+  let st = I.State.create () in
+  let unobserved = I.Var.create st 1 in
+  let v = I.Var.create st 1 in
+  let w = I.Var.create st 2 in
+  let wv = I.Var.watch v in
+  let ww = I.Var.watch w in
+  let m = I.map wv (fun x -> Int.add x 1) in
+  let m2 = I.map2 wv ww (fun x y -> Int.add x y) in
+  let body =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wv) () in
+         let y = yield_from (I.read ww) () in
+         Int.mul x y)
+  in
+  let _ = I.Observer.create m in
+  let _ = I.Observer.create m2 in
+  let ob = I.Observer.create body in
+  I.State.stabilize st;
+  let show (what : string) (n : int) =
+    print_endline (Core.String.concat "" [what; ": "; Int.to_string n])
+  in
+  show "unobserved var" (I.Debug.words (I.Var.watch unobserved));
+  show "var read by three nodes" (I.Debug.words wv);
+  show "map" (I.Debug.words m);
+  show "map2" (I.Debug.words m2);
+  show "node reading two" (I.Debug.words body);
+  let _ = I.Observer.value_exn ob in
+  [%expect {|
+    unobserved var: 36
+    var read by three nodes: 42
+    map: 65
+    map2: 68
+    node reading two: 68
+    |}]

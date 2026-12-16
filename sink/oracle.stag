@@ -69,9 +69,9 @@ let known_nodes (st : ptr[State_data.t]) : array[ptr[Node_meta.t]] =
     | false -> ()
     | true ->
       let m = out.[i] in
-      Array.iter (fun (d : Dep.t) -> add d.node) m.*.deps;
-      Array.iter add m.*.new_reads;
-      Array.iter add m.*.reads;
+      Array.iter (fun (d : Dep.t) -> add d.node) (Graph.deps m);
+      Array.iter add (Graph.new_reads m);
+      Array.iter add (Graph.reads m);
       Array.iter (fun (p : Parent.t) -> add p.node) m.*.parents;
       Array.iter add m.*.comp.*.members;
       loop (Int.add i 1)
@@ -84,7 +84,7 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
   let nodes = known_nodes st in
   let n = Array.length nodes in
   let ix (m : ptr[Node_meta.t]) = m.*.slot in
-  let committed (m : ptr[Node_meta.t]) = m.*.deps in
+  let committed (m : ptr[Node_meta.t]) = Graph.deps m in
   (* Observed reachability over the committed dependencies. The members of
      a component with one on the stack are needed together: the cycle found
      may not be one over the committed dependencies until they commit. *)
@@ -223,7 +223,7 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
        (match
           (match Bool_ord.equal necessary needed.[v] with
            | true -> true
-           | false -> m.*.comp.*.needs_split)
+           | false -> Graph.needs_split m.*.comp)
         with
         | true -> ()
         | false ->
@@ -302,17 +302,17 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
                    (Violation.Changed_under_clean (id, d.node.*.id))
                | false -> ())
             | _ -> ())
-         m.*.deps;
+         (Graph.deps m);
        iteri
          (fun (i : int) (p : Parent.t) ->
             let ok =
               match is_necessary p.node with
               | false -> false
               | true ->
-                match Int.lt p.dep_index (Array.length p.node.*.deps) with
+                match Int.lt p.dep_index (Array.length (Graph.deps p.node)) with
                 | false -> false
                 | true ->
-                  let d = p.node.*.deps.[p.dep_index] in
+                  let d = (Graph.deps p.node).[p.dep_index] in
                   match same d.node m with
                   | false -> false
                   | true -> Int.equal d.parent_index i
@@ -341,9 +341,11 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
                match seen with
                | true -> ()
                | false -> Array.push distinct r)
-            m.*.reads;
+            (Graph.reads m);
           let ok =
-            match Int.equal (Array.length distinct) (Array.length m.*.deps) with
+            match
+              Int.equal (Array.length distinct) (Array.length (Graph.deps m))
+            with
             | false -> false
             | true ->
               let k = Array.length distinct in
@@ -351,7 +353,7 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
                 match Int.lt i k with
                 | false -> true
                 | true ->
-                  match same distinct.[i] m.*.deps.[i].node with
+                  match same distinct.[i] (Graph.deps m).[i].node with
                   | false -> false
                   | true -> loop (Int.add i 1)
               in
@@ -389,7 +391,14 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
        (match Bool_ord.equal should_heap (Recompute_heap.mem m) with
         | true -> ()
         | false -> Array.push out (Violation.Heap id));
-       (match (settled st, necessary, m.*.state, m.*.cycle_answered) with
+       (match
+          (settled st,
+           necessary,
+           m.*.state,
+           match m.*.computed with
+           | Some c -> c.*.cycle_answered
+           | None -> false)
+        with
         | true, true, Node_state.Clean, false ->
           (match Int.gt (Array.length m.*.comp.*.members) 1 with
            | true -> Array.push out (Violation.Not_computed_on_cycle id)
@@ -402,15 +411,17 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
         | _ -> ());
        (* Observers. *)
        let entries_ok =
-         match Int.equal (Array.length m.*.observer_entries) m.*.observers with
+         match
+           Int.equal (Array.length (Graph.observer_entries m)) m.*.observers
+         with
          | false -> false
          | true ->
-           let k = Array.length m.*.observer_entries in
+           let k = Array.length (Graph.observer_entries m) in
            let loop i =
              match Int.lt i k with
              | false -> true
              | true ->
-               let e = m.*.observer_entries.[i] in
+               let e = (Graph.observer_entries m).[i] in
                match
                  (Int.equal e.*.node_index i, same e.*.meta m, e.*.active)
                with
@@ -423,3 +434,79 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
        | true, true -> ()
        | _ -> Array.push out (Violation.Observers id));
   out
+
+(* The words of a block of [bytes], with its header. *)
+let block (bytes : int) = Int.add 1 (Int.div (Int.add bytes 7) 8)
+
+(* An array's block: header, capacity, then its elements (counted as its
+   length: spare capacity isn't visible). *)
+let array_words (n : int) (elem_bytes : int) =
+  Int.add 2 (Int.div (Int.add (Int.mul n elem_bytes) 7) 8)
+
+let ptr_bytes =
+  Stag.Layout.size_of (type ptr[Node_meta.t] : Stag.Type.t[ptr[Node_meta.t]])
+
+let dep_bytes = Stag.Layout.size_of (type Dep.t : Stag.Type.t[Dep.t])
+let parent_bytes = Stag.Layout.size_of (type Parent.t : Stag.Type.t[Parent.t])
+
+let component_bytes =
+  Stag.Layout.size_of (type Component.t : Stag.Type.t[Component.t])
+
+let cycle_bytes =
+  Stag.Layout.size_of
+    (type Graph.Cycle_data.t : Stag.Type.t[Graph.Cycle_data.t])
+
+let computed_bytes =
+  Stag.Layout.size_of (type Graph.Computed.t : Stag.Type.t[Graph.Computed.t])
+
+(* The words a node owns besides its cell (which holds its own component):
+   its share of its cycle's blocks, its own component's members, its
+   computation's and its observer list's. *)
+let words_besides_cell (m : ptr[Node_meta.t]) : int =
+  let c = m.*.comp in
+  let n = Array.length c.*.members in
+  let comp =
+    match c.*.cycle with
+    | None -> array_words n ptr_bytes
+    | Some y ->
+      Int.add
+        (array_words 1 ptr_bytes)
+        (Int.div
+           (Array.fold_left
+              (fun acc (w : int) -> Int.add acc w)
+              0
+              [|
+                block component_bytes;
+                array_words n ptr_bytes;
+                block cycle_bytes;
+                array_words (Array.length y.*.out) ptr_bytes;
+              |])
+           n)
+  in
+  let computed =
+    match m.*.computed with
+    | None -> 0
+    | Some x ->
+      Array.fold_left
+        (fun acc (w : int) -> Int.add acc w)
+        (block computed_bytes)
+        [|
+          array_words (Array.length x.*.reads) ptr_bytes;
+          array_words (Array.length x.*.new_reads) ptr_bytes;
+          array_words (Array.length x.*.deps) dep_bytes;
+        |]
+  in
+  let observers =
+    match m.*.observer_entries with
+    | None -> 0
+    | Some es -> array_words (Array.length es) ptr_bytes
+  in
+  Array.fold_left
+    (fun acc (w : int) -> Int.add acc w)
+    0
+    [|
+      comp;
+      computed;
+      observers;
+      array_words (Array.length m.*.parents) parent_bytes;
+    |]

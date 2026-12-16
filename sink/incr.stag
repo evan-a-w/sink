@@ -86,6 +86,7 @@ module State = struct
         stack = [||];
         stale_at = 0;
         stack_min = [||];
+        unregistered = Graph.unregistered ();
         pending = [||];
         observers = [||];
         changed = [||];
@@ -327,8 +328,11 @@ let node_with_options
     (st : State.t)
     (options : Node_options.t['a])
     (body : C.t) : t['a] =
-  let cell = Handle.computed_cell st options.cutoff options.checkpoint in
-  Handle.install cell (Runners.value_runner {C} cell body)
+  let cell = Handle.computed_cell st options.cutoff in
+  Handle.install_with_mode
+    options.checkpoint
+    cell
+    (Runners.value_runner {C} cell body)
 
 (* The caller promises [body] is deterministic given what it reads, so it may
    be replayed from checkpoints. *)
@@ -339,8 +343,9 @@ let node
   node_with_options {C} st (Node_options.default ()) body
 
 let map_with_cutoff (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> 'b) : t['b] =
-  let cell = Handle.computed_cell (Handle.state a) cutoff Checkpoint_mode.Off in
-  Handle.install
+  let cell = Handle.computed_cell (Handle.state a) cutoff in
+  Handle.install_with_mode
+    Checkpoint_mode.Off
     cell
     (Runners.static_runner
        cell
@@ -362,8 +367,9 @@ let map2_with_cutoff
     (b : t['b])
     (f : 'a -> 'b -> 'c) : t['c] =
   Running.same_state (Handle.state a) (Handle.state b);
-  let cell = Handle.computed_cell (Handle.state a) cutoff Checkpoint_mode.Off in
-  Handle.install
+  let cell = Handle.computed_cell (Handle.state a) cutoff in
+  Handle.install_with_mode
+    Checkpoint_mode.Off
     cell
     (Runners.static_runner
        cell
@@ -395,8 +401,11 @@ let bind_with_cutoff
     (cutoff : Cutoff.t['b])
     (a : t['a])
     (f : 'a -> t['b]) : t['b] =
-  let cell = Handle.computed_cell (Handle.state a) cutoff Checkpoint_mode.Off in
-  Handle.install cell (Runners.bind_runner cell a f)
+  let cell = Handle.computed_cell (Handle.state a) cutoff in
+  Handle.install_with_mode
+    Checkpoint_mode.Off
+    cell
+    (Runners.bind_runner cell a f)
 
 let bind (a : t['a]) (f : 'a -> t['b]) : t['b] =
   bind_with_cutoff Cutoff.never a f
@@ -522,10 +531,13 @@ module Signal = struct
       (st : State.t)
       (cutoff : Cutoff.t['d])
       (make : emitter['d] -> F.t) : .Sink.Incr.t['d] =
-    let cell = Handle.computed_cell st cutoff Checkpoint_mode.Off in
+    let cell = Handle.computed_cell st cutoff in
     let slot : ptr[option['d]] = Ptr.make None in
     let e = {owner = Ptr.at cell (.meta); slot = slot} in
-    Handle.install cell (Runners.scan_runner {F} cell slot (make e))
+    Handle.install_with_mode
+      Checkpoint_mode.Off
+      cell
+      (Runners.scan_runner {F} cell slot (make e))
 
   let scan
       {F : Free with type t = (unit =[Req.t]=> never)['k]}
@@ -634,11 +646,11 @@ module Expert = struct
         (st : State.t)
         (cutoff : Cutoff.t['a])
         (f : unit -> 'a) : t['a] =
-      let cell = Handle.computed_cell st cutoff Checkpoint_mode.Off in
+      let cell = Handle.computed_cell st cutoff in
       let edges : array[Edge.t] = [||] in
       let m = Ptr.at cell (.meta) in
       let compute (cycle : bool) =
-        let since = m.*.recomputed_at in
+        let since = (Graph.computed_exn m).*.recomputed_at in
         let run _ =
           Array.iter
             (fun (e : Edge.t) ->
@@ -655,7 +667,8 @@ module Expert = struct
            | false -> Runners.lift_value run)
       in
       let node =
-        Handle.install
+        Handle.install_with_mode
+          Checkpoint_mode.Off
           cell
           (Runners.static_runner
              cell
@@ -770,6 +783,11 @@ module Debug = struct
 
   let is_necessary (n : t['a]) = Scheduler.is_necessary (Handle.meta n)
   let is_clean (n : t['a]) = Scheduler.is_clean (Handle.meta n)
+
+  let words (n : t['a]) : int =
+    Int.add
+      (Oracle.block (Handle.size_behind n.cell))
+      (Oracle.words_besides_cell (Handle.meta n))
 
   let value (n : t['a]) : option[Value.t['a]] =
     match n.cell.*.cache with

@@ -255,6 +255,10 @@ module Debug : sig
      must be what a from-scratch computation gives). *)
   val is_clean : t['a] -> bool
 
+  (* The words of the blocks a node owns (with their headers; its share of
+     its component; arrays counted by length), not those of its value. *)
+  val words : t['a] -> int
+
   (* Its value, even during a stabilization (None before it has one). *)
   val value : t['a] -> option[Value.t['a]]
 end

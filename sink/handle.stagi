@@ -18,6 +18,6 @@ val leaf_cell : ptr[Graph.State_data.t] -> Graph.Node_value.t['a] -> Graph.Node_
 val computed_cell
   :  ptr[Graph.State_data.t]
   -> Graph.Cutoff.t['a]
-  -> Graph.Checkpoint_mode.t
   -> ptr[Graph.Node_cell.t['a]]
-val install : ptr[Graph.Node_cell.t['a]] -> (module Graph.RUNNER) -> t['a]
+(* Gives a computed node its runner and checkpoint mode. *)
+val install_with_mode : Graph.Checkpoint_mode.t -> ptr[Graph.Node_cell.t['a]] -> (module Graph.RUNNER) -> t['a]
