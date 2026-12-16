@@ -39,9 +39,9 @@ end
 
 (* [value_runner.start] copies the initial frame (or a checkpoint's) before
    freeing the old one, so a raising copy (here at the bomb) leaves the old
-   frame in place, freed once. The frees of frames that ran to their end
-   don't reach captured values (compiler-gaps.md I), so the live count
-   grows with each run. *)
+   frame in place, freed once. Freeing a frame that ran to its end frees
+   its captures too (compiler-gaps.md I), so each rerun frees the previous
+   run's copy. *)
 let%expect_test "review3: a raising frame copy at a start leaves a freed frame in place" =
   let st = I.State.create () in
   let v = I.Var.create st 1 in
@@ -91,5 +91,5 @@ let%expect_test "review3: a raising frame copy at a start leaves a freed frame i
     raised copy
     after abort: live copies=3 frees=1
     n = 3
-    after rerun: live copies=4 frees=1
+    after rerun: live copies=3 frees=2
     |}]

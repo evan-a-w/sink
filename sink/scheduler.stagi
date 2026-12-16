@@ -18,6 +18,7 @@ val remove_observer_entry : ptr[Graph.State_data.t] -> ptr[Graph.Observer_entry.
 
 (* A handler was added to an observer of the node. *)
 val note_handler : ptr[Graph.Node_meta.t] -> unit
+val is_clean : ptr[Graph.Node_meta.t] -> bool
 val is_necessary : ptr[Graph.Node_meta.t] -> bool
 val height : ptr[Graph.Node_meta.t] -> int
 

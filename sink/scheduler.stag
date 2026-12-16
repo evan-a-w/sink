@@ -93,13 +93,21 @@ let frontier (st : ptr[State_data.t]) =
   | 0 -> heap
   | n -> Core.Int.min heap st.*.stack_min.[Int.sub n 1]
 
-(* A necessary [Clean] node is up to date: below the [frontier], or just
-   brought up to date for the node on the top of the stack (later, a
-   dependency of it may be marked stale by propagation). *)
+(* A necessary [Clean] node is up to date: below the [frontier], or checked
+   since any value stopped holding. *)
 let fresh (m : ptr[Node_meta.t]) =
   match Int.lt (height m) (frontier m.*.st) with
   | true -> true
-  | false -> Int.equal m.*.st.*.just_checked m.*.id
+  | false -> Int.gt m.*.checked_at m.*.st.*.stale_at
+
+(* A value stopped holding: the nodes checked before are no longer known up
+   to date (unless below the frontier). *)
+let invalidated (st : ptr[State_data.t]) = st.*.stale_at <- Graph.fresh_stamp st
+
+(* The one way a node becomes [Stale]. Marking a node stale doesn't make
+   others out of date: what made it stale did ([invalidated]), or it was
+   only not known up to date. *)
+let set_stale (m : ptr[Node_meta.t]) = m.*.state <- Node_state.Stale
 
 (* Up to date: a leaf, or, not on a busy cycle, a necessary [Clean] node
    that is [fresh], or an unnecessary one verified since the last time
@@ -188,7 +196,7 @@ let mark_stale (m : ptr[Node_meta.t]) =
     match m.*.state with
     | Node_state.Verifying | Node_state.Running -> ()
     | Node_state.Clean | Node_state.Stale ->
-      m.*.state <- Node_state.Stale;
+      set_stale m;
       schedule m
 
 (* [m] changed: its parents become [Stale]. A parent on the stack runs again
@@ -230,6 +238,7 @@ let force_stale (m : ptr[Node_meta.t]) =
   | true -> ()
   | false ->
     m.*.force_recompute <- true;
+    invalidated m.*.st;
     mark_stale m
 
 (* Replaces [m]'s runner by [r], from its next run: the old one is disposed
@@ -263,17 +272,25 @@ let fresh_comp
     }
 
 (* Sets [c]'s height, moving its members in the recompute heap. *)
+(* The [stack_min] entry for [m] pushed on the stack. A necessary node
+   depends only on necessary ones, so unnecessary ones don't bound the
+   frontier; one becoming necessary on the stack, or lowered, refreshes the
+   entries ([refresh_stack_min]); one raised keeps a lower bound. *)
+let stack_min_with (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
+  let h =
+    match is_necessary m with
+    | true -> height m
+    | false -> Core.Int.max_value
+  in
+  match Array.length st.*.stack_min with
+  | 0 -> h
+  | n -> Core.Int.min h st.*.stack_min.[Int.sub n 1]
+
 let refresh_stack_min (st : ptr[State_data.t]) =
   Array.clear st.*.stack_min;
   Array.iter
     (fun (m : ptr[Node_meta.t]) ->
-       let h = height m in
-       let below =
-         match Array.length st.*.stack_min with
-         | 0 -> h
-         | n -> Core.Int.min h st.*.stack_min.[Int.sub n 1]
-       in
-       Array.push st.*.stack_min below)
+       Array.push st.*.stack_min (stack_min_with st m))
     st.*.stack
 
 let set_height (st : ptr[State_data.t]) (c : ptr[Component.t]) (h : int) =
@@ -557,8 +574,12 @@ let became_necessary_members
   Array.clear work;
   c.*.mark <- pushed;
   Array.push work c;
+  let on_stack = Ptr.make false in
   let finish (t : ptr[Component.t]) =
     t.*.mark <- finished;
+    (match Int.gt t.*.on_stack 0 with
+     | true -> on_stack.* <- true
+     | false -> ());
     let h =
       match (partial, Int.equal t.*.id c.*.id) with
       | true, true ->
@@ -581,12 +602,14 @@ let became_necessary_members
                   match acc with
                   | true -> true
                   | false ->
+                    (* One on the stack (necessary now) bounds the
+                       frontier. *)
                     match d.node.*.state with
-                    | Node_state.Clean -> false
-                    | Node_state.Stale
+                    | Node_state.Stale -> true
+                    | Node_state.Clean
                     | Node_state.Verifying
                     | Node_state.Running ->
-                      true)
+                      false)
                false
                x.*.deps
            in
@@ -645,7 +668,10 @@ let became_necessary_members
              (members_of t));
       loop ()
   in
-  loop ()
+  loop ();
+  match on_stack.* with
+  | true -> refresh_stack_min st
+  | false -> ()
 
 let became_necessary (st : ptr[State_data.t]) (c : ptr[Component.t]) =
   became_necessary_members st c c.*.members false
@@ -679,7 +705,7 @@ let drop_all (st : ptr[State_data.t]) =
                        | false -> fresh x)
                   with
                   | true -> x.*.verified_at <- st.*.verify_epoch
-                  | false -> x.*.state <- Node_state.Stale)
+                  | false -> set_stale x)
                | Node_state.Stale | Node_state.Verifying | Node_state.Running ->
                  ());
               let k = Array.length x.*.deps in
@@ -1256,7 +1282,7 @@ let found_cycle (st : ptr[State_data.t]) (d : ptr[Node_meta.t]) =
 let note_read_out (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
   match same_comp m d with
   | true -> ()
-  | false -> d.*.read_out_in <- m.*.st.*.stabilization
+  | false -> d.*.read_out_at <- Graph.fresh_stamp m.*.st
 
 let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
   c.*.needs_split <- false;
@@ -1284,7 +1310,10 @@ let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
            (fun acc (x : ptr[Node_meta.t]) ->
               match acc with
               | true -> true
-              | false -> Int.equal x.*.read_out_in st.*.stabilization)
+              | false ->
+                Int.gt
+                  x.*.read_out_at
+                  (Core.Int.max x.*.recomputed_at st.*.started_at))
            false
            forced
        with
@@ -1307,7 +1336,9 @@ let settle (st : ptr[State_data.t]) (c : ptr[Component.t]) =
   | true -> split_comp st c
   | false -> ()
 
+(* Every read of [d] by [m] (made, or verified) goes through here. *)
 let settle_read (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
+  note_read_out m d;
   settle m.*.st m.*.comp;
   settle m.*.st d.*.comp
 
@@ -1344,6 +1375,7 @@ let note_changed (m : ptr[Node_meta.t]) =
 
 let leaf_changed (m : ptr[Node_meta.t]) =
   m.*.changed_at <- Graph.fresh_stamp m.*.st;
+  invalidated m.*.st;
   note_changed m;
   parents_stale m
 
@@ -1351,7 +1383,6 @@ let leaf_changed (m : ptr[Node_meta.t]) =
 let record_read (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
   tick m.*.st;
   m.*.work <- Int.add m.*.work 1;
-  note_read_out m d;
   Array.push m.*.new_reads d;
   let c = m.*.comp in
   match (c.*.out_valid, Int.gt (Array.length c.*.members) 1) with
@@ -1415,12 +1446,7 @@ let push (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
    | 0 -> m.*.comp.*.busy_since <- Graph.fresh_stamp st
    | _ -> ());
   m.*.comp.*.on_stack <- Int.add m.*.comp.*.on_stack 1;
-  let below =
-    match Array.length st.*.stack_min with
-    | 0 -> height m
-    | n -> Core.Int.min (height m) st.*.stack_min.[Int.sub n 1]
-  in
-  Array.push st.*.stack_min below;
+  Array.push st.*.stack_min (stack_min_with st m);
   Array.push st.*.stack m
 
 (* Once the last member of a cycle leaves the stack, its component is
@@ -1456,7 +1482,7 @@ let handle_need (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) (fresh : bool) =
     | Read.Ready -> ()
     | Read.Cycle -> found_cycle st d
     | Read.Pending ->
-      d.*.state <- Node_state.Stale;
+      set_stale d;
       push st d
 
 (* Starts (re)computing [m], from its latest checkpoint taken before its
@@ -1645,9 +1671,7 @@ let become_clean (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   m.*.rerun <- false;
   match stale with
   | true -> mark_stale m
-  | false ->
-    m.*.checked_at <- Graph.fresh_stamp st;
-    st.*.just_checked <- m.*.id
+  | false -> m.*.checked_at <- Graph.fresh_stamp st
 
 let finish_running (m : ptr[Node_meta.t]) (changed : bool) =
   let st = m.*.st in
@@ -1658,6 +1682,7 @@ let finish_running (m : ptr[Node_meta.t]) (changed : bool) =
   (match changed with
    | true ->
      m.*.changed_at <- now;
+     invalidated st;
      note_changed m;
      parents_stale m
    | false -> ());
@@ -1715,7 +1740,7 @@ let verify_step (m : ptr[Node_meta.t]) =
        | false -> m.*.verify_index <- Int.add i 1)
     | Read.Cycle -> start_running m i
     | Read.Pending ->
-      c.*.state <- Node_state.Stale;
+      set_stale c;
       push st c
 
 let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
@@ -1766,7 +1791,6 @@ let begin_stabilization (st : ptr[State_data.t]) =
   st.*.status <- Status.Stabilizing;
   st.*.started_at <- Graph.fresh_stamp st;
   st.*.verify_epoch <- st.*.started_at;
-  st.*.just_checked <- -1;
   let pending = Array.copy st.*.pending in
   Array.clear st.*.pending;
   run_all pending
@@ -1832,7 +1856,7 @@ let end_stabilization (st : ptr[State_data.t]) =
 let abort (st : ptr[State_data.t]) =
   st.*.current <- None;
   st.*.verify_epoch <- Graph.fresh_stamp st;
-  st.*.just_checked <- -1;
+  invalidated st;
   let stack = Array.copy st.*.stack in
   let loop _ =
     match Int.equal (Array.length st.*.stack) 0 with
@@ -1846,7 +1870,7 @@ let abort (st : ptr[State_data.t]) =
           | false -> commit m);
          m.*.force_recompute <- true
        | Node_state.Clean | Node_state.Stale | Node_state.Verifying -> ());
-      m.*.state <- Node_state.Stale;
+      set_stale m;
       pop st;
       loop ()
   in

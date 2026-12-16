@@ -1,0 +1,79 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* {a, b} is a cycle: a reads b while s is odd, b always reads a. Both s
+   and t change: b (reading t) is pushed first, the cycle becomes busy, b
+   reads a, which is pushed. a no longer reads b, so it commits without the
+   edge: the split waits, b being on the stack. a pops; b resumes and asks
+   [Scheduler.answer a]: still the same component, so Cycle, on a component
+   about to be split (DESIGN: "an answer Cycle is never given on a stale
+   component"). Passes at e01d6e8 (settle_read splits first): kept as a
+   regression test of deferred splits vs answers. *)
+let%expect_test "review4: a Cycle answer given on a component waiting to be split" =
+  let st = I.State.create () in
+  let s = I.Var.create st 1 in
+  let t = I.Var.create st 0 in
+  let ws = I.Var.watch s in
+  let wt = I.Var.watch t in
+  let runs = Ptr.make 0 in
+  let cycle_runs = Ptr.make 0 in
+  let counters = Shared.make (runs, cycle_runs) in
+  let cell : array[I.t[int]] = [||] in
+  let shared = Shared.make cell in
+  let a =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let k = yield_from (I.read ws) () in
+         match Int.equal (Int.rem k 2) 1 with
+         | true -> Int.add 1 (yield_from (I.read (Shared.get shared).[0]) ())
+         | false -> k)
+  in
+  let bnode =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wt) () in
+         let runs = match Shared.get counters with r, _ -> r in
+         runs.* <- Int.add runs.* 1;
+         let _ = 0 in
+         match yield_from (I.read_result a) () with
+         | I.Value.Value y -> Int.add x y
+         | I.Value.Error _ -> -1
+         | I.Value.Cycle ->
+           let cycle_runs = match Shared.get counters with _, c -> c in
+           cycle_runs.* <- Int.add cycle_runs.* 1;
+           -2)
+  in
+  Array.push cell bnode;
+  let oa = I.Observer.create a in
+  let ob = I.Observer.create bnode in
+  I.State.stabilize st;
+  U.print_obs "a" oa;
+  U.print_obs "b" ob;
+  runs.* <- 0;
+  cycle_runs.* <- 0;
+  I.Var.set s 2;
+  I.Var.set t 10;
+  I.State.stabilize st;
+  U.print_obs "a" oa;
+  U.print_obs "b" ob;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "b ran ";
+         Int.to_string runs.*;
+         " times, ";
+         Int.to_string cycle_runs.*;
+         " answered Cycle";
+       ]);
+  U.check_invariants st;
+  [%expect {|
+    a = Cycle
+    b = Cycle
+    a = 2
+    b = 12
+    b ran 2 times, 0 answered Cycle
+    |}]

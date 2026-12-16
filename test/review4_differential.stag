@@ -1,0 +1,1024 @@
+module I = Sink.Incr
+
+module U = Util
+
+(* Review 4 (a copy of review3_differential, extended: see the tests at
+   the end). Review 3: random sheets as in review2_differential, with more cells and
+   forward references (larger cycles, formed and broken more often), cells
+   reading a dynamic number of cells, aborts (a frame copy raising, out of
+   the stabilization, at a fresh start or a checkpoint), raising handlers,
+   fuel slices with input changes and observer churn between them, and the
+   oracle run after every slice and abort. Also IFERROR cells (read_result),
+   and a reference evaluator computing strongly connected components
+   (Tarjan) over the reads a from-scratch evaluation makes. Every
+   stabilization is bounded (20000 steps) to catch livelocks.
+   Violations of the settled state are counted (the [settled] bug of
+   review3_oracle.stag): none. *)
+
+let mut slice_limit = Ptr.make 200
+let total_slices = Ptr.make 0
+let no_expert = Ptr.make false
+
+module Rng = struct
+  type t = {seed : int}
+
+  let next (r : ptr[t]) (bound : int) : int =
+    let s = Int.band (Int.add (Int.mul r.*.seed 1103515245) 12345) 2147483647 in
+    r.*.seed <- s;
+    Int.rem (Int.div s 16) bound
+end
+
+(* A value whose copy raises once armed. *)
+module Bomb = struct
+  type t = {x : int; armed : ptr[bool]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (_ : t @ local) = ()
+
+    let copy (b : t) =
+      match b.armed.* with
+      | true ->
+        b.armed.* <- false;
+        raise (Failure "copy")
+      | false -> {x = b.x; armed = b.armed}
+  end
+end
+
+module Formula = struct
+  type t =
+    | Add of int * int
+    | If of int * int * int
+    | Bind_pick of int * int * int
+    | Bind_new of int * int
+    | Mod7 of int
+    | Cut of int
+    | Deep of int
+    | Twice of int * int
+    | Bind_deep of int * int
+    | Div of int * int
+    | Expert
+    (* Reads [p], then [p mod 4] cells from [base] on. *)
+    | Sum_n of int * int
+    (* As [Add], with a bomb in its frame. *)
+    | Bomb_add of int * int
+    (* IFERROR(a, k): a's value, or k if it is not one (an error, or a
+       cycle the cell is not on). *)
+    | Iferror of int * int
+end
+
+module Params = struct
+  type t = {inputs : int; cells : int; forward : int}
+end
+
+let ref_any (ps : Params.t) (r : ptr[Rng.t]) (i : int) : int =
+  match Int.lt (Rng.next r 100) ps.forward with
+  | true -> Rng.next r (Int.add ps.inputs ps.cells)
+  | false -> Rng.next r (Int.add ps.inputs i)
+
+let ref_earlier (ps : Params.t) (r : ptr[Rng.t]) (i : int) : int =
+  Rng.next r (Int.add ps.inputs i)
+
+let make_formulas (ps : Params.t) (r : ptr[Rng.t]) : array[Formula.t] =
+  Array.init
+    ps.cells
+    (fun (i : int) ->
+       match Rng.next r 19 with
+       | 0 | 1 -> Formula.Add (ref_any ps r i, ref_any ps r i)
+       | 2 -> Formula.If (ref_earlier ps r i, ref_any ps r i, ref_any ps r i)
+       | 3 ->
+         Formula.Bind_pick (ref_earlier ps r i, ref_any ps r i, ref_any ps r i)
+       | 4 -> Formula.Bind_new (ref_earlier ps r i, ref_any ps r i)
+       | 5 -> Formula.Mod7 (ref_earlier ps r i)
+       | 13 -> Formula.Cut (ref_earlier ps r i)
+       | 14 | 15 -> Formula.Deep (ref_earlier ps r i)
+       | 16 -> Formula.Twice (ref_any ps r i, ref_any ps r i)
+       | 17 | 18 -> Formula.Bind_deep (ref_earlier ps r i, ref_any ps r i)
+       | 6 -> Formula.Div (ref_earlier ps r i, ref_earlier ps r i)
+       | 7 ->
+         (match no_expert.* with
+          | true -> Formula.Add (ref_any ps r i, ref_any ps r i)
+          | false -> Formula.Expert)
+       | 9 | 10 -> Formula.Iferror (ref_any ps r i, Rng.next r 100)
+       | 8 -> Formula.Sum_n (ref_earlier ps r i, ref_any ps r i)
+       | _ -> Formula.Bomb_add (ref_any ps r i, ref_any ps r i))
+
+let show_formula (f : Formula.t) : string =
+  let i = Int.to_string in
+  match f with
+  | Formula.Add (a, b) -> Core.String.concat "" ["Add("; i a; ","; i b; ")"]
+  | Formula.If (a, b, c) ->
+    Core.String.concat "" ["If("; i a; ","; i b; ","; i c; ")"]
+  | Formula.Bind_pick (a, b, c) ->
+    Core.String.concat "" ["Bind_pick("; i a; ","; i b; ","; i c; ")"]
+  | Formula.Bind_new (a, b) ->
+    Core.String.concat "" ["Bind_new("; i a; ","; i b; ")"]
+  | Formula.Mod7 a -> Core.String.concat "" ["Mod7("; i a; ")"]
+  | Formula.Cut a -> Core.String.concat "" ["Cut("; i a; ")"]
+  | Formula.Deep a -> Core.String.concat "" ["Deep("; i a; ")"]
+  | Formula.Twice (a, b) -> Core.String.concat "" ["Twice("; i a; ","; i b; ")"]
+  | Formula.Bind_deep (a, b) ->
+    Core.String.concat "" ["Bind_deep("; i a; ","; i b; ")"]
+  | Formula.Div (a, b) -> Core.String.concat "" ["Div("; i a; ","; i b; ")"]
+  | Formula.Expert -> "Expert"
+  | Formula.Sum_n (a, b) -> Core.String.concat "" ["Sum_n("; i a; ","; i b; ")"]
+  | Formula.Bomb_add (a, b) ->
+    Core.String.concat "" ["Bomb_add("; i a; ","; i b; ")"]
+  | Formula.Iferror (a, k) ->
+    Core.String.concat "" ["Iferror("; i a; ","; i k; ")"]
+
+let odd (x : int) = Int.gt (Int.rem x 2) 0
+
+let add_opt (a : option[int]) (b : option[int]) : option[int] =
+  match a with
+  | None -> None
+  | Some x ->
+    match b with
+    | None -> None
+    | Some y -> Some (Int.rem (Int.add x y) 1000)
+
+module Got = struct
+  type t = Val of int | Bad | Poison
+
+  let opt (g : t) : option[int] =
+    match g with
+    | Val v -> Some v
+    | Bad | Poison -> None
+end
+
+(* Evaluates from scratch with spreadsheet semantics: Tarjan's algorithm
+   over the reads as they happen. A read of a cell whose evaluation is under
+   way, or whose strongly connected component is still open, poisons the
+   reader (it is on a cycle with it); every cell of a strongly connected
+   component with more than one cell is a non-value. IFERROR catches a
+   non-value of a finished cell (an error, or a cycle it is not on). *)
+let eval
+    (ps : Params.t)
+    (formulas : array[Formula.t])
+    (edeps : array[array[int]])
+    (values : array[int])
+    (reads : array[array[int]]) : array[option[int]] =
+  let total = Int.add ps.inputs ps.cells in
+  let status = Array.init ps.cells (fun (_ : int) -> 0) in
+  let index = Array.init ps.cells (fun (_ : int) -> 0) in
+  let low = Array.init ps.cells (fun (_ : int) -> 0) in
+  let on = Array.init ps.cells (fun (_ : int) -> false) in
+  let stack : array[int] = [||] in
+  let counter = Ptr.make 0 in
+  let out : array[option[int]] = Array.init ps.cells (fun (_ : int) -> None) in
+  Array.iter (fun (a : array[int]) -> Array.clear a) reads;
+  let finished (c : int) : Got.t =
+    match on.[c] with
+    | true -> Got.Poison
+    | false ->
+      match out.[c] with
+      | Some v -> Got.Val v
+      | None -> Got.Bad
+  in
+  let get (self : int) (j : int) (force : int -> unit) : Got.t =
+    match Int.lt j ps.inputs with
+    | true -> Got.Val values.[j]
+    | false ->
+      let c = Int.sub j ps.inputs in
+      Array.push reads.[self] c;
+      match status.[c] with
+      | 0 ->
+        force c;
+        low.[self] <- Core.Int.min low.[self] low.[c];
+        finished c
+      | _ ->
+        (match on.[c] with
+         | true -> low.[self] <- Core.Int.min low.[self] index.[c]
+         | false -> ());
+        finished c
+  in
+  let force (c : int) : unit =
+    status.[c] <- 1;
+    index.[c] <- counter.*;
+    low.[c] <- counter.*;
+    counter.* <- Int.add counter.* 1;
+    Array.push stack c;
+    on.[c] <- true;
+    let g (j : int) : option[int] = Got.opt (get c j force) in
+    let v =
+      match formulas.[c] with
+      | Formula.Add (a, b) | Formula.Bomb_add (a, b) ->
+        (match g a with
+         | None -> None
+         | Some x -> add_opt (Some x) (g b))
+      | Formula.If (p, a, b) | Formula.Bind_pick (p, a, b) ->
+        (match g p with
+         | None -> None
+         | Some x ->
+           match odd x with
+           | true -> g a
+           | false -> g b)
+      | Formula.Bind_new (p, a) ->
+        (match g p with
+         | None -> None
+         | Some x -> add_opt (Some x) (g a))
+      | Formula.Mod7 a ->
+        (match g a with
+         | None -> None
+         | Some x -> Some (Int.rem x 7))
+      | Formula.Cut a ->
+        (match g a with
+         | None -> None
+         | Some x -> Some (Int.div x 40))
+      | Formula.Deep a ->
+        (match g a with
+         | None -> None
+         | Some x -> Some (Int.rem (Int.add x 1) 1000))
+      | Formula.Twice (a, b) ->
+        (match g a with
+         | None -> None
+         | Some x ->
+           match g b with
+           | None -> None
+           | Some y ->
+             match g a with
+             | None -> None
+             | Some z -> Some (Int.rem (Int.add x (Int.add y z)) 1000))
+      | Formula.Bind_deep (p, a) ->
+        (match g p with
+         | None -> None
+         | Some x ->
+           match odd x with
+           | true -> g a
+           | false ->
+             match g a with
+             | None -> None
+             | Some y -> Some (Int.rem (Int.add (Int.add y 1) 1) 1000))
+      | Formula.Iferror (a, k) ->
+        (match get c a force with
+         | Got.Val v -> Some v
+         | Got.Bad -> Some k
+         | Got.Poison -> None)
+      | Formula.Div (a, b) ->
+        (let x = g a in
+         let y = g b in
+         match x with
+         | None -> None
+         | Some x ->
+           match y with
+           | None -> None
+           | Some y ->
+             match Int.equal (Int.rem y 5) 0 with
+             | true -> None
+             | false -> Some (Int.div x (Int.rem y 5)))
+      | Formula.Expert ->
+        let vs = Array.map g edeps.[c] in
+        Array.fold_left add_opt (Some 0) vs
+      | Formula.Sum_n (p, base) ->
+        match g p with
+        | None -> None
+        | Some x ->
+          let n = Int.rem x 4 in
+          let loop (k : int) (acc : option[int]) =
+            match acc with
+            | None -> None
+            | Some _ ->
+              match Int.lt k n with
+              | false -> acc
+              | true ->
+                loop
+                  (Int.add k 1)
+                  (add_opt acc (g (Int.rem (Int.add base k) total)))
+          in
+          loop 0 (Some 0)
+    in
+    out.[c] <- v;
+    status.[c] <- 2;
+    match Int.equal low.[c] index.[c] with
+    | false -> ()
+    | true ->
+      let members : array[int] = [||] in
+      let pop_until _ =
+        match Array.pop stack with
+        | None -> ()
+        | Some y ->
+          on.[y] <- false;
+          Array.push members y;
+          match Int.equal y c with
+          | true -> ()
+          | false -> pop_until ()
+      in
+      pop_until ();
+      match Int.gt (Array.length members) 1 with
+      | false -> ()
+      | true -> Array.iter (fun (y : int) -> out.[y] <- None) members
+  in
+  let loop (c : int) =
+    match Int.lt c ps.cells with
+    | false -> ()
+    | true ->
+      (match status.[c] with
+       | 0 -> force c
+       | _ -> ());
+      loop (Int.add c 1)
+  in
+  loop 0;
+  out
+
+module Sheet = struct
+  type t = {
+    nodes : array[I.t[int]];
+    experts : array[option[I.Expert.Node.t[int]]];
+    deps : array[array[I.Expert.Dependency.t[int]]];
+    targets : array[array[int]];
+  }
+end
+
+let iteri_formulas (fs : array[Formula.t]) (f : int -> Formula.t -> unit) =
+  let loop i =
+    match Int.lt i (Array.length fs) with
+    | false -> ()
+    | true ->
+      f i fs.[i];
+      loop (Int.add i 1)
+  in
+  loop 0
+
+let pick (inputs : int) (w : array[I.t[int]]) (ns : array[I.t[int]]) (j : int) =
+  match Int.lt j inputs with
+  | true -> w.[j]
+  | false -> ns.[Int.sub j inputs]
+
+let build
+    (ps : Params.t)
+    (st : I.State.t)
+    (r : ptr[Rng.t])
+    (armed : ptr[bool])
+    (formulas : array[Formula.t])
+    (vars : array[I.Var.t[int]]) : Sheet.t =
+  let total = Int.add ps.inputs ps.cells in
+  let inputs = ps.inputs in
+  let nodes : array[I.t[int]] = [||] in
+  let shared = Shared.make nodes in
+  let watched = Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars in
+  let node_of (j : int) : I.t[int] =
+    match Int.lt j inputs with
+    | true -> watched.[j]
+    | false -> nodes.[Int.sub j inputs]
+  in
+  let experts : array[option[I.Expert.Node.t[int]]] = [||] in
+  let deps : array[array[I.Expert.Dependency.t[int]]] =
+    Array.init ps.cells (fun (_ : int) -> [||])
+  in
+  let targets : array[array[int]] =
+    Array.init ps.cells (fun (_ : int) -> [||])
+  in
+  iteri_formulas
+    formulas
+    (fun (i : int) (f : Formula.t) ->
+       let n =
+         match f with
+         | Formula.Add (a, b) ->
+           I.node
+             st
+             (fun (_ : unit) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) () in
+                let y = yield_from (I.read (pick inputs watched nodes b)) () in
+                Int.rem (Int.add x y) 1000)
+         | Formula.Bomb_add (a, b) ->
+           let bomb = {Bomb.x = 0; armed = armed} in
+           I.node
+             st
+             (fun (_ : unit) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) () in
+                let y = yield_from (I.read (pick inputs watched nodes b)) () in
+                Int.rem (Int.add bomb.x (Int.add x y)) 1000)
+         | Formula.Sum_n (p, base) ->
+           let np = node_of p in
+           I.node
+             st
+             (fun (_ : unit) =>
+                let x = yield_from (I.read np) () in
+                let n = Int.rem x 4 in
+                let loop (k : int) (acc : int) =
+                  match Int.lt k n with
+                  | false -> acc
+                  | true ->
+                    let j = Int.rem (Int.add base k) total in
+                    let y =
+                      yield_from
+                        (I.read (pick inputs watched (Shared.get shared) j))
+                        ()
+                    in
+                    loop (Int.add k 1) (Int.rem (Int.add acc y) 1000)
+                in
+                loop 0 0)
+         | Formula.Iferror (a, k) ->
+           I.node
+             st
+             (fun (_ : unit) =>
+                match
+                  yield_from (I.read_result (pick inputs watched nodes a)) ()
+                with
+                | I.Value.Value v -> v
+                | I.Value.Error _ | I.Value.Cycle -> k)
+         | Formula.If (c, a, b) ->
+           let nc = node_of c in
+           I.node
+             st
+             (fun (_ : unit) =>
+                let x = yield_from (I.read nc) () in
+                match odd x with
+                | true -> yield_from (I.read (pick inputs watched nodes a)) ()
+                | false -> yield_from (I.read (pick inputs watched nodes b)) ())
+         | Formula.Bind_pick (c, a, b) ->
+           I.bind
+             (node_of c)
+             (fun x ->
+                match odd x with
+                | true -> node_of a
+                | false -> node_of b)
+         | Formula.Bind_new (c, a) ->
+           I.bind
+             (node_of c)
+             (fun x -> I.map (node_of a) (fun y -> Int.rem (Int.add x y) 1000))
+         | Formula.Cut a ->
+           I.map_with
+             (I.Cutoff.equal {Int_ord})
+             (node_of a)
+             (fun x -> Int.div x 40)
+         | Formula.Deep a ->
+           I.map (node_of a) (fun x -> Int.rem (Int.add x 1) 1000)
+         | Formula.Twice (a, b) ->
+           I.node
+             st
+             (fun (_ : unit) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) () in
+                let y = yield_from (I.read (pick inputs watched nodes b)) () in
+                let z = yield_from (I.read (pick inputs watched nodes a)) () in
+                Int.rem (Int.add x (Int.add y z)) 1000)
+         | Formula.Bind_deep (p, a) ->
+           I.bind
+             (node_of p)
+             (fun x ->
+                match odd x with
+                | true -> pick inputs watched (Shared.get shared) a
+                | false ->
+                  I.map
+                    (I.map
+                       (pick inputs watched (Shared.get shared) a)
+                       (fun y -> Int.add y 1))
+                    (fun y -> Int.rem (Int.add y 1) 1000))
+         | Formula.Mod7 a ->
+           I.map_with
+             (I.Cutoff.equal {Int_ord})
+             (node_of a)
+             (fun x -> Int.rem x 7)
+         | Formula.Div (a, b) ->
+           I.map2
+             (node_of a)
+             (node_of b)
+             (fun x y ->
+                match Int.equal (Int.rem y 5) 0 with
+                | true -> raise Division_by_zero
+                | false -> Int.div x (Int.rem y 5))
+         | Formula.Expert ->
+           let ds = deps.[i] in
+           let e =
+             I.Expert.Node.create
+               st
+               (fun _ ->
+                  Array.fold_left
+                    (fun (acc : int) (d : I.Expert.Dependency.t[int]) ->
+                       Int.rem (Int.add acc (I.Expert.Dependency.value d)) 1000)
+                    0
+                    ds)
+           in
+           Array.push experts (Some e);
+           I.Expert.Node.watch e
+       in
+       (match f with
+        | Formula.Expert -> ()
+        | _ -> Array.push experts None);
+       Array.push nodes n);
+  iteri_formulas
+    formulas
+    (fun (i : int) (f : Formula.t) ->
+       match f with
+       | Formula.Expert ->
+         let add (_ : int) =
+           let j = ref_any ps r i in
+           let d = I.Expert.Dependency.create (node_of j) in
+           Array.push deps.[i] d;
+           Array.push targets.[i] j;
+           match experts.[i] with
+           | Some e -> I.Expert.Node.add_dependency e d
+           | None -> ()
+         in
+         add 0;
+         add 1
+       | _ -> ());
+  {Sheet.nodes = nodes; experts = experts; deps = deps; targets = targets}
+
+let remove_at (xs : array['a]) (k : int) =
+  let loop j =
+    match Int.lt j (Int.sub (Array.length xs) 1) with
+    | false -> ()
+    | true ->
+      xs.[j] <- xs.[Int.add j 1];
+      loop (Int.add j 1)
+  in
+  loop k;
+  let _ = Array.pop xs in
+  ()
+
+let show_opt (o : option[int]) =
+  match o with
+  | None -> "err"
+  | Some v -> Int.to_string v
+
+module Totals = struct
+  type t = {
+    checks : int;
+    non_values : int;
+    cycles : int;
+    aborts : int;
+    failures : int;
+    clean_checks : int;
+  }
+end
+
+let run
+    (totals : ptr[Totals.t])
+    (ps : Params.t)
+    (seed : int)
+    (config : I.State.Config.t)
+    (rounds : int) =
+  let r = Ptr.make {Rng.seed = seed} in
+  let formulas = make_formulas ps r in
+  let st = I.State.create_with config in
+  let armed = Ptr.make false in
+  let values = Array.init ps.inputs (fun (_ : int) -> Rng.next r 100) in
+  let vars = Array.map (fun (v : int) -> I.Var.create st v) values in
+  let sheet = build ps st r armed formulas vars in
+  let observers : array[option[I.Observer.t[int]]] =
+    Array.init ps.cells (fun (_ : int) -> None)
+  in
+  let reads : array[array[int]] = Array.init ps.cells (fun (_ : int) -> [||]) in
+  let problems = Ptr.make 0 in
+  let round_no = Ptr.make 0 in
+  let report (what : list[string]) =
+    problems.* <- Int.add problems.* 1;
+    match Int.lt problems.* 4 with
+    | false -> ()
+    | true ->
+      print_endline
+        (Core.String.concat
+           ""
+           (Cons
+              (Box.make
+                 (Core.String.concat
+                    ""
+                    [
+                      "  seed ";
+                      Int.to_string seed;
+                      " round ";
+                      Int.to_string round_no.*;
+                      ": ";
+                    ],
+                  what))))
+  in
+  let set_some (n : int) =
+    let loop (k : int) =
+      match Int.lt k n with
+      | false -> ()
+      | true ->
+        let i = Rng.next r ps.inputs in
+        let v = Rng.next r 100 in
+        values.[i] <- v;
+        I.Var.set vars.[i] v;
+        loop (Int.add k 1)
+    in
+    loop 0
+  in
+  let observe (c : int) =
+    let o = I.Observer.create sheet.nodes.[c] in
+    (match Rng.next r 3 with
+     | 0 ->
+       I.Observer.on_update_exn
+         o
+         (fun (v : I.Value.t[int]) ->
+            match v with
+            | I.Value.Value x ->
+              (match Int.equal (Int.rem x 13) 0 with
+               | true -> raise (Failure "handler")
+               | false -> ())
+            | I.Value.Error _ | I.Value.Cycle -> ())
+     | _ -> ());
+    observers.[c] <- Some o
+  in
+  let toggle_some (n : int) =
+    let loop (k : int) =
+      match Int.lt k n with
+      | false -> ()
+      | true ->
+        let c = Rng.next r ps.cells in
+        (match observers.[c] with
+         | Some o ->
+           (I.Observer.disallow_future_use o;
+            match Rng.next r 2 with
+            | 0 -> observers.[c] <- None
+            | _ -> observe c)
+         | None -> observe c);
+        loop (Int.add k 1)
+    in
+    loop 0
+  in
+  let edit_expert (_ : unit) =
+    let c = Rng.next r ps.cells in
+    match sheet.experts.[c] with
+    | None -> ()
+    | Some e ->
+      let ds = sheet.deps.[c] in
+      let ts = sheet.targets.[c] in
+      let remove =
+        match Int.gt (Array.length ds) 0 with
+        | false -> false
+        | true -> Int.equal (Rng.next r 2) 0
+      in
+      match remove with
+      | true ->
+        let k = Rng.next r (Array.length ds) in
+        I.Expert.Node.remove_dependency e ds.[k];
+        remove_at ds k;
+        remove_at ts k
+      | false ->
+        let j = ref_any ps r c in
+        let n =
+          match Int.lt j ps.inputs with
+          | true -> I.Var.watch vars.[j]
+          | false -> sheet.nodes.[Int.sub j ps.inputs]
+        in
+        let d = I.Expert.Dependency.create n in
+        I.Expert.Node.add_dependency e d;
+        Array.push ds d;
+        Array.push ts j
+  in
+  let check_invariants (where : string) =
+    Array.iter
+      (fun (v : I.Debug.Violation.t) ->
+         report ["invariant ("; where; "): "; I.Debug.Violation.to_string v])
+      (I.Debug.invariant_violations st)
+  in
+  (* The inputs as the stabilization under way took them. *)
+  let applied = Ptr.make (Array.map (fun (v : int) -> v) values) in
+  (* Paused: every node the scheduler takes as up to date has its value
+     from scratch (for the inputs [applied]). *)
+  let check_clean (_ : unit) =
+    let scratch_reads = Array.init ps.cells (fun (_ : int) -> [||]) in
+    let expected = eval ps formulas sheet.targets applied.* scratch_reads in
+    let loop (c : int) =
+      match Int.lt c ps.cells with
+      | false -> ()
+      | true ->
+        let n = sheet.nodes.[c] in
+        (match I.Debug.is_clean n with
+         | false -> ()
+         | true ->
+           totals.*.clean_checks <- Int.add totals.*.clean_checks 1;
+           let got =
+             match I.Debug.value n with
+             | Some (I.Value.Value v) -> Some v
+             | Some (I.Value.Error _) | Some I.Value.Cycle | None -> None
+           in
+           match equal got expected.[c] with
+           | true -> ()
+           | false ->
+             report
+               [
+                 "paused: clean cell ";
+                 Int.to_string c;
+                 " = ";
+                 show_opt got;
+                 ", from scratch ";
+                 show_opt expected.[c];
+               ]);
+        loop (Int.add c 1)
+    in
+    loop 0
+  in
+  (* Runs [f], counting an exception out of it (an abort, a handler). *)
+  let guarded (where : string) (f : unit -> 'a) (dflt : 'a) : 'a =
+    match f () with
+    | x -> x
+    | exception Failure m ->
+      (match m with
+       | "copy" -> totals.*.aborts <- Int.add totals.*.aborts 1
+       | "handler" -> ()
+       | _ -> report ["exception ("; where; "): "; m]);
+      check_invariants "after exception";
+      dflt
+    | exception _ ->
+      report ["unexpected exception ("; where; ")"];
+      dflt
+  in
+  (* A stabilization, bounded: one that doesn't finish in 20000 steps is
+     taken to livelock. *)
+  let full (_ : unit) : bool =
+    match I.State.stabilize_with_fuel st 20000 with
+    | `Done -> true
+    | `Incomplete ->
+      report ["stabilization not finished after 20000 steps"];
+      raise (Failure "livelock")
+  in
+  let kind (v : I.Value.t[int]) : string =
+    match v with
+    | I.Value.Value x -> Int.to_string x
+    | I.Value.Error _ -> "Error"
+    | I.Value.Cycle -> "Cycle"
+  in
+  let fresh_check (_ : unit) =
+    match no_expert.* with
+    | false -> ()
+    | true ->
+      let st2 = I.State.create () in
+      let vars2 = Array.map (fun (v : int) -> I.Var.create st2 v) values in
+      let r2 = Ptr.make {Rng.seed = 7} in
+      let sheet2 = build ps st2 r2 (Ptr.make false) formulas vars2 in
+      let obs2 =
+        Array.init
+          ps.cells
+          (fun (c : int) ->
+             match observers.[c] with
+             | None -> None
+             | Some _ -> Some (I.Observer.create sheet2.nodes.[c]))
+      in
+      I.State.stabilize st2;
+      let loop (c : int) =
+        match Int.lt c ps.cells with
+        | false -> ()
+        | true ->
+          (match (observers.[c], obs2.[c]) with
+           | Some o, Some o2 ->
+             (let a = kind (I.Observer.value o) in
+              let b = kind (I.Observer.value o2) in
+              match Core.String.equal a b with
+              | true -> ()
+              | false ->
+                report
+                  [
+                    "fresh: cell ";
+                    Int.to_string c;
+                    " = ";
+                    a;
+                    ", from scratch ";
+                    b;
+                  ])
+           | _ -> ());
+          loop (Int.add c 1)
+      in
+      loop 0;
+      Array.iter
+        (fun (o : option[I.Observer.t[int]]) ->
+           match o with
+           | Some o -> I.Observer.disallow_future_use o
+           | None -> ())
+        obs2
+  in
+  let round (i : int) =
+    round_no.* <- i;
+    (match Rng.next r 3 with
+     | 0 -> edit_expert ()
+     | _ -> ());
+    set_some (Int.add 1 (Rng.next r 2));
+    toggle_some (Rng.next r 4);
+    (match Rng.next r 4 with
+     | 0 -> armed.* <- true
+     | _ -> ());
+    let slices (_ : unit) =
+      let loop (k : int) =
+        total_slices.* <- Int.add total_slices.* 1;
+        match Int.gt k slice_limit.* with
+        | true -> report ["too many slices"]
+        | false ->
+          (match I.State.is_stabilizing st with
+           | true -> ()
+           | false -> applied.* <- Array.map (fun (v : int) -> v) values);
+          let done_ =
+            guarded
+              "slice"
+              (fun _ ->
+                 match
+                   I.State.stabilize_with_fuel st (Int.add 1 (Rng.next r 6))
+                 with
+                 | `Done -> true
+                 | `Incomplete -> false)
+              false
+          in
+          match done_ with
+          | true -> ()
+          | false ->
+            check_invariants "paused";
+            check_clean ();
+            (match Rng.next r 6 with
+             | 0 -> set_some 1
+             | 1 | 2 -> toggle_some 1
+             | 3 -> armed.* <- true
+             | 4 ->
+               (match sheet.experts.[Rng.next r ps.cells] with
+                | Some e -> I.Expert.Node.make_stale e
+                | None -> ())
+             | _ -> ());
+            loop (Int.add k 1)
+      in
+      loop 0
+    in
+    (match Rng.next r 3 with
+     | 0 ->
+       let _ = guarded "stabilize" (fun _ -> full ()) false in
+       ()
+     | _ -> slices ());
+    armed.* <- false;
+    let finish (_ : unit) =
+      let loop (k : int) =
+        match Int.gt k 5 with
+        | true -> report ["stabilize keeps raising"]
+        | false ->
+          match guarded "final" (fun _ -> full ()) false with
+          | true -> ()
+          | false -> loop (Int.add k 1)
+      in
+      loop 0
+    in
+    finish ();
+    (* A handler's exception leaves nothing to do; stabilize once more so
+       that the state is settled. *)
+    let _ = guarded "settle" (fun _ -> full ()) false in
+    check_invariants "idle";
+    let expected = eval ps formulas sheet.targets values reads in
+    let needed = Array.init ps.cells (fun (_ : int) -> false) in
+    let mark (c : int) =
+      match needed.[c] with
+      | true -> ()
+      | false ->
+        needed.[c] <- true;
+        Array.iter mark reads.[c]
+    in
+    let each (f : int -> unit) =
+      let loop (c : int) =
+        match Int.lt c ps.cells with
+        | false -> ()
+        | true ->
+          f c;
+          loop (Int.add c 1)
+      in
+      loop 0
+    in
+    each
+      (fun (c : int) ->
+         match observers.[c] with
+         | None -> ()
+         | Some _ -> mark c);
+    each
+      (fun (c : int) ->
+         (match observers.[c] with
+          | None -> ()
+          | Some o ->
+            let got =
+              match I.Observer.value o with
+              | I.Value.Value v -> Some v
+              | I.Value.Error _ | I.Value.Cycle -> None
+            in
+            totals.*.checks <- Int.add totals.*.checks 1;
+            (match got with
+             | None -> totals.*.non_values <- Int.add totals.*.non_values 1
+             | Some _ -> ());
+            match equal got expected.[c] with
+            | true -> ()
+            | false ->
+              report
+                [
+                  "cell ";
+                  Int.to_string c;
+                  " = ";
+                  show_opt got;
+                  ", expected ";
+                  show_opt expected.[c];
+                ]);
+         match equal (I.Debug.is_necessary sheet.nodes.[c]) needed.[c] with
+         | true -> ()
+         | false ->
+           report
+             [
+               "cell ";
+               Int.to_string c;
+               " necessary ";
+               show (I.Debug.is_necessary sheet.nodes.[c]);
+               ", expected ";
+               show needed.[c];
+             ]);
+    fresh_check ()
+  in
+  let loop (i : int) =
+    match Int.lt i rounds with
+    | false -> ()
+    | true ->
+      round i;
+      loop (Int.add i 1)
+  in
+  (match loop 0 with
+   | () -> ()
+   | exception Failure _ -> ());
+  let stats = I.State.stats st in
+  totals.*.cycles <- Int.add totals.*.cycles (I.State.Stats.cycles stats);
+  match Int.equal problems.* 0 with
+  | true -> ()
+  | false ->
+    totals.*.failures <- Int.add totals.*.failures 1;
+    Array.iter (fun (f : Formula.t) -> print_endline (show_formula f)) formulas;
+    print_endline
+      (Core.String.concat
+         ""
+         [
+           "seed ";
+           Int.to_string seed;
+           ": ";
+           Int.to_string problems.*;
+           " problems";
+         ])
+
+let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
+  let checkpointing = I.State.Config.create 1 4096 4 in
+  let plain = I.State.Config.create 1000000 4096 4 in
+  let totals =
+    Ptr.make
+      {
+        Totals.checks = 0;
+        non_values = 0;
+        cycles = 0;
+        aborts = 0;
+        failures = 0;
+        clean_checks = 0;
+      }
+  in
+  let loop (seed : int) =
+    match Int.le seed last with
+    | false -> ()
+    | true ->
+      run totals ps seed checkpointing rounds;
+      run totals ps seed plain rounds;
+      loop (Int.add seed 1)
+  in
+  loop first;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "checks=";
+         Int.to_string totals.*.checks;
+         " non-values=";
+         Int.to_string totals.*.non_values;
+         " cycles=";
+         Int.to_string totals.*.cycles;
+         " aborts=";
+         Int.to_string totals.*.aborts;
+         " paused clean checks=";
+         Int.to_string totals.*.clean_checks;
+         " failing seeds=";
+         Int.to_string totals.*.failures;
+       ])
+
+(* review4: the review3 generator, plus a from-scratch oracle (no Expert
+   cells: their random edges can't be rebuilt): after each round every
+   observed cell's value, with Error and Cycle told apart (the model
+   above merges them), is compared with a fresh State's. *)
+let%expect_test "review4 fresh oracle, small sheets" =
+  no_expert.* <- true;
+  slice_limit.* <- 100000;
+  sweep {Params.inputs = 2; cells = 6; forward = 50} 1 60 6;
+  sweep {Params.inputs = 3; cells = 10; forward = 70} 1 30 10;
+  [%expect {|
+    checks=2202 non-values=575 cycles=352 aborts=105 paused clean checks=4100 failing seeds=0
+    checks=3215 non-values=1176 cycles=405 aborts=135 paused clean checks=8503 failing seeds=0
+    |}]
+
+let%expect_test "review4 fresh oracle, wider sheets" =
+  no_expert.* <- true;
+  slice_limit.* <- 100000;
+  sweep {Params.inputs = 4; cells = 16; forward = 40} 1 15 20;
+  sweep {Params.inputs = 6; cells = 40; forward = 5} 1 6 20;
+  [%expect {|
+    checks=5534 non-values=1445 cycles=351 aborts=267 paused clean checks=30706 failing seeds=0
+    checks=5359 non-values=879 cycles=123 aborts=672 paused clean checks=138768 failing seeds=0
+    |}]
+
+(* Fuel slices (1..6 steps each) needed over a deep-sheet sweep, as a
+   progress metric (cc695dd needed 211130 here, inflated by its livelocks;
+   e01d6e8 20935). *)
+let%expect_test "review4 fuel slices" =
+  no_expert.* <- false;
+  slice_limit.* <- 100000;
+  total_slices.* <- 0;
+  sweep {Params.inputs = 6; cells = 40; forward = 5} 1 10 20;
+  print_endline
+    (Core.String.concat "" ["total slices "; Int.to_string total_slices.*]);
+  [%expect {|
+    checks=9130 non-values=1149 cycles=194 aborts=925 paused clean checks=228662 failing seeds=0
+    total slices 18394
+    |}]

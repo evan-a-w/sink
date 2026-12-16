@@ -1,0 +1,194 @@
+module I = Sink.Incr
+
+module U = Util
+
+let ver (st : I.State.t) = I.State.Stats.verifications (I.State.stats st)
+
+let scaling (name : string) (n : int) (run : int -> int) =
+  let a = run n in
+  let b = run (Int.mul n 2) in
+  let tenths = Int.div (Int.mul b 10) (Core.Int.max a 1) in
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         name;
+         ": ";
+         (match Int.le tenths 22 with
+          | true -> "linear"
+          | false ->
+            Core.String.concat
+              ""
+              [
+                "SUPERLINEAR: n=";
+                Int.to_string n;
+                " ";
+                Int.to_string a;
+                " -> 2n ";
+                Int.to_string b;
+                " (x";
+                Int.to_string (Int.div tenths 10);
+                ".";
+                Int.to_string (Int.rem tenths 10);
+                ")";
+              ]);
+       ])
+
+let chain (st : I.State.t) (v : I.Var.t[int]) (n : int) : I.t[int] =
+  let loop (i : int) (x : I.t[int]) =
+    match Int.lt i n with
+    | false -> x
+    | true -> loop (Int.add i 1) (I.map x (fun y -> Int.rem (Int.add y 1) 1000))
+  in
+  loop 0 (I.Var.watch v)
+
+(* A chain of n necessary, clean maps under n necessary parents p_j. m (low:
+   it read only s so far) newly reads every p_j. Nothing below m is stale:
+   while m is on the stack the frontier is m's height, but the chain and the
+   p_j were checked since any value last stopped holding, so they're fresh,
+   and nothing is verified again. *)
+let fan_reads (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let s = I.Var.create st 0 in
+  let ws = I.Var.watch s in
+  let top = chain st v n in
+  let ps : array[I.t[int]] = [||] in
+  let loop (j : int) =
+    match Int.lt j n with
+    | false -> ()
+    | true ->
+      let p = I.map top (fun y -> Int.add y j) in
+      let _ = I.Observer.create p in
+      Array.push ps p;
+      loop (Int.add j 1)
+  in
+  loop 0;
+  let shared = Shared.make ps in
+  let m =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let k = yield_from (I.read ws) () in
+         match Int.equal k 0 with
+         | true -> 0
+         | false ->
+           let each (j : int) (acc : int) =
+             match Int.lt j n with
+             | false -> acc
+             | true ->
+               each
+                 (Int.add j 1)
+                 (Int.rem
+                    (Int.add
+                       acc
+                       (yield_from (I.read (Shared.get shared).[j]) ()))
+                    1000)
+           in
+           each 0 0)
+  in
+  let o = I.Observer.create m in
+  I.State.stabilize st;
+  let before = ver st in
+  I.Var.set s 1;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  U.check_invariants st;
+  Int.sub (ver st) before
+
+(* The same with one chain top read n times, a read of a map of a var (q)
+   between each two: [top] stays fresh (nothing stopped holding since it was
+   checked), so its chain isn't verified again. *)
+let alternating (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let s = I.Var.create st 0 in
+  let ws = I.Var.watch s in
+  let top = chain st v n in
+  let _ = I.Observer.create top in
+  let q = I.map (I.Var.watch v) (fun y -> Int.add y 1) in
+  let _ = I.Observer.create q in
+  let m =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let k = yield_from (I.read ws) () in
+         match Int.equal k 0 with
+         | true -> 0
+         | false ->
+           let each (j : int) (acc : int) =
+             match Int.lt j n with
+             | false -> acc
+             | true ->
+               let a = yield_from (I.read top) () in
+               let b = yield_from (I.read q) () in
+               each (Int.add j 1) (Int.rem (Int.add acc (Int.add a b)) 1000)
+           in
+           each 0 0)
+  in
+  let o = I.Observer.create m in
+  I.State.stabilize st;
+  let before = ver st in
+  I.Var.set s 1;
+  I.State.stabilize st;
+  let _ = I.Observer.value_exn o in
+  U.check_invariants st;
+  Int.sub (ver st) before
+
+(* Linear: each node is verified at most once per change. *)
+let%expect_test "review4: frontier re-verification is quadratic in new dynamic reads" =
+  scaling "fan of parents over a shared chain" 100 fan_reads;
+  scaling "one chain read n times, interleaved" 100 alternating;
+  [%expect {|
+    fan of parents over a shared chain: linear
+    one chain read n times, interleaved: linear
+    |}]
+
+(* A bind whose right-hand side reads the top of a necessary chain of n
+   maps. Each change of the left-hand side makes a new right-hand side,
+   unnecessary (height 0) while it first runs. Unnecessary nodes on the
+   stack don't bound the frontier (necessary nodes don't depend on them), so
+   the chain top stays fresh: the work per change doesn't grow with n. *)
+let bind_rhs (n : int) : int =
+  let st = I.State.create () in
+  let v = I.Var.create st 1 in
+  let s = I.Var.create st 0 in
+  let top = chain st v n in
+  let _ = I.Observer.create top in
+  let b = I.bind (I.Var.watch s) (fun x -> I.map top (fun y -> Int.add x y)) in
+  let o = I.Observer.create b in
+  I.State.stabilize st;
+  let before = ver st in
+  let loop (i : int) =
+    match Int.lt i 10 with
+    | false -> ()
+    | true ->
+      I.Var.set s i;
+      I.State.stabilize st;
+      loop (Int.add i 1)
+  in
+  loop 1;
+  let _ = I.Observer.value_exn o in
+  U.check_invariants st;
+  Int.sub (ver st) before
+
+(* Independent of the chain's length. *)
+let%expect_test "review4: a new bind rhs re-verifies the clean graph it reads" =
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "9 lhs changes, chain 100: verifications ";
+         Int.to_string (bind_rhs 100);
+       ]);
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "9 lhs changes, chain 200: verifications ";
+         Int.to_string (bind_rhs 200);
+       ]);
+  [%expect {|
+    9 lhs changes, chain 100: verifications 18
+    9 lhs changes, chain 200: verifications 18
+    |}]

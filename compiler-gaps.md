@@ -315,7 +315,9 @@ equality and comparison can).
 
 ## I. Freeing a frame that ran to its end leaks its captured values
 
-**Open** (compiler; both backends at e5d4b6e7). `free` of a fresh, copied
+**Fixed** at 1b41ba32 (a frame holds its captures until freed, also after
+it returned or raised; returning a capture itself aliases it: return a
+copy). Was open on both backends at e5d4b6e7: `free` of a fresh, copied
 or suspended frame calls the captured values' `Copy.free`, but once the
 frame has returned neither the return nor a later `free` does, so each
 copy of a frame that is run to its end leaks what it captured:
@@ -342,7 +344,7 @@ count growing). Nothing in the library can free the captures itself.
 
 ## J. A library's `.stagi` and module type paths can't see later units
 
-**Open** (compiler, at 2c755cc5). Within one library, a `.stagi` (any
+**Fixed** at 1b41ba32 (units are ordered by their path references). Was open at 2c755cc5: Within one library, a `.stagi` (any
 reference: `type bar = Sigs.foo`, `include Sigs.Brand`, `module A = Sigs`)
 and a module type path in a `.stag` (`module type S = Sigs.S`) give
 `Unbound module Sigs` when `sigs.stag` sorts after the referring unit

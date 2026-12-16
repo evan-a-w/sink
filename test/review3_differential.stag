@@ -819,8 +819,8 @@ let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
    each rerun (review3_bind_livelock). *)
 let%expect_test "review3: small dense sheets, aborts, handlers, fuel" =
   sweep {Params.inputs = 2; cells = 6; forward = 50} 33 40 6;
-  [%expect {| checks=241 non-values=72 cycles=78 aborts=14 settled-bug hits=0 failing seeds=0 |}]
+  [%expect {| checks=243 non-values=75 cycles=71 aborts=14 settled-bug hits=0 failing seeds=0 |}]
 
 let%expect_test "review3: dense forward references, aborts, handlers, fuel" =
   sweep {Params.inputs = 4; cells = 16; forward = 40} 1 3 25;
-  [%expect {| checks=1427 non-values=890 cycles=195 aborts=42 settled-bug hits=0 failing seeds=0 |}]
+  [%expect {| checks=1399 non-values=894 cycles=197 aborts=61 settled-bug hits=0 failing seeds=0 |}]

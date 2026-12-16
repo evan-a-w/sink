@@ -250,4 +250,11 @@ module Debug : sig
   (* The violations of the scheduler's invariants (none: empty). *)
   val invariant_violations : State.t -> array[Violation.t]
   val is_necessary : t['a] -> bool
+
+  (* Whether the scheduler takes the node as up to date (its value then
+     must be what a from-scratch computation gives). *)
+  val is_clean : t['a] -> bool
+
+  (* Its value, even during a stabilization (None before it has one). *)
+  val value : t['a] -> option[Value.t['a]]
 end

@@ -181,7 +181,7 @@ module Node_meta = struct
     (* Tarjan's algorithm, valid while [scc_stamp] is the current search's. *)
     (* The last stabilization in which a node outside its component read
        it. *)
-    read_out_in : int;
+    read_out_at : int;
     scc_stamp : int;
     scc_index : int;
     scc_low : int;
@@ -299,10 +299,11 @@ module State_data = struct
        parents are still to be raised above them. *)
     adjust : array[array[ptr[Component.t]]];
     stack : array[ptr[Node_meta.t]];
-    (* The node last brought up to date on the stack (its id, or -1): up to
-       date for the node it returns to, until anything else runs. *)
-    just_checked : int;
-    (* [stack_min.[i]]: the least height of [stack.[0..i]] (or less). *)
+    (* When a node's value last stopped holding: a value changed, or a node
+       was forced to recompute. A node checked since is still up to date. *)
+    stale_at : int;
+    (* [stack_min.[i]]: the least height of the necessary nodes of
+       [stack.[0..i]] (or less). *)
     stack_min : array[int];
     pending : array[unit -> unit];
     observers : array[ptr[Observer_entry.t]];
@@ -375,7 +376,7 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
     mark = -1;
     changed_mark = -1;
     slot = -1;
-    read_out_in = -1;
+    read_out_at = -1;
     scc_stamp = -1;
     scc_index = 0;
     scc_low = 0;

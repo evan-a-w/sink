@@ -103,7 +103,7 @@ module State = struct
         heap_min = 0;
         adjust = [||];
         stack = [||];
-        just_checked = -1;
+        stale_at = 0;
         stack_min = [||];
         pending = [||];
         observers = [||];
@@ -782,4 +782,10 @@ module Debug = struct
     Scheduler.invariant_violations st
 
   let is_necessary (n : t['a]) = Scheduler.is_necessary (Handle.meta n)
+  let is_clean (n : t['a]) = Scheduler.is_clean (Handle.meta n)
+
+  let value (n : t['a]) : option[Value.t['a]] =
+    match n.cell.*.cache with
+    | Node_value.Unset -> None
+    | v -> Some (Value.of_node_value v)
 end

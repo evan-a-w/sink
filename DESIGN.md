@@ -67,7 +67,12 @@ to strongly connected components so that it stays linear with cycles.
   `max_height_allowed`, a height past twice the number of nodes makes the
   scheduler recompute every necessary component's height from scratch,
   children first (`rebuild_heights`): linear, and amortised over the raises
-  that led there (`test/review3_heights.stag`).
+  that led there (`test/review3_heights.stag`). The bound counts the nodes
+  ever made (`next_id`), not the necessary ones: a raise lifts the greatest
+  height by at most one, so from a rebuild (heights at most the number of
+  necessary components) to the bound takes at least `next_id` raises,
+  which pay for the next rebuild; a live count of necessary nodes would be
+  one more total to keep in step with every change of necessity.
 - **Handlers.** A node with observers goes in the state's `changed` list when
   its value changes (or an observer of it gets a handler), and only those
   nodes' handlers run at the end of a stabilization.
@@ -78,10 +83,17 @@ They're written on `Graph.Node_meta`. In short:
 - A necessary `Stale` node off the stack is in the heap. Changes propagate
   to parents only (as in Incremental): a node that changes marks its
   parents stale (`parents_stale`), one that doesn't tells no one. So a
-  necessary `Clean` node is up to date only below the *frontier*, the least
-  height of the heap and the stack (`Scheduler.frontier`; the stack keeps
-  prefix minima): every stale node it could depend on is at or above it.
-  Above it, a `Clean` node is verified through its reads when read. When the
+  necessary `Clean` node is up to date below the *frontier*, the least
+  height of the heap and of the necessary nodes on the stack
+  (`Scheduler.frontier`; the stack keeps prefix minima, refreshed when a
+  node on it is lowered or becomes necessary; unnecessary ones don't count,
+  as necessary nodes don't depend on them): every stale node it could depend
+  on is at or above it. It is also up to date if checked since any value
+  last stopped holding (`checked_at > stale_at`: `stale_at` moves when a
+  value changes or a node is forced to recompute, not when a node is only
+  found not known up to date). Otherwise a `Clean` node is verified through
+  its reads when read. Every change of a node to `Stale` goes through
+  `set_stale`. When the
   state is settled, no necessary `Clean` node has a dependency that changed
   since it was last found up to date (`checked_at`).
 - A parent on the stack when a dependency changes runs again once done
@@ -151,7 +163,8 @@ date only if verified at the state's `verify_epoch`, which moves at the
 start of a stabilization and whenever nodes may have become out of date
 within one: an abort, or a split whose members computed as on the cycle
 (which rerun) were read from outside their component in this stabilization
-(`Node_meta.read_out_in`). A split nothing outside read from doesn't
+(`Node_meta.read_out_at`, set on every read path, made or verified, through
+`settle_read`, and compared with the member's last computation). A split nothing outside read from doesn't
 invalidate other verifications (`test/review3_perf.stag`). This also rules out undetected
 cycles: a cycle can only close through a read of a node that isn't up to
 date, and such a read pushes it on the stack, where the cycle is found.
@@ -275,9 +288,6 @@ opaque to the library.
   recording the read for it. Detecting it needs to know which body runs
   innermost, i.e. state shared by all graphs (or a reader token threaded
   through reads, which changes the frame type of every body).
-- The frees of a frame that ran to its end don't reach its captured values
-  (`compiler-gaps.md` I): each run of a body capturing a value with a
-  non-trivial `Copy.free` leaks a copy of it.
 
 ### Differences from Jane Street Incremental
 
