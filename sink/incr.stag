@@ -49,24 +49,7 @@ module Cutoff = struct
 end
 
 module State = struct
-  module Config = struct
-    type t = Graph.Config.t
-
-    let default : t = {
-      Graph.Config.min_checkpoint_work = 8;
-      max_checkpoint_frame_bytes = 4096;
-      max_checkpoints_per_node = 4;
-    }
-
-    let create
-        (min_checkpoint_work : int)
-        (max_checkpoint_frame_bytes : int)
-        (max_checkpoints_per_node : int) : t = {
-      Graph.Config.min_checkpoint_work = min_checkpoint_work;
-      max_checkpoint_frame_bytes = max_checkpoint_frame_bytes;
-      max_checkpoints_per_node = max_checkpoints_per_node;
-    }
-  end
+  module Config = Graph.Config
 
   module Stats = struct
     type t = Graph.Stats.t
@@ -84,7 +67,7 @@ module State = struct
   (* The only state shared by all graphs: the source of their ids. *)
   let last_id = Ptr.make 0
 
-  let create_with (config : Config.t) : t =
+  let create_with_config (config : Config.t) : t =
     last_id.* <- Int.add last_id.* 1;
     Ptr.make
       {
@@ -121,7 +104,7 @@ module State = struct
         };
       }
 
-  let create (_ : unit) : t = create_with Config.default
+  let create (_ : unit) : t = create_with_config Config.default
   let stabilize (st : t) = Scheduler.stabilize st
 
   let stabilize_with_fuel (st : t) (fuel : int) : [`Done | `Incomplete] =
@@ -157,7 +140,10 @@ module Var = struct
     let copy (x : t) = x
   end
 
-  let create_with (st : State.t) (cutoff : Cutoff.t['a]) (x : 'a) : t['a] =
+  let create_with_cutoff
+      (st : State.t)
+      (cutoff : Cutoff.t['a])
+      (x : 'a) : t['a] =
     let node = Handle.leaf_cell st (Node_value.Value x) in
     let var =
       Ptr.make
@@ -166,7 +152,9 @@ module Var = struct
     Graph.register (Ptr.at (Ptr.at var (.node)) (.meta));
     {var = var}
 
-  let create (st : State.t) (x : 'a) : t['a] = create_with st Cutoff.never x
+  let create (st : State.t) (x : 'a) : t['a] =
+    create_with_cutoff st Cutoff.never x
+
   let watch (v : t['a]) : .Sink.Incr.t['a] = {cell = Ptr.at v.var (.node)}
   let value (v : t['a]) : 'a = v.var.*.latest
 
@@ -327,19 +315,22 @@ let read_with (n : t['a]) (f : 'a @ local read_only -> 'b) =
 
 let checkpoint (_ : unit) = fun (_ : unit) => yield Req.Checkpoint
 
-module Node_options = struct
-  type t['a] = {cutoff : Cutoff.t['a]; checkpoint : bool}
+module Checkpoint_mode = Graph.Checkpoint_mode
 
-  let default (_ : unit) : t['a] = {cutoff = Cutoff.never; checkpoint = true}
+module Node_options = struct
+  type t['a] = {cutoff : Cutoff.t['a]; checkpoint : Checkpoint_mode.t}
+
+  let default (_ : unit) : t['a] =
+    {cutoff = Cutoff.never; checkpoint = Checkpoint_mode.Adaptive}
 end
 
-let node_with
+let node_with_options
     {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
     (st : State.t)
     (options : Node_options.t['a])
     (body : C.t) : t['a] =
-  let cell = Handle.computed_cell st options.cutoff in
-  Handle.install cell (Runners.value_runner {C} cell options.checkpoint body)
+  let cell = Handle.computed_cell st options.cutoff options.checkpoint in
+  Handle.install cell (Runners.value_runner {C} cell body)
 
 (* The caller promises [body] is deterministic given what it reads, so it may
    be replayed from checkpoints. *)
@@ -347,10 +338,10 @@ let node
     {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
     (st : State.t)
     (body : C.t) : t['a] =
-  node_with {C} st (Node_options.default ()) body
+  node_with_options {C} st (Node_options.default ()) body
 
-let map_with (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> 'b) : t['b] =
-  let cell = Handle.computed_cell (Handle.state a) cutoff in
+let map_with_cutoff (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> 'b) : t['b] =
+  let cell = Handle.computed_cell (Handle.state a) cutoff Checkpoint_mode.Off in
   Handle.install
     cell
     (Runners.static_runner
@@ -365,15 +356,15 @@ let map_with (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> 'b) : t['b] =
              | false ->
                Runners.lift_value (fun _ -> f (Handle.cache_exn a.cell)))))
 
-let map (a : t['a]) (f : 'a -> 'b) : t['b] = map_with Cutoff.never a f
+let map (a : t['a]) (f : 'a -> 'b) : t['b] = map_with_cutoff Cutoff.never a f
 
-let map2_with
+let map2_with_cutoff
     (cutoff : Cutoff.t['c])
     (a : t['a])
     (b : t['b])
     (f : 'a -> 'b -> 'c) : t['c] =
   Graph.check_same_state "Incr.map2" (Handle.state a) (Handle.state b);
-  let cell = Handle.computed_cell (Handle.state a) cutoff in
+  let cell = Handle.computed_cell (Handle.state a) cutoff Checkpoint_mode.Off in
   Handle.install
     cell
     (Runners.static_runner
@@ -396,17 +387,21 @@ let map2_with
                     f x y))))
 
 let map2 (a : t['a]) (b : t['b]) (f : 'a -> 'b -> 'c) : t['c] =
-  map2_with Cutoff.never a b f
+  map2_with_cutoff Cutoff.never a b f
 
 let both (a : t['a]) (b : t['b]) : t['a * 'b] = map2 a b (fun x y -> (x, y))
 
 (* [f]'s result is read as a dynamic dependency, so the nodes of the result
    of an earlier [f] are no longer needed once it changes. *)
-let bind_with (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> t['b]) : t['b] =
-  let cell = Handle.computed_cell (Handle.state a) cutoff in
+let bind_with_cutoff
+    (cutoff : Cutoff.t['b])
+    (a : t['a])
+    (f : 'a -> t['b]) : t['b] =
+  let cell = Handle.computed_cell (Handle.state a) cutoff Checkpoint_mode.Off in
   Handle.install cell (Runners.bind_runner cell a f)
 
-let bind (a : t['a]) (f : 'a -> t['b]) : t['b] = bind_with Cutoff.never a f
+let bind (a : t['a]) (f : 'a -> t['b]) : t['b] =
+  bind_with_cutoff Cutoff.never a f
 
 module Scope = struct
   type t = Top of State.t | Within of ptr[Node_meta.t]
@@ -453,7 +448,7 @@ module Clock = struct
       | `After -> true
 
   let at (c : t) (time : int) : .Sink.Incr.t[[`Before | `After]] =
-    map_with
+    map_with_cutoff
       (fun a b -> same_side a b)
       (watch_now c)
       (fun now ->
@@ -492,7 +487,7 @@ module Clock = struct
       in
       loop i init steps
     in
-    map (map_with (Cutoff.equal {Int_ord}) (watch_now c) index) value
+    map (map_with_cutoff (Cutoff.equal {Int_ord}) (watch_now c) index) value
 end
 
 (* Latest-value scans: a node whose value is the latest output of a
@@ -529,12 +524,12 @@ module Signal = struct
      life, keeping its state in its frame. Each epoch resumes it (when
      something it read in the last one changed) until it [emit]s; it is
      never restarted. An exception ends it, leaving the node in error. *)
-  let scan_with
+  let scan_with_cutoff
       {F : Free with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
       (make : emitter['d] -> F.t) : .Sink.Incr.t['d] =
-    let cell = Handle.computed_cell st cutoff in
+    let cell = Handle.computed_cell st cutoff Checkpoint_mode.Off in
     let slot : ptr[option['d]] = Ptr.make None in
     let e = {owner = Ptr.at cell (.meta); slot = slot} in
     Handle.install cell (Runners.scan_runner {F} cell slot (make e))
@@ -543,25 +538,29 @@ module Signal = struct
       {F : Free with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
       (make : emitter['d] -> F.t) : .Sink.Incr.t['d] =
-    scan_with {F} st Cutoff.never make
+    scan_with_cutoff {F} st Cutoff.never make
 end
 
 module Expert = struct
   (* A node whose body may have side effects: it restarts from its start
      whenever it recomputes, unless [options.checkpoint] (or the body's own
      [checkpoint ()]s) says where it is safe to resume. *)
-  let node_with
+  let node_with_options
       {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
       (st : State.t)
       (options : Node_options.t['a])
       (body : C.t) : .Sink.Incr.t['a] =
-    .Sink.Incr.node_with {C} st options body
+    .Sink.Incr.node_with_options {C} st options body
 
   let node
       {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
       (st : State.t)
       (body : C.t) : .Sink.Incr.t['a] =
-    node_with {C} st {(Node_options.default ()) with checkpoint = false} body
+    node_with_options
+      {C}
+      st
+      {(Node_options.default ()) with checkpoint = Checkpoint_mode.Off}
+      body
 
   module Dependency = struct
     (* [owner]: the expert node it was added to (one at most). The edge
@@ -638,11 +637,11 @@ module Expert = struct
 
     (* A node computing [f ()] from the dependencies added to it, which [f]
        reads with [Dependency.value]. *)
-    let create_with
+    let create_with_cutoff
         (st : State.t)
         (cutoff : Cutoff.t['a])
         (f : unit -> 'a) : t['a] =
-      let cell = Handle.computed_cell st cutoff in
+      let cell = Handle.computed_cell st cutoff Checkpoint_mode.Off in
       let edges : array[Edge.t] = [||] in
       let m = Ptr.at cell (.meta) in
       let compute (cycle : bool) =
@@ -674,7 +673,7 @@ module Expert = struct
       {node = node; edges = edges}
 
     let create (st : State.t) (f : unit -> 'a) : t['a] =
-      create_with st Cutoff.never f
+      create_with_cutoff st Cutoff.never f
 
     (* Recomputes the node at the next stabilization. *)
     let make_stale (n : t['a]) =
@@ -749,16 +748,14 @@ module Expert = struct
   (* A node whose body can be replaced (eg. by a compiled specialization of
      it), keeping its handles, observers and dependents. *)
   module Replaceable = struct
-    type t['a] = {node : .Sink.Incr.t['a]; checkpoint : bool}
+    type t['a] = {node : .Sink.Incr.t['a]}
 
     let create
         {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
         (st : State.t)
         (options : Node_options.t['a])
-        (body : C.t) : t['a] = {
-      node = .Sink.Incr.node_with {C} st options body;
-      checkpoint = options.checkpoint;
-    }
+        (body : C.t) : t['a] =
+      {node = .Sink.Incr.node_with_options {C} st options body}
 
     let watch (r : t['a]) : .Sink.Incr.t['a] = r.node
 
@@ -769,7 +766,7 @@ module Expert = struct
         (r : t['a])
         (body : C.t) =
       let m = Handle.meta r.node in
-      let runner = Runners.value_runner {C} r.node.cell r.checkpoint body in
+      let runner = Runners.value_runner {C} r.node.cell body in
       Scheduler.enqueue m.*.st (fun _ -> Scheduler.replace_runner m runner)
   end
 end

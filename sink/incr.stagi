@@ -27,15 +27,7 @@ module Cutoff : sig
 end
 
 module State : sig
-  module Config : sig
-    type t
-
-    val default : t
-
-    (* [create min_checkpoint_work max_checkpoint_frame_bytes
-       max_checkpoints_per_node]. *)
-    val create : int -> int -> int -> t
-  end
+  module Config = Graph.Config
 
   module Stats : sig
     type t
@@ -50,7 +42,7 @@ module State : sig
 
   type t
 
-  val create_with : Config.t -> t
+  val create_with_config : Config.t -> t
   val create : unit -> t
   val stabilize : t -> unit
   val stabilize_with_fuel : t -> int -> [`Done | `Incomplete]
@@ -66,7 +58,7 @@ module Var : sig
 
   implicit module Copy ['a] : Copy with type t = t['a]
 
-  val create_with : State.t -> Cutoff.t['a] -> 'a -> t['a]
+  val create_with_cutoff : State.t -> Cutoff.t['a] -> 'a -> t['a]
   val create : State.t -> 'a -> t['a]
   val watch : t['a] -> Handle.t['a]
 
@@ -101,13 +93,17 @@ val read_result : t['a] -> (unit =[req]=> Value.t['a])[_ : Copy]
 val read_with : t['a] -> ('a @ local read_only -> 'b) -> (unit =[req]=> 'b)[_ : Copy]
 val checkpoint : unit -> (unit =[req]=> unit)[_ : Copy]
 
+(* Where a recomputation may resume instead of restarting: [node]s default
+   to [Adaptive], [Expert] nodes to [Off]. *)
+module Checkpoint_mode = Graph.Checkpoint_mode
+
 module Node_options : sig
-  type t['a] = {cutoff : Cutoff.t['a]; checkpoint : bool}
+  type t['a] = {cutoff : Cutoff.t['a]; checkpoint : Checkpoint_mode.t}
 
   val default : unit -> t['a]
 end
 
-val node_with
+val node_with_options
   :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
   -> State.t
   -> Node_options.t['a]
@@ -120,12 +116,12 @@ val node
   -> C.t
   -> t['a]
 
-val map_with : Cutoff.t['b] -> t['a] -> ('a -> 'b) -> t['b]
+val map_with_cutoff : Cutoff.t['b] -> t['a] -> ('a -> 'b) -> t['b]
 val map : t['a] -> ('a -> 'b) -> t['b]
-val map2_with : Cutoff.t['c] -> t['a] -> t['b] -> ('a -> 'b -> 'c) -> t['c]
+val map2_with_cutoff : Cutoff.t['c] -> t['a] -> t['b] -> ('a -> 'b -> 'c) -> t['c]
 val map2 : t['a] -> t['b] -> ('a -> 'b -> 'c) -> t['c]
 val both : t['a] -> t['b] -> t['a * 'b]
-val bind_with : Cutoff.t['b] -> t['a] -> ('a -> t['b]) -> t['b]
+val bind_with_cutoff : Cutoff.t['b] -> t['a] -> ('a -> t['b]) -> t['b]
 val bind : t['a] -> ('a -> t['b]) -> t['b]
 
 module Scope : sig
@@ -163,7 +159,7 @@ module Signal : sig
      operator the emitter was given to. *)
   val emit : emitter['a] -> 'a -> (unit =[req]=> unit)[_ : Copy]
 
-  val scan_with
+  val scan_with_cutoff
     :  {F : Free with type t = (unit =[req]=> never)['k]}
     -> State.t
     -> Cutoff.t['d]
@@ -180,7 +176,7 @@ end
 module Expert : sig
   (* Nodes whose bodies may have effects: checkpointed only at explicit
      [checkpoint ()]s, unless [Node_options.checkpoint]. *)
-  val node_with
+  val node_with_options
     :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
     -> State.t
     -> Node_options.t['a]
@@ -209,7 +205,7 @@ module Expert : sig
     type t['a]
 
     val watch : t['a] -> node['a]
-    val create_with : State.t -> Cutoff.t['a] -> (unit -> 'a) -> t['a]
+    val create_with_cutoff : State.t -> Cutoff.t['a] -> (unit -> 'a) -> t['a]
     val create : State.t -> (unit -> 'a) -> t['a]
     val make_stale : t['a] -> unit
 

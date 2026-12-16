@@ -174,7 +174,7 @@ let build
 let run (seed : int) (config : I.State.Config.t) (rounds : int) =
   let r = Ptr.make {Rng.seed = seed} in
   let formulas = make_formulas r in
-  let st = I.State.create_with config in
+  let st = I.State.create_with_config config in
   let values = Array.init inputs (fun (_ : int) -> Rng.next r 100) in
   let vars = Array.map (fun (v : int) -> I.Var.create st v) values in
   let nodes = build st formulas vars in

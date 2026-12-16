@@ -17,9 +17,9 @@ let%expect_test "with_value, cutoffs, stabilization numbers" =
     1
     |}];
   let b = I.Var.create st 1 in
-  let always = I.map_with I.Cutoff.always (I.Var.watch b) (fun x -> x) in
+  let always = I.map_with_cutoff I.Cutoff.always (I.Var.watch b) (fun x -> x) in
   let by_tens =
-    I.map_with
+    I.map_with_cutoff
       (I.Cutoff.of_equal (fun x y -> Int.equal (Int.div x 10) (Int.div y 10)))
       (I.Var.watch b)
       (fun x -> x)
@@ -58,15 +58,22 @@ let%expect_test "value_exn of a cycle" =
   [%expect {| Cycle_error |}]
 
 let%expect_test "an expert node opting in to checkpoints" =
-  let st = I.State.create_with (I.State.Config.create 1 4096 8) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 1;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 8;
+      }
+  in
   let a = I.Var.create st 1 in
   let b = I.Var.create st 2 in
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
   let n =
-    I.Expert.node_with
+    I.Expert.node_with_options
       st
-      {(I.Node_options.default ()) with checkpoint = true}
+      {(I.Node_options.default ()) with checkpoint = I.Checkpoint_mode.Adaptive}
       (fun (_ : unit) =>
          U.log "start";
          let x = yield_from (I.read wa) () in

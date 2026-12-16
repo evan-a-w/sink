@@ -30,20 +30,23 @@ end
 let value_runner
     {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
     (cell : ptr[Node_cell.t['a]])
-    (adaptive : bool)
     (body : C.t) : (module RUNNER) =
   (module struct
             type k = C.t
 
             let mut co = C.copy body
             let frame_bytes = Handle.size_behind &co
-            let nonrec adaptive = adaptive
             let rewinds = true
+            (* The snapshots, oldest first, from [snaps.[first.*]] (those
+               before were evicted, and are compacted away once they're
+               half). *)
             let snaps : array[Snap.t[C.t]] = [||]
+            let first : ptr[int] = Ptr.make 0
 
+            (* Drops the snapshots from position [n] on. *)
             let drop_from (n : int) =
               let loop _ =
-                match Int.gt (Array.length snaps) n with
+                match Int.gt (Array.length snaps) (Core.Int.max n first.*) with
                 | false -> ()
                 | true ->
                   (match Array.pop snaps with
@@ -51,11 +54,42 @@ let value_runner
                    | None -> ());
                   loop ()
               in
-              loop ()
+              loop ();
+              match Int.equal (Array.length snaps) first.* with
+              | true ->
+                Array.clear snaps;
+                first.* <- 0
+              | false -> ()
+
+            let evict_oldest (_ : unit) =
+              C.free snaps.[first.*].frame.*;
+              first.* <- Int.add first.* 1;
+              let n = Array.length snaps in
+              match Int.ge (Int.mul first.* 2) n with
+              | false -> ()
+              | true ->
+                let k = first.* in
+                let loop i =
+                  match Int.lt (Int.add i k) n with
+                  | true ->
+                    snaps.[i] <- snaps.[Int.add i k];
+                    loop (Int.add i 1)
+                  | false -> ()
+                in
+                loop 0;
+                let trim _ =
+                  match Int.gt (Array.length snaps) (Int.sub n k) with
+                  | false -> ()
+                  | true ->
+                    let _ = Array.pop snaps in
+                    trim ()
+                in
+                trim ();
+                first.* <- 0
 
             let latest_at_most (k : int) : int =
               let loop i =
-                match Int.lt i 0 with
+                match Int.lt i first.* with
                 | true -> -1
                 | false ->
                   match Int.le snaps.[i].index k with
@@ -110,28 +144,18 @@ let value_runner
               match Int.le max 0 with
               | true -> false
               | false ->
-                (match Int.ge (Array.length snaps) max with
-                 | true ->
-                   C.free snaps.[0].frame.*;
-                   let n = Array.length snaps in
-                   let loop i =
-                     match Int.lt i (Int.sub n 1) with
-                     | true ->
-                       snaps.[i] <- snaps.[Int.add i 1];
-                       loop (Int.add i 1)
-                     | false -> ()
-                   in
-                   loop 0;
-                   let _ = Array.pop snaps in
-                   ()
-                 | false -> ());
+                let frame = Box.make (C.copy p.*) in
+                let evict _ =
+                  match Int.ge (Int.sub (Array.length snaps) first.*) max with
+                  | true ->
+                    evict_oldest ();
+                    evict ()
+                  | false -> ()
+                in
+                evict ();
                 Array.push
                   snaps
-                  {
-                    Snap.index = index;
-                    pending = pending;
-                    frame = Box.make (C.copy p.*);
-                  };
+                  {Snap.index = index; pending = pending; frame = frame};
                 true
 
             let dispose (p : ptr[C.t] @ local) =
@@ -163,7 +187,6 @@ let static_runner
 
             let mut co = Static.initial
             let frame_bytes = 0
-            let adaptive = false
             let rewinds = true
 
             let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
@@ -236,7 +259,6 @@ let bind_runner
             let mut co =
               {Bind_frame.stage = 0; cycle = false; rhs = None; lhs_at = -1}
             let frame_bytes = 0
-            let adaptive = false
             let rewinds = true
 
             (* Unless its left-hand side changed since [f] made the
@@ -336,7 +358,6 @@ let scan_runner
 
             let mut co = body
             let frame_bytes = Handle.size_behind &co
-            let adaptive = false
             let rewinds = false
             let mut ended = false
             let mut waiting : option[ptr[Node_meta.t]] = None

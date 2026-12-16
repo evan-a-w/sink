@@ -12,7 +12,14 @@ module U = Incr_harness.Util
    aliases: restored and fresh runs agree (both see 1000), and a snapshot
    costs a pointer. *)
 let run_with_shared (shared : bool) =
-  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 1;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 4;
+      }
+  in
   let v = I.Var.create st 1 in
   let w = I.Var.create st 1 in
   let wv = I.Var.watch v in

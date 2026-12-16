@@ -2,12 +2,11 @@
    its cell, reporting whether it changed. *)
 
 (* A node whose body is a coroutine returning its value. It restarts from a
-   copy of the body, or (if [adaptive], or at the body's explicit
-   checkpoints) from a checkpoint. *)
+   copy of the body, or from a checkpoint (as its node's
+   [Checkpoint_mode] allows). *)
 val value_runner
   :  {C : Copy with type t = (unit =[Graph.Req.t]=> 'b)['a]}
   -> ptr[Graph.Node_cell.t['b]]
-  -> bool
   -> C.t
   -> (module Graph.RUNNER)
 

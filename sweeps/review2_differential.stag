@@ -3,8 +3,16 @@ module I = Sink.Incr
 module H = Incr_harness.Review2_differential
 
 let%expect_test "review2: random sheets with cycles, binds, experts, fuel and churn" =
-  let checkpointing = I.State.Config.create 1 4096 4 in
-  let plain = I.State.Config.create 1000000 4096 4 in
+  let checkpointing = {
+    I.State.Config.min_checkpoint_work = 1;
+    max_checkpoint_frame_bytes = 4096;
+    max_checkpoints_per_node = 4;
+  } in
+  let plain = {
+    I.State.Config.min_checkpoint_work = 1000000;
+    max_checkpoint_frame_bytes = 4096;
+    max_checkpoints_per_node = 4;
+  } in
   let totals =
     Ptr.make {H.Totals.checks = 0; non_values = 0; cycles = 0; restores = 0}
   in

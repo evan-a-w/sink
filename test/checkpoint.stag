@@ -2,8 +2,14 @@ module I = Sink.Incr
 
 module U = Incr_harness.Util
 
-let config (min_work : int) (max_bytes : int) (max_per_node : int) =
-  I.State.Config.create min_work max_bytes max_per_node
+let config
+    (min_work : int)
+    (max_bytes : int)
+    (max_per_node : int) : I.State.Config.t = {
+  min_checkpoint_work = min_work;
+  max_checkpoint_frame_bytes = max_bytes;
+  max_checkpoints_per_node = max_per_node;
+}
 
 (* A body reading inputs in sequence, logging its progress, so the logs show
    where a recomputation resumes from. *)
@@ -26,7 +32,7 @@ let make_inputs (st : I.State.t) =
   Array.init 5 (fun (i : int) -> I.Var.create st (Int.add i 1))
 
 let%expect_test "a change resumes from the last checkpoint before it" =
-  let st = I.State.create_with (config 1 4096 8) in
+  let st = I.State.create_with_config (config 1 4096 8) in
   let vars = make_inputs st in
   let n =
     sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars)
@@ -82,8 +88,8 @@ let%expect_test "a change resumes from the last checkpoint before it" =
     |}]
 
 let%expect_test "restoring agrees with recomputing from scratch" =
-  let st = I.State.create_with (config 1 4096 8) in
-  let plain = I.State.create_with (config 1000 4096 8) in
+  let st = I.State.create_with_config (config 1 4096 8) in
+  let plain = I.State.create_with_config (config 1000 4096 8) in
   let vars = make_inputs st in
   let pvars = make_inputs plain in
   let n =
@@ -206,7 +212,7 @@ let%expect_test "restoring agrees with recomputing from scratch" =
     |}]
 
 let%expect_test "checkpoints are bounded per node, oldest dropped" =
-  let st = I.State.create_with (config 1 4096 2) in
+  let st = I.State.create_with_config (config 1 4096 2) in
   let vars = make_inputs st in
   let n =
     sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars)
@@ -235,7 +241,7 @@ let%expect_test "checkpoints are bounded per node, oldest dropped" =
     |}]
 
 let%expect_test "frames too large are not checkpointed" =
-  let st = I.State.create_with (config 1 0 8) in
+  let st = I.State.create_with_config (config 1 0 8) in
   let vars = make_inputs st in
   let n =
     sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars)
@@ -263,15 +269,18 @@ let%expect_test "frames too large are not checkpointed" =
     recomputes=2 restores=0 snapshots=0 cycles=0
     |}]
 
+(* Expert nodes default to [Off] (an effect before a checkpoint would not be
+   replayed): they resume from their checkpoints only if asked. *)
 let%expect_test "explicit checkpoints in an expert node" =
-  let st = I.State.create_with (config 1 4096 8) in
+  let st = I.State.create_with_config (config 1 4096 8) in
   let a = I.Var.create st 1 in
   let b = I.Var.create st 2 in
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
   let n =
-    I.Expert.node
+    I.Expert.node_with_options
       st
+      {(I.Node_options.default ()) with checkpoint = I.Checkpoint_mode.Explicit}
       (fun (_ : unit) =>
          U.log "effect 1";
          let x = yield_from (I.read wa) () in
@@ -300,4 +309,157 @@ let%expect_test "explicit checkpoints in an expert node" =
     effect 1
     effect 2
     n = 10
+    |}]
+
+(* [sequential], with an explicit checkpoint after its third read. *)
+let with_checkpoint
+    (st : I.State.t)
+    (mode : I.Checkpoint_mode.t)
+    (inputs : array[I.t[int]]) =
+  I.node_with_options
+    st
+    {(I.Node_options.default ()) with checkpoint = mode}
+    (fun (_ : unit) =>
+       U.log "start";
+       let loop (i : int) (acc : int) =
+         match Int.lt i (Array.length inputs) with
+         | false -> acc
+         | true ->
+           let x = yield_from (I.read inputs.[i]) () in
+           U.log (Core.String.concat "" ["read "; Int.to_string i]);
+           (match Int.equal i 2 with
+            | true -> yield_from (I.checkpoint ()) ()
+            | false -> ());
+           loop (Int.add i 1) (Int.add (Int.mul acc 10) x)
+       in
+       loop 0 0)
+
+let%expect_test "checkpoint modes: where a change of the last input resumes" =
+  let run
+      (name : string)
+      (mode : I.Checkpoint_mode.t)
+      (cfg : I.State.Config.t) =
+    U.log name;
+    let st = I.State.create_with_config cfg in
+    let vars = make_inputs st in
+    let n =
+      with_checkpoint
+        st
+        mode
+        (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars)
+    in
+    let o = I.Observer.create n in
+    I.State.stabilize st;
+    I.Var.set vars.[4] 9;
+    U.log "changed";
+    I.State.stabilize st;
+    U.print_obs "n" o;
+    U.print_stats st
+  in
+  run "off" I.Checkpoint_mode.Off (config 1 4096 8);
+  run "explicit" I.Checkpoint_mode.Explicit (config 1 4096 8);
+  run "adaptive" I.Checkpoint_mode.Adaptive (config 1 4096 8);
+  run
+    "adaptive, no snapshots kept"
+    I.Checkpoint_mode.Adaptive
+    (config 1 4096 0);
+  [%expect {|
+    off
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    changed
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    n = 12349
+    recomputes=2 restores=0 snapshots=0 cycles=0
+    explicit
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    changed
+    read 3
+    read 4
+    n = 12349
+    recomputes=2 restores=1 snapshots=1 cycles=0
+    adaptive
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    changed
+    read 4
+    n = 12349
+    recomputes=2 restores=1 snapshots=4 cycles=0
+    adaptive, no snapshots kept
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    changed
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    n = 12349
+    recomputes=2 restores=0 snapshots=0 cycles=0
+    |}]
+
+let%expect_test "snapshots beyond the cap evict the oldest" =
+  let st = I.State.create_with_config (config 1 4096 2) in
+  let vars = make_inputs st in
+  let n =
+    sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_stats st;
+  (* The kept snapshots are the two latest: before reads 3 and 4. *)
+  I.Var.set vars.[4] 9;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  I.Var.set vars.[3] 8;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  I.Var.set vars.[2] 7;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    recomputes=1 restores=0 snapshots=4 cycles=0
+    read 4
+    n = 12349
+    read 3
+    read 4
+    n = 12389
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    n = 12789
+    recomputes=4 restores=2 snapshots=9 cycles=0
     |}]

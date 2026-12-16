@@ -56,11 +56,17 @@ end
    checkpoints are kept by the runner itself, as their type is [k].
    [rewinds]: whether a computation can restart from its start (or a
    checkpoint); a persistent operator can't, and is only ever resumed. *)
+(* Where a node's computation may be resumed from instead of its start:
+   nowhere, at its body's explicit [checkpoint ()]s, or also where the
+   scheduler finds it worth it. *)
+module Checkpoint_mode = struct
+  type t = Off | Explicit | Adaptive
+end
+
 module type RUNNER = sig
   type k : unsized
   val mut co : k
   val frame_bytes : int
-  val adaptive : bool
   val rewinds : bool
   val start : ptr[k] @ local -> int -> Start.t
   val step : ptr[k] @ local -> Run.t
@@ -191,6 +197,9 @@ module Node_meta = struct
     new_reads : array[ptr[t]];
     deps : array[Dep.t];
     runner : option[(module RUNNER)];
+    (* Of the runner: its initial frame's size. *)
+    frame_bytes : int;
+    checkpoint : Checkpoint_mode.t;
   }
 end
 
@@ -204,9 +213,18 @@ end
 
 module Config = struct
   type t = {
+    (* Work (reads) a body does between automatic checkpoints. *)
     min_checkpoint_work : int;
+    (* Larger frames aren't snapshotted. *)
     max_checkpoint_frame_bytes : int;
+    (* Snapshots kept per node, the oldest dropped first (0: none). *)
     max_checkpoints_per_node : int;
+  }
+
+  let default : t = {
+    min_checkpoint_work = 8;
+    max_checkpoint_frame_bytes = 4096;
+    max_checkpoints_per_node = 4;
   }
 end
 
@@ -386,6 +404,8 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
     new_reads = [||];
     deps = [||];
     runner = None;
+    frame_bytes = 0;
+    checkpoint = Checkpoint_mode.Off;
   }
 
 let register (m : ptr[Node_meta.t]) = Array.push m.*.comp.*.members m
@@ -454,3 +474,9 @@ let check_same_state
   | false ->
     raise
       (Failure (Core.String.concat "" [what; ": nodes of different states"]))
+
+(* The one way a node gets a runner. *)
+let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
+  let module R = (val r : RUNNER) in
+  m.*.runner <- Some r;
+  m.*.frame_bytes <- R.frame_bytes

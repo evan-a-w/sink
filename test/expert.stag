@@ -156,7 +156,14 @@ let%expect_test "replace_body replaces a node's computation in place" =
    replacement restarts the new body rather than restoring the old one's
    frame. *)
 let%expect_test "replace_body drops the old body's checkpoints" =
-  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 1;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 4;
+      }
+  in
   let a = I.Var.create st 1 in
   let b = I.Var.create st 1 in
   let wa = I.Var.watch a in

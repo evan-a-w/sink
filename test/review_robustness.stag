@@ -46,7 +46,10 @@ let%expect_test "review: a raising cutoff wedges the state" =
   let a = I.Var.create st 1 in
   let wa = I.Var.watch a in
   let n =
-    I.map_with (fun _ _ -> raise (Failure "cutoff")) wa (fun x -> Int.add x 1)
+    I.map_with_cutoff
+      (fun _ _ -> raise (Failure "cutoff"))
+      wa
+      (fun x -> Int.add x 1)
   in
   let other = I.map wa (fun x -> Int.mul x 100) in
   let o = I.Observer.create n in

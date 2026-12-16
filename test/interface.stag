@@ -6,7 +6,14 @@ module U = Incr_harness.Util
    body holding one (between reads, inside a loop) is still copyable, so it
    is checkpointed and restored. *)
 let%expect_test "checkpointing through the sealed interface" =
-  let st = I.State.create_with (I.State.Config.create 1 4096 8) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 1;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 8;
+      }
+  in
   let vars = Array.init 3 (fun (i : int) -> I.Var.create st (Int.add i 1)) in
   let inputs = Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars in
   let n =

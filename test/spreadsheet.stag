@@ -85,7 +85,7 @@ let%expect_test "cutoff stops propagation" =
   let a = I.Var.create st 7 in
   let wa = I.Var.watch a in
   let parity =
-    I.node_with
+    I.node_with_options
       st
       {(I.Node_options.default ()) with cutoff = I.Cutoff.equal}
       (fun (_ : unit) => U.log "parity"; Int.rem (yield_from (I.read wa) ()) 2)
@@ -125,7 +125,7 @@ let%expect_test "cutoff stops propagation" =
 
 let%expect_test "var cutoff" =
   let st = I.State.create () in
-  let a = I.Var.create_with st I.Cutoff.equal 1 in
+  let a = I.Var.create_with_cutoff st I.Cutoff.equal 1 in
   let n = I.map (I.Var.watch a) (fun x -> U.log "n"; x) in
   let o = I.Observer.create n in
   I.State.stabilize st;
@@ -143,7 +143,9 @@ let%expect_test "var cutoff" =
 let%expect_test "on_update" =
   let st = I.State.create () in
   let a = I.Var.create st 1 in
-  let n = I.map_with I.Cutoff.equal (I.Var.watch a) (fun x -> Int.div x 10) in
+  let n =
+    I.map_with_cutoff I.Cutoff.equal (I.Var.watch a) (fun x -> Int.div x 10)
+  in
   let o = I.Observer.create n in
   I.Observer.on_update_exn o (fun v -> U.log (U.show_value Int.to_string v));
   I.State.stabilize st;

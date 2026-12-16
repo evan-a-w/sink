@@ -108,7 +108,14 @@ let fan_out (n : int) : int =
 (* n maps of n variables, summed by one body node; one variable changes,
    and the sum recomputes, reading the n cells. *)
 let fan_in (n : int) : int =
-  let st = I.State.create_with (I.State.Config.create 100000000 4096 4) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 100000000;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 4;
+      }
+  in
   let vs = Array.init n (fun (i : int) -> I.Var.create st i) in
   let cells =
     Array.map (fun (v : I.Var.t[int]) -> I.map (I.Var.watch v) (fun x -> x)) vs
@@ -123,7 +130,14 @@ let fan_in (n : int) : int =
 (* n cells over k, summed, observed, unobserved while k changes, and
    observed again. *)
 let reobserve (n : int) : int =
-  let st = I.State.create_with (I.State.Config.create 100000000 4096 4) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 100000000;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 4;
+      }
+  in
   let v = I.Var.create st 1 in
   let k = I.map (I.Var.watch v) (fun x -> x) in
   let cells = Array.init n (fun (i : int) -> I.map k (fun x -> Int.add x i)) in
@@ -289,7 +303,7 @@ let cut_off_chain (n : int) : int =
   let st = I.State.create () in
   let v = I.Var.create st 1 in
   let parity =
-    I.map_with I.Cutoff.equal (I.Var.watch v) (fun x -> Int.rem x 2)
+    I.map_with_cutoff I.Cutoff.equal (I.Var.watch v) (fun x -> Int.rem x 2)
   in
   let loop (i : int) (x : I.t[int]) =
     match Int.lt i n with

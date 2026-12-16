@@ -50,7 +50,7 @@ let%expect_test "a scan emitting the same value is cut off" =
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let max_so_far =
-    I.Signal.scan_with
+    I.Signal.scan_with_cutoff
       st
       (I.Cutoff.equal {Int_ord})
       (fun (e : I.Signal.emitter[int]) ->

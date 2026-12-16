@@ -15,5 +15,9 @@ val with_value_exn : ptr[Graph.Node_cell.t['a]] -> ('a @ local read_only -> 'b) 
 
 val cache_exn : ptr[Graph.Node_cell.t['a]] -> 'a
 val leaf_cell : ptr[Graph.State_data.t] -> Graph.Node_value.t['a] -> Graph.Node_cell.t['a]
-val computed_cell : ptr[Graph.State_data.t] -> Graph.Cutoff.t['a] -> ptr[Graph.Node_cell.t['a]]
+val computed_cell
+  :  ptr[Graph.State_data.t]
+  -> Graph.Cutoff.t['a]
+  -> Graph.Checkpoint_mode.t
+  -> ptr[Graph.Node_cell.t['a]]
 val install : ptr[Graph.Node_cell.t['a]] -> (module Graph.RUNNER) -> t['a]

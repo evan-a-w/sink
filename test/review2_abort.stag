@@ -28,7 +28,14 @@ end
    Need of n, with only n in its reads: its read of a is forgotten, so a
    later change of a does not wake the operator. *)
 let%expect_test "review2: an abort forgets a stream's reads from before its Need" =
-  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 1;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 4;
+      }
+  in
   let a = I.Var.create st 1 in
   let v = I.Var.create st 10 in
   let wa = I.Var.watch a in
@@ -88,7 +95,14 @@ let%expect_test "review2: an abort forgets a stream's reads from before its Need
 (* As above, with a body node instead of the stream: it restarts from its
    start, so it reads a again. *)
 let%expect_test "review2: an abort restarts a body node from its start" =
-  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 1;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 4;
+      }
+  in
   let a = I.Var.create st 1 in
   let v = I.Var.create st 10 in
   let wa = I.Var.watch a in

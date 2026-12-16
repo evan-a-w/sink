@@ -26,6 +26,8 @@ module Status = Graph.Status
 
 module State_data = Graph.State_data
 
+module Checkpoint_mode = Graph.Checkpoint_mode
+
 module Observer_entry = Graph.Observer_entry
 
 module Handler = Graph.Handler
@@ -246,7 +248,7 @@ let force_stale (m : ptr[Node_meta.t]) =
 let replace_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
   let module R = (val runner_exn m : RUNNER) in
   R.dispose &R.co;
-  m.*.runner <- Some r;
+  Graph.set_runner m r;
   force_stale m
 
 let fresh_comp
@@ -746,48 +748,27 @@ let count_support (c : ptr[Component.t]) : int =
     0
     c.*.members
 
-(* Gives [nodes] (whose old components were [olds]) the new components
-   [news], recounting supports and heights, and linking or dropping members
-   whose necessity changed. [news] are in an order where a component's
-   dependencies come before it. *)
+(* Replaces [old] by [news], the strongly connected components of its
+   members' current edges, recounting supports and heights, and linking or
+   dropping members whose necessity changed. [news] are in an order where a
+   component's dependencies come before it. *)
 let reassign
     (st : ptr[State_data.t])
-    (olds : array[ptr[Component.t]])
+    (old : ptr[Component.t])
     (news : array[ptr[Component.t]]) =
-  (* For each new component: whether all, and whether any, of its members
-     were necessary. *)
-  let was (all : bool) =
-    Array.map
-      (fun (c : ptr[Component.t]) ->
-         Array.fold_left
-           (fun acc (x : ptr[Node_meta.t]) ->
-              let n = Int.gt x.*.comp.*.support 0 in
-              match (all, acc, n) with
-              | true, true, true -> true
-              | true, _, _ -> false
-              | false, false, false -> false
-              | false, _, _ -> true)
-           all
-           c.*.members)
-      news
-  in
-  let all_were = was true in
-  let any_was = was false in
-  (* The new components are the strongly connected components of the
-     current edges. *)
-  Array.iter (fun (c : ptr[Component.t]) -> c.*.needs_split <- false) olds;
+  (* All of [old]'s members were necessary, or none (and no new component
+     can be: its only linked edges in are from members of the others). *)
+  let was = Int.gt old.*.support 0 in
+  old.*.needs_split <- false;
   let in_heap : array[ptr[Node_meta.t]] = [||] in
   Array.iter
-    (fun (c : ptr[Component.t]) ->
-       Array.iter
-         (fun (x : ptr[Node_meta.t]) ->
-            match Recompute_heap.mem x with
-            | false -> ()
-            | true ->
-              Recompute_heap.remove st x;
-              Array.push in_heap x)
-         c.*.members)
-    olds;
+    (fun (x : ptr[Node_meta.t]) ->
+       match Recompute_heap.mem x with
+       | false -> ()
+       | true ->
+         Recompute_heap.remove st x;
+         Array.push in_heap x)
+    old.*.members;
   Array.iter
     (fun (c : ptr[Component.t]) ->
        Array.iter (fun (x : ptr[Node_meta.t]) -> x.*.comp <- c) c.*.members)
@@ -808,25 +789,13 @@ let reassign
   Array.iter schedule in_heap;
   (* A new component's members whose old ones were necessary have their
      edges linked already. *)
-  let each (i : int) (c : ptr[Component.t]) =
-    match Int.gt c.*.support 0 with
-    | true ->
-      (match all_were.[i] with
-       | true -> ()
-       | false -> became_necessary st c)
-    | false ->
-      match any_was.[i] with
-      | true -> Array.push st.*.scratch.dropped c
-      | false -> ()
-  in
-  let loop (i : int) =
-    match Int.lt i (Array.length news) with
-    | false -> ()
-    | true ->
-      each i news.[i];
-      loop (Int.add i 1)
-  in
-  loop 0;
+  Array.iter
+    (fun (c : ptr[Component.t]) ->
+       match (was, Int.gt c.*.support 0) with
+       | true, false -> Array.push st.*.scratch.dropped c
+       | false, true -> became_necessary st c
+       | true, true | false, false -> ())
+    news;
   drop_all st;
   adjust_heights st news
 
@@ -1294,7 +1263,7 @@ let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
     | true -> ()
     | false ->
       let members = c.*.members in
-      reassign st [|c|] (Array.map (fresh_comp st) parts);
+      reassign st c (Array.map (fresh_comp st) parts);
       let forced : array[ptr[Node_meta.t]] = [||] in
       Array.iter
         (fun (x : ptr[Node_meta.t]) ->
@@ -1389,15 +1358,23 @@ let record_read (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
   | true, true -> Array.push c.*.out d
   | _ -> ()
 
-let wants_checkpoint (m : ptr[Node_meta.t]) =
-  let st = m.*.st in
-  let module R = (val runner_exn m : RUNNER) in
-  match R.adaptive with
-  | false -> false
-  | true ->
-    match Int.ge m.*.work st.*.config.min_checkpoint_work with
+(* Snapshots of [m] may be kept at all. *)
+let may_snapshot (m : ptr[Node_meta.t]) =
+  let config = m.*.st.*.config in
+  match m.*.checkpoint with
+  | Checkpoint_mode.Off -> false
+  | Checkpoint_mode.Explicit | Checkpoint_mode.Adaptive ->
+    match Int.gt config.max_checkpoints_per_node 0 with
     | false -> false
-    | true -> Int.le R.frame_bytes st.*.config.max_checkpoint_frame_bytes
+    | true -> Int.le m.*.frame_bytes config.max_checkpoint_frame_bytes
+
+let wants_checkpoint (m : ptr[Node_meta.t]) =
+  match m.*.checkpoint with
+  | Checkpoint_mode.Off | Checkpoint_mode.Explicit -> false
+  | Checkpoint_mode.Adaptive ->
+    match Int.ge m.*.work m.*.st.*.config.min_checkpoint_work with
+    | false -> false
+    | true -> may_snapshot m
 
 (* A read from the body of the running node, of a node that is already up to
    date, need not suspend it: the read is recorded directly. It does suspend
@@ -1423,7 +1400,7 @@ let try_read_now (d : ptr[Node_meta.t]) : bool =
 let snapshot (m : ptr[Node_meta.t]) (pending : option[ptr[Node_meta.t]]) =
   let st = m.*.st in
   let module R = (val runner_exn m : RUNNER) in
-  match Int.le R.frame_bytes st.*.config.max_checkpoint_frame_bytes with
+  match may_snapshot m with
   | false -> ()
   | true ->
     match

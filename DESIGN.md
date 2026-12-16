@@ -220,7 +220,11 @@ node of a strongly connected component is `Cycle`.
   each (`test/review3_perf.stag`, ring chords). It happens when the last
   member leaves the stack, or earlier when a read is about to rely on the
   component being a cycle (`Scheduler.settle_read`): an answer `Cycle` is
-  never given on a stale component. Members whose computation was answered
+  never given on a stale component. Necessity is per component, compared
+  before and after (`reassign`): the old component's support counted edges
+  in from outside it; each new one's support is recounted, and only one
+  whose necessity changed is linked (`became_necessary`) or dropped.
+  Members whose computation was answered
   `Cycle` run again (one still running reruns once done: `become_clean`).
 - A bind calls its function only when its left-hand side changed since it
   made its right-hand side (as Incremental's `lhs_change`): a forced rerun
@@ -310,17 +314,24 @@ opaque to the library.
 
 ### Adaptive checkpointing
 
-A runner of a deterministic body (`node`) keeps up to
-`max_checkpoints_per_node` snapshots, each a copy of the frame. A snapshot is
-taken at a `Need` once `min_checkpoint_work` reads have been done since the
-last one, and only if the frame is at most `max_checkpoint_frame_bytes`.
+A node's `Checkpoint_mode.t` says where a recomputation may resume:
+`Off` (always from the start: no snapshots, and `checkpoint ()` is a
+no-op), `Explicit` (at the body's `checkpoint ()` calls) or `Adaptive`
+(those and automatic ones). `node` defaults to `Adaptive`, `Expert.node`
+to `Off` (its body may have effects that a resume wouldn't replay).
+
+A runner keeps up to `max_checkpoints_per_node` snapshots, each a copy of
+the frame; past the cap, the oldest is evicted (a ring: evictions are O(1),
+compacting once half the slots are evicted), and a cap of 0 keeps none and
+never suspends a body to take one. An automatic snapshot is taken at a
+`Need` once `min_checkpoint_work` reads have been done since the last one,
+and only if the frame is at most `max_checkpoint_frame_bytes`.
 
 Each snapshot is labelled with the index of the dependency read that follows
 it. When the node is recomputed because its dependency number `k` changed, it
 resumes from the latest snapshot whose index is ≤ `k`, after replaying the
 reads before it into the new read list. Snapshots taken after that point are
-dropped. `Expert.node` checkpoints only at explicit `checkpoint ()` calls
-(unless `Node_options.checkpoint` is set), because its body may have effects.
+dropped (`test/checkpoint.stag`: modes, eviction).
 
 The differential test (`test/differential.stag`) builds random formula graphs
 with branches, loops over a dynamic number of reads, and errors. It checks
@@ -330,11 +341,15 @@ without checkpointing.
 ## Deviations, and why
 
 1. **No labelled or optional arguments.** Stag has neither. Optional
-   arguments became `*_with` variants or records:
-   - `?cutoff` became `map_with`, `map2_with` and `Var.create_with`.
-   - `node ?checkpoint` became `node_with` with `Node_options.t`.
-   - `State.create ?config` became `State.create_with` with
-     `Config.create min_work max_frame_bytes max_checkpoints`.
+   arguments became `*_with_<argument>` variants or records:
+   - `?cutoff` became `map_with_cutoff`, `map2_with_cutoff`,
+     `bind_with_cutoff`, `Signal.scan_with_cutoff`, `Var.create_with_cutoff`
+     and `Expert.Node.create_with_cutoff`.
+   - `node ?checkpoint` became `node_with_options` with `Node_options.t`
+     (`{cutoff; checkpoint : Checkpoint_mode.t}`).
+   - `State.create ?config` became `State.create_with_config` with the
+     record `Config.t` (`{min_checkpoint_work; max_checkpoint_frame_bytes;
+     max_checkpoints_per_node}`, `Config.default` to update).
    - `~start`, `~to_` and `~init` are positional.
 2. **No polymorphic equality.** `Cutoff.poly_equal` became
    `Cutoff.equal {E : Eq}`. There are also `Cutoff.of_equal f`, `never` and
@@ -408,7 +423,7 @@ without checkpointing.
     (`test/interface.stag`). Internals are hidden: the state, var, observer,
     clock, emitter and expert types are abstract, and `Debug` exposes the
     invariant checker and `is_necessary` for tests.
-14. **`bind_with cutoff`** adds a cutoff on a bind's result. The bind's
+14. **`bind_with_cutoff cutoff`** adds a cutoff on a bind's result. The bind's
     right-hand side node is kept in its runner's frame (`Bind_frame`), and
     its dependencies are derived from what it read.
 15. **`Scope`** is `top`, `current` (the running computation) and

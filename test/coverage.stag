@@ -50,7 +50,14 @@ let%expect_test "observer changes while paused" =
     |}]
 
 let%expect_test "bind with checkpoints and fuel" =
-  let st = I.State.create_with (I.State.Config.create 1 4096 8) in
+  let st =
+    I.State.create_with_config
+      {
+        I.State.Config.min_checkpoint_work = 1;
+        max_checkpoint_frame_bytes = 4096;
+        max_checkpoints_per_node = 8;
+      }
+  in
   let which = I.Var.create st true in
   let a = I.Var.create st 1 in
   let b = I.Var.create st 2 in
@@ -147,11 +154,11 @@ let%expect_test "nested binds" =
     n = 20
     |}]
 
-let%expect_test "bind_with cuts off equal results" =
+let%expect_test "bind_with_cutoff cuts off equal results" =
   let st = I.State.create () in
   let a = I.Var.create st 1 in
   let n =
-    I.bind_with
+    I.bind_with_cutoff
       (I.Cutoff.equal {Int_ord})
       (I.Var.watch a)
       (fun x -> I.return st (Int.rem x 2))

@@ -3,8 +3,16 @@ module I = Sink.Incr
 module H = Incr_harness.Differential
 
 let%expect_test "random graphs agree with recomputing from scratch" =
-  let checkpointing = I.State.Config.create 1 4096 4 in
-  let plain = I.State.Config.create 1000000 4096 4 in
+  let checkpointing = {
+    I.State.Config.min_checkpoint_work = 1;
+    max_checkpoint_frame_bytes = 4096;
+    max_checkpoints_per_node = 4;
+  } in
+  let plain = {
+    I.State.Config.min_checkpoint_work = 1000000;
+    max_checkpoint_frame_bytes = 4096;
+    max_checkpoints_per_node = 4;
+  } in
   Array.iter
     (fun (seed : int) -> H.run seed checkpointing 60; H.run seed plain 60)
     [|1; 2|];
