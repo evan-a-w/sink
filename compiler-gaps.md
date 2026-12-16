@@ -124,7 +124,7 @@ DESIGN.md).
 
 ## E. Crash: Copy of a frame capturing `array[T]`, where T's `Copy` comes from a sealed file
 
-**Open**: it still crashes on stag `fix/incr-prereqs` (46367923).
+**Partly fixed** on stag `fix/incr-prereqs` (e5d4b6e7): sink's `handle.stagi` is restored and the whole suite passes on both backends, but the minimal reproducer below (`/tmp/gapE`) still crashes with the same error.
 
 ```
 (* h/handle.stag *)
@@ -248,3 +248,49 @@ finished frame.
 
 Because of this, sink's `incr.stagi` makes every compiled test that restores
 or drops checkpoints crash. This is the only thing blocking the interface.
+
+## G. A sealed abstract type in an implicit argument's `with type` constraint is seen through at instantiation
+
+**Open** on stag `fix/incr-prereqs` (e5d4b6e7). It blocks the generative
+`Make ()` brand: every Incr function taking a frame needs
+`{C : Copy with type t = (unit =[req]=> 'a)['k]}` with `req` abstract
+(branded), whether sealed by a `.stagi` or by a functor's result signature.
+
+```
+(* p/eng.stag *)
+module Req = struct
+  type t = Need of int
+end
+
+type req = Req.t
+
+let run {C : Copy with type t = (unit =[req]=> 'a)['k]} (c : C.t) : 'a =
+  let co = Ptr.make (C.copy c) in
+  let loop _ =
+    match resume co () with
+    | Yield _ -> loop ()
+    | Return v -> v
+  in
+  loop ()
+
+(* p/eng.stagi *)
+type req
+val run : {C : Copy with type t = (unit =[req]=> 'a)['k]} -> C.t -> 'a
+
+(* t/t.stag *)
+let%expect_test "sealed" =
+  print_int (P.Eng.run (fun (_ : unit) => 3));
+  [%expect {| 3 |}]
+```
+
+```
+File "t/t.stag", line 2, characters 13-22:
+Error: This expression has type P.Eng.req but an expression was expected of type P.Eng.Req.t
+```
+
+Through a functor (`module Make (X : sig end) : S = struct type req = Req.t
+let run {C : ...[req]...} c = drive {C} c end`, applied as
+`Make (struct end)`), the error is inside the body at `drive {C}`:
+`This expression has type P.Brand.Req.t but an expression was expected of
+type P.Brand.Make(T.A#1).req`. A plain (non-implicit) frame argument
+`(unit =[req]=> int) -> int` works in both cases.
