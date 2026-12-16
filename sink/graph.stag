@@ -22,7 +22,7 @@ module Req = struct
     | Need of ptr[Node_meta.t]
     | Poisoned of ptr[Node_meta.t]
     | Checkpoint
-    | Emit_changed of bool
+    | Emit
 end
 
 (* What a runner's step reports to the scheduler. *)
@@ -66,6 +66,10 @@ module type RUNNER = sig
   val step : ptr[k] @ local -> Run.t
   (* Whether the snapshot was kept. *)
   val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> bool
+
+  (* Frees the frame and snapshots of a runner being replaced: it is not used
+     again. *)
+  val dispose : ptr[k] @ local -> unit
 end
 
 module Node_state = struct

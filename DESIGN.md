@@ -1,8 +1,8 @@
 # Incr: design and deviations from `stag/docs/incr.md`
 
 Incr implements the `S` signature of `stag/docs/incr.md`: State, Var,
-Observer, `read`/`read_local`/`read_result`/`checkpoint`, `node`, `map`/
-`map2`/`both`/`bind`, Cutoff, Scope, Clock, Stream and Expert. It is built on
+Observer, `read`/`read_with`/`read_result`/`checkpoint`, `node`, `map`/
+`map2`/`both`/`bind`, Cutoff, Scope, Clock, Signal (incr.md's Stream) and Expert. It is built on
 stag's resumable coroutines. This file records where the implementation
 differs from that document, and why.
 
@@ -148,7 +148,7 @@ node of a strongly connected component is `Cycle`.
   heights grow without bound.
 - A member of the reader's cycle that has been computed (`Clean`) is read
   as is, without recomputing it; one that is `Stale` is brought up to date.
-- `read` and `read_local` of a node on a cycle with the reader, or whose
+- `read` and `read_with` of a node on a cycle with the reader, or whose
   value is `Cycle` (it depends on a cycle), yield `Poisoned m`: a body node
   becomes `Cycle`, and a stream operator stays suspended on `m`, state
   intact, until `m` recovers.
@@ -270,19 +270,25 @@ without checkpointing.
 4. **`Incr.t['a]` is a record `{cell : ptr[Node_cell.t['a]]}` with an
    aliasing `Copy`**, not a raw pointer. A raw `ptr` has no `Copy`, so any
    body capturing a dependency would lose checkpointing. Copying a handle
-   gives the same node. `Var.t`, `Borrow.t` and `Stream.emitter` follow the
-   same pattern.
+   gives the same node. `Var.t` and `Signal.emitter` follow the same pattern.
 5. **The `RUNNER` interface is flat**, one package per node, instead of a
    frame package plus a shared `RUNNER_OPS` vtable. A nested package typed
    `with type k = k` didn't type-check when this was written. That's fixed on
    stag `fix/incr-prereqs`, but the interface stays flat: bodies are
    monomorphised per call site, so a shared vtable would save one word per
    node and add an indirection.
-6. **`read_local` returns a `Borrow.t['a]`** (the handle), with
-   `Borrow.with_value b f` lending `'a @ local` to `f`, instead of a
-   `ptr['a] @ local read_only`. A local pointer into the cache can't be held
-   in a copyable frame across later reads. This form is copyable, and makes
-   the no-escape rule structural.
+6. **`read_with n f` instead of `read_local`.** It applies
+   `f : 'a @ local read_only -> 'b` to the node's value in place, before the
+   body's next suspension, and returns `f`'s result. A local pointer into
+   the cache can't be held in a copyable frame across later reads, and a
+   handle-like borrow could be kept and read later, untracked. The modes
+   make the lend structural: `f` can neither mutate the value nor let it
+   escape. The closure is captured through `Shared.t` (closures have no
+   automatic `Copy`), so the frame stays copyable. Observer `with_value` and
+   expert `Dependency.with_value`/`on_change` lend `read_only` too. Cutoffs
+   stay `'a @ local` (writable), because `Cutoff.equal {E : Eq}` calls the
+   prelude's `Eq.equal`, which takes writable arguments
+   (`compiler-gaps.md` H).
 7. **`read` is a coroutine literal**, not a hand-written state machine. It
    is `await` (which loops on `Need`/`Poisoned`) followed by reading the
    cache. With `compiler-gaps.md` D fixed, a hand-written `Coroutine` would
@@ -293,28 +299,39 @@ without checkpointing.
 9. **Errors.** `Value.t = Value | Error of exn | Cycle`. A cycle raises
    `Graph.Cycle_error` to readers and to `Observer.value_exn` (exceptions
    can't carry `'a`). `Observer.on_update_exn` runs after stabilization.
-10. **Stream.** `Stream.stateful st make` takes `make : emitter['d] ->
-    (unit =[Req.t]=> never)['k]`. The operator `yield_from`s
-    `Stream.emit e d`, which ends the epoch. It is resumed when what it waits
-    on changes. It needs `Free`, not `Copy`, of its frame: operators are
-    never checkpointed, because their state is the point. The
-    `emit_type : Stag.Type.t` argument of incr.md isn't needed: the cell is
-    typed by `'d`.
+10. **Signal, not Stream.** incr.md's `Stream.stateful` is
+    `Signal.scan st make`, with `make : emitter['d] -> (unit =[Req.t]=>
+    never)['k]`: a latest-value scan, not a delta stream (dependents see
+    only the latest output; the delta/relation layer is future work). The
+    operator `yield_from`s `Signal.emit e d`, which ends the epoch. An
+    emitter is not a write capability: `emit` checks it runs in the
+    operator the emitter was given to (raising otherwise), puts `d` in the
+    emitter's slot and yields `Req.Emit`, and the operator's runner takes
+    the output from the slot and sets the cache. The operator is resumed
+    when what it waits on changes. It needs `Free`, not `Copy`, of its
+    frame: operators are never checkpointed, because their state is the
+    point. The `emit_type : Stag.Type.t` argument of incr.md isn't needed:
+    the cell is typed by `'d`.
 11. **Clock** times are `int`s. `Clock.at` and `step_function` are maps of
     the clock's variable with a cutoff, so only nodes whose side of the
     deadline (or whose step) changes propagate. There is no timer wheel.
 12. **Expert.** `Expert.Node.create f` is a static node over manual
     `Dependency`s (`add_dependency`/`remove_dependency`/`make_stale`/
-    `set_cutoff`), and `Expert.Node.swap_runner` replaces any node's runner
-    at the start of the next stabilization. `Expert.Node.body_runner` builds
-    one from a body.
+    `set_cutoff`). A dependency belongs to one node; its value can only be
+    read by that node's computation once the edge is in effect (else it
+    raises), since nothing else keeps it up to date. Edges are an indexed
+    set (O(1) removal). incr.md's `swap_runner` (any node, any runner) is
+    `Expert.Replaceable`: `replace_body r body` replaces the body of a node
+    created replaceable, building the runner for that node internally (so
+    it can't write another node's cache or replace a variable), and
+    disposes of the old runner's frame and checkpoints. Runner and request
+    constructors are still visible through `Req`/`Graph`, because making
+    `req` abstract hits `compiler-gaps.md` G.
 13. **Interfaces.** `incr.stagi` seals the public API. Its frames are
     `(a =[Req.t]=> r)[_ : Copy]`, so bodies holding them stay checkpointable
     (`test/interface.stag`). Internals are hidden: the state, var, observer,
     clock, emitter and expert types are abstract, and `Debug` exposes the
-    invariant checker and `is_necessary` for tests. `handle.stag` has no
-    `.stagi` yet, because sealing it crashes the compiler
-    (`compiler-gaps.md` E).
+    invariant checker and `is_necessary` for tests.
 14. **`bind_with cutoff`** adds a cutoff on a bind's result. The bind's
     right-hand side node is kept in its runner's frame (`Bind_frame`), and
     its dependencies are derived from what it read.

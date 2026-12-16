@@ -84,12 +84,12 @@ let value_runner
               | Yield (Req.Poisoned _) ->
                 Run.Done (Handle.set_cache cell Node_value.Cycle)
               | Yield Req.Checkpoint -> Run.Checkpoint
-              | Yield (Req.Emit_changed _) ->
+              | Yield Req.Emit ->
                 Run.Done
                   (Handle.set_cache
                      cell
                      (Node_value.Error (Failure
-                        "Incr: emit outside a stream node")))
+                        "Incr: emit outside a scan node")))
               | Return v ->
                 Run.Done (Handle.set_cache cell (Node_value.Value v))
               | exception Graph.Cycle_error ->
@@ -128,6 +128,10 @@ let value_runner
                     frame = Box.make (C.copy p.*);
                   };
                 true
+
+            let dispose (p : ptr[C.t] @ local) =
+              drop_from 0;
+              C.free p.*
           end : RUNNER)
 
 (* The Handle.state of a runner with a fixed sequence of dependencies: how many it
@@ -177,6 +181,8 @@ let static_runner
                 (_ : option[ptr[Node_meta.t]])
                 (_ : int) =
               false
+
+            let dispose (_ : ptr[Static.t] @ local) = ()
           end : RUNNER)
 
 let lift_value (f : unit -> 'b) : Node_value.t['b] =
@@ -276,14 +282,19 @@ let bind_runner
                 (_ : option[ptr[Node_meta.t]])
                 (_ : int) =
               false
+
+            let dispose (p : ptr[k] @ local) = B.free p.*
           end : RUNNER)
 
-(* A persistent operator, resumed each epoch until it emits. A [Need]
-   answered by a cycle leaves it suspended on that [Need], with the node's
-   value [Cycle], to be asked again when the needed node changes. *)
-let stream_runner
+(* A persistent operator, resumed each epoch until it emits: [emit] puts
+   the epoch's output in [slot] and yields [Req.Emit], and the runner takes
+   it from there. A [Need] answered by a cycle leaves it suspended on that
+   [Need], with the node's value [Cycle], to be asked again when the needed
+   node changes. *)
+let scan_runner
     {F : Free with type t = (unit =[Req.t]=> never)['k]}
     (cell : ptr[Node_cell.t['d]])
+    (slot : ptr[option['d]])
     (body : F.t) : (module RUNNER) =
   (module struct
             type k = F.t
@@ -313,7 +324,15 @@ let stream_runner
                 waiting <- Some m;
                 Run.Done (Handle.set_cache cell Node_value.Cycle)
               | Yield Req.Checkpoint -> Run.Checkpoint
-              | Yield (Req.Emit_changed changed) -> Run.Done changed
+              | Yield Req.Emit ->
+                (match slot.* with
+                 | Some d ->
+                   slot.* <- None;
+                   Run.Done (Handle.set_cache cell (Node_value.Value d))
+                 | None ->
+                   ended_with
+                     (Node_value.Error (Failure
+                        "Incr.Signal: emit with another node's emitter")))
               | exception e -> ended_with (Node_value.Error e)
 
             (* Once ended, the operator keeps its last output (its error). *)
@@ -337,4 +356,6 @@ let stream_runner
                 (_ : Pending.t)
                 (_ : int) =
               false
+
+            let dispose (p : ptr[k] @ local) = F.free p.*
           end : RUNNER)

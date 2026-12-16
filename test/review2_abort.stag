@@ -45,9 +45,9 @@ let%expect_test "review2: an abort forgets a stream's reads from before its Need
          Int.add bomb.x (Int.add x y))
   in
   let s =
-    I.Stream.stateful
+    I.Signal.scan
       st
-      (fun (e : I.Stream.emitter[int]) ->
+      (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
            let loop _ =
              let x = yield_from (I.read wa) () in
@@ -56,7 +56,7 @@ let%expect_test "review2: an abort forgets a stream's reads from before its Need
                | true -> yield_from (I.read n) ()
                | false -> 0
              in
-             yield_from (I.Stream.emit e (Int.add (Int.mul x 1000) y)) ();
+             yield_from (I.Signal.emit e (Int.add (Int.mul x 1000) y)) ();
              loop ()
            in
            loop ())

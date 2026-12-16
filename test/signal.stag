@@ -4,20 +4,20 @@ module U = Util
 
 (* A running sum operator: its state (the total so far) lives in its frame
    across epochs, and each epoch it reads only the latest input. *)
-let%expect_test "a stateful stream operator" =
+let%expect_test "a latest-value scan" =
   let st = I.State.create () in
   let input = I.Var.create st 0 in
   let wi = I.Var.watch input in
   let running =
-    I.Stream.stateful
+    I.Signal.scan
       st
-      (fun (e : I.Stream.emitter[int]) ->
+      (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
            let loop (total : int) =
              let x = yield_from (I.read wi) () in
              let nonrec total = Int.add total x in
              U.log (Core.String.concat "" ["saw "; Int.to_string x]);
-             yield_from (I.Stream.emit e total) ();
+             yield_from (I.Signal.emit e total) ();
              loop total
            in
            loop 0)
@@ -45,20 +45,20 @@ let%expect_test "a stateful stream operator" =
     doubled = 24
     |}]
 
-let%expect_test "a stream operator emitting the same value is cut off" =
+let%expect_test "a scan emitting the same value is cut off" =
   let st = I.State.create () in
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let max_so_far =
-    I.Stream.stateful_with
+    I.Signal.scan_with
       st
       (I.Cutoff.equal {Int_ord})
-      (fun (e : I.Stream.emitter[int]) ->
+      (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
            let loop (best : int) =
              let x = yield_from (I.read wi) () in
              let nonrec best = Core.Int.max best x in
-             yield_from (I.Stream.emit e best) ();
+             yield_from (I.Signal.emit e best) ();
              loop best
            in
            loop Core.Int.min_value)
@@ -83,21 +83,21 @@ let%expect_test "a stream operator emitting the same value is cut off" =
     max = 10
     |}]
 
-let%expect_test "an exception ends a stream operator" =
+let%expect_test "an exception ends a scan" =
   let st = I.State.create () in
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let s =
-    I.Stream.stateful
+    I.Signal.scan
       st
-      (fun (e : I.Stream.emitter[int]) ->
+      (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
            let loop (_ : unit) =
              let x = yield_from (I.read wi) () in
              (match Int.equal x 0 with
               | true -> raise (Failure "zero")
               | false -> ());
-             yield_from (I.Stream.emit e x) ();
+             yield_from (I.Signal.emit e x) ();
              loop ()
            in
            loop ())
@@ -115,4 +115,53 @@ let%expect_test "an exception ends a stream operator" =
     s = 1
     s = Error: zero
     s = Error: zero
+    |}]
+
+(* An emitter returns outputs to the node driving its operator: emitting
+   with another node's is an error in the emitting operator, and leaves the
+   emitter's own node as it was. *)
+let%expect_test "an emitter only emits from its own operator" =
+  let st = I.State.create () in
+  let input = I.Var.create st 1 in
+  let wi = I.Var.watch input in
+  let stash : Shared.t[option[I.Signal.emitter[int]]] = Shared.make None in
+  let a =
+    I.Signal.scan
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         Shared.set stash (Some e);
+         fun (_ : unit) =>
+           let loop _ =
+             let x = yield_from (I.read wi) () in
+             yield_from (I.Signal.emit e x) ();
+             loop ()
+           in
+           loop ())
+  in
+  let b =
+    I.Signal.scan
+      st
+      (fun (_ : I.Signal.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop _ =
+             let x = yield_from (I.read wi) () in
+             (match Shared.get stash with
+              | Some ea -> yield_from (I.Signal.emit ea (Int.mul x 100)) ()
+              | None -> ());
+             loop ()
+           in
+           loop ())
+  in
+  let oa = I.Observer.create a in
+  let ob = I.Observer.create b in
+  I.State.stabilize st;
+  U.print_obs "a" oa;
+  U.print_obs "b" ob;
+  I.Var.set input 2;
+  I.State.stabilize st;
+  U.print_obs "a" oa;
+  [%expect {|
+    a = 1
+    b = Error: Incr.Signal.emit: outside the operator it was given to
+    a = 2
     |}]

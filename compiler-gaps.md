@@ -294,3 +294,21 @@ let run {C : ...[req]...} c = drive {C} c end`, applied as
 `This expression has type P.Brand.Req.t but an expression was expected of
 type P.Brand.Make(T.A#1).req`. A plain (non-implicit) frame argument
 `(unit =[req]=> int) -> int` works in both cases.
+
+## H. The prelude's `Eq.equal` and `Ord.compare` take writable arguments
+
+**Open** (stdlib). `Eq.equal : t @ local -> t @ local -> bool` (and
+`Ord.compare`) don't promise not to mutate their arguments, so a function
+typed `'a @ local read_only -> 'a @ local read_only -> bool` can't call
+them:
+
+```
+let equal {E : Eq} : 'a @ local read_only -> ... = fun a b -> E.equal a b
+Error: This is read_only, ... but must be at most writable, because it is
+annotated local (at <prelude>:37:18-23)
+```
+
+Incr's cutoffs (`Cutoff.t`, compared old and new values) should be
+`read_only`, but `Cutoff.equal {E : Eq}` builds one from `Eq`, so they stay
+`@ local` until `Eq`/`Ord` take `@ local read_only` arguments (which every
+equality and comparison can).

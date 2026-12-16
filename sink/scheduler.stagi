@@ -10,6 +10,9 @@ val leaf_changed : ptr[Graph.Node_meta.t] -> unit
 (* Makes a node run at its next stabilization: from its start if its runner
    rewinds, else resumed. *)
 val force_stale : ptr[Graph.Node_meta.t] -> unit
+(* Replaces a computed node's runner (disposing of the old one), from its
+   next run. Not while it is on the stack. *)
+val replace_runner : ptr[Graph.Node_meta.t] -> (module Graph.RUNNER) -> unit
 val add_observer_entry : ptr[Graph.State_data.t] -> ptr[Graph.Observer_entry.t] -> unit
 val remove_observer_entry : ptr[Graph.State_data.t] -> ptr[Graph.Observer_entry.t] -> unit
 

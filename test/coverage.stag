@@ -177,14 +177,14 @@ let%expect_test "streams and expert nodes under fuel" =
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let sum =
-    I.Stream.stateful
+    I.Signal.scan
       st
-      (fun (e : I.Stream.emitter[int]) ->
+      (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
            let loop (acc : int) =
              let x = yield_from (I.read wi) () in
              let nonrec acc = Int.add acc x in
-             yield_from (I.Stream.emit e acc) ();
+             yield_from (I.Signal.emit e acc) ();
              loop acc
            in
            loop 0)
@@ -267,13 +267,13 @@ let%expect_test "a stream recovers when its cycle is broken" =
          | false -> ws)
   in
   let s =
-    I.Stream.stateful
+    I.Signal.scan
       st
-      (fun (e : I.Stream.emitter[int]) ->
+      (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
            let loop (n : int) =
              let x = yield_from (I.read picked) () in
-             yield_from (I.Stream.emit e (Int.add x n)) ();
+             yield_from (I.Signal.emit e (Int.add x n)) ();
              loop (Int.add n 1)
            in
            loop 0)

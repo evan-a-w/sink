@@ -193,6 +193,14 @@ let force_stale (m : ptr[Node_meta.t]) =
     m.*.force_recompute <- true;
     mark_stale m
 
+(* Replaces [m]'s runner by [r], from its next run: the old one is disposed
+   of. Between stabilizations only, when [m] is not on the stack. *)
+let replace_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
+  let module R = (val runner_exn m : RUNNER) in
+  R.dispose &R.co;
+  m.*.runner <- Some r;
+  force_stale m
+
 let fresh_comp
     (st : ptr[State_data.t])
     (members : array[ptr[Node_meta.t]]) : ptr[Component.t] =

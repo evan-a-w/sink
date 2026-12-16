@@ -34,9 +34,11 @@ val bind_runner
   -> ('a -> Handle.t['b])
   -> (module Graph.RUNNER)
 
-(* A persistent operator, resumed each epoch until it emits. *)
-val stream_runner
+(* A persistent operator, resumed each epoch until it emits: its output is
+   put in the slot, then [Req.Emit] yielded. *)
+val scan_runner
   :  {F : Free with type t = (unit =[Graph.Req.t]=> never)['a]}
   -> ptr[Graph.Node_cell.t['b]]
+  -> ptr[option['b]]
   -> F.t
   -> (module Graph.RUNNER)

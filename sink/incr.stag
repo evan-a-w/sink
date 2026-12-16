@@ -224,7 +224,7 @@ module Observer = struct
 
   let value_exn (o : t['a]) : 'a = Value.get_exn (value o)
 
-  let with_value (o : t['a]) (f : 'a @ local -> 'b) : Value.t['b] =
+  let with_value (o : t['a]) (f : 'a @ local read_only -> 'b) : Value.t['b] =
     check_readable o;
     match o.node.cell.*.cache with
     | Node_value.Value v -> Value.Value (f v)
@@ -309,32 +309,13 @@ let read_result (n : t['a]) =
       in
       loop ()
 
-(* A dependency read without copying its value out: [with_value] lends it.
-   It reads the node's current value, which a tracked dependency keeps up to
-   date for the reading computation. *)
-module Borrow = struct
-  type t['a] = {node : .Sink.Incr.t['a]}
-
-  implicit module Copy ['a] : Copy with type t = t['a] = struct
-    type nonrec t = t['a]
-
-    let free (_ : t @ local) = ()
-    let copy (x : t) = x
-  end
-
-  let with_value (b : t['a]) (f : 'a @ local -> 'b) : 'b =
-    match b.node.cell.*.cache with
-    | Node_value.Value v -> f v
-    | Node_value.Error e -> raise e
-    | Node_value.Cycle -> raise Graph.Cycle_error
-    | Node_value.Unset ->
-      raise (Failure "Incr: read of a node not computed yet")
-end
-
-let read_local (n : t['a]) =
+(* Reads [n] and applies [f] to its value in place, before the body's next
+   suspension: the value is lent for the call only, and can't be mutated. *)
+let read_with (n : t['a]) (f : 'a @ local read_only -> 'b) =
+  let shared = Shared.make f in
   fun (_ : unit) =>
     yield_from (await n) ();
-    {Borrow.node = n}
+    Handle.with_value_exn n.cell (Shared.get shared)
 
 let checkpoint (_ : unit) = fun (_ : unit) => yield Req.Checkpoint
 
@@ -503,9 +484,12 @@ module Clock = struct
     map (map_with (Cutoff.equal {Int_ord}) (watch_now c) index) value
 end
 
-module Stream = struct
-  (* Where a stream operator writes its output. *)
-  type emitter['d] = {cell : ptr[Node_cell.t['d]]}
+(* Latest-value scans: a node whose value is the latest output of a
+   persistent operator. Not a delta stream: dependents see only the latest
+   output, and outputs emitted between two of their reads are lost. *)
+module Signal = struct
+  (* The operator's way to return an output to the node driving it. *)
+  type emitter['d] = {owner : ptr[Node_meta.t]; slot : ptr[option['d]]}
 
   implicit module Emitter_copy ['d] : Copy with type t = emitter['d] = struct
     type t = emitter['d]
@@ -514,29 +498,41 @@ module Stream = struct
     let copy (x : t) = x
   end
 
-  (* Ends the operator's current epoch, with [d] as its output. *)
+  (* Ends the operator's current epoch, with [d] as its output. Only from
+     the operator the emitter was given to. *)
   let emit (e : emitter['d]) (d : 'd) =
     fun (_ : unit) =>
-      let changed = Handle.set_cache e.cell (Node_value.Value d) in
-      yield Req.Emit_changed changed
+      let own =
+        match e.owner.*.st.*.current with
+        | Some m -> Int.equal m.*.id e.owner.*.id
+        | None -> false
+      in
+      (match own with
+       | true -> e.slot.* <- Some d
+       | false ->
+         raise
+           (Failure "Incr.Signal.emit: outside the operator it was given to"));
+      yield Req.Emit
 
-  (* A persistent operator: [make]'s coroutine runs for the node's whole life,
-     keeping its Handle.state in its frame. Each epoch resumes it (when something it
-     read in the last one changed) until it [emit]s; it is never restarted. An
-     exception ends it, leaving the node in error. *)
-  let stateful_with
+  (* A persistent operator: [make]'s coroutine runs for the node's whole
+     life, keeping its state in its frame. Each epoch resumes it (when
+     something it read in the last one changed) until it [emit]s; it is
+     never restarted. An exception ends it, leaving the node in error. *)
+  let scan_with
       {F : Free with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
       (make : emitter['d] -> F.t) : .Sink.Incr.t['d] =
     let cell = Handle.computed_cell st cutoff in
-    Handle.install cell (Runners.stream_runner {F} cell (make {cell = cell}))
+    let slot : ptr[option['d]] = Ptr.make None in
+    let e = {owner = Ptr.at cell (.meta); slot = slot} in
+    Handle.install cell (Runners.scan_runner {F} cell slot (make e))
 
-  let stateful
+  let scan
       {F : Free with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
       (make : emitter['d] -> F.t) : .Sink.Incr.t['d] =
-    stateful_with {F} st Cutoff.never make
+    scan_with {F} st Cutoff.never make
 end
 
 module Expert = struct
@@ -557,31 +553,69 @@ module Expert = struct
     node_with {C} st {(Node_options.default ()) with checkpoint = false} body
 
   module Dependency = struct
+    (* [owner]: the expert node it was added to (one at most). The edge
+       takes effect at the next stabilization; [index] is then its position
+       in the node's edges (else -1). Its value is only read by that node's
+       computation, which the edge keeps up to date. *)
+    module Link = struct
+      type t = {owner : option[ptr[Node_meta.t]]; index : int}
+    end
+
     type t['a] = {
-      id : int;
       node : .Sink.Incr.t['a];
-      on_change : option['a @ local -> unit];
+      on_change : option['a @ local read_only -> unit];
+      link : ptr[Link.t];
     }
 
-    let create (n : .Sink.Incr.t['a]) : t['a] =
-      {id = Graph.fresh_stamp (Handle.state n); node = n; on_change = None}
+    let make
+        (n : .Sink.Incr.t['a])
+        (on_change : option['a @ local read_only -> unit]) : t['a] = {
+      node = n;
+      on_change = on_change;
+      link = Ptr.make {Link.owner = None; index = -1};
+    }
+
+    let create (n : .Sink.Incr.t['a]) : t['a] = make n None
 
     (* [f] runs when the node depending on it recomputes after this
        dependency changed. *)
     let create_with_on_change
         (n : .Sink.Incr.t['a])
-        (f : 'a @ local -> unit) : t['a] =
-      {id = Graph.fresh_stamp (Handle.state n); node = n; on_change = Some f}
+        (f : 'a @ local read_only -> unit) : t['a] =
+      make n (Some f)
 
-    let value (d : t['a]) : 'a = Handle.cache_exn d.node.cell
+    let check (d : t['a]) =
+      let running =
+        match (d.link.*.owner, (Handle.state d.node).*.current) with
+        | Some o, Some m ->
+          (match Int.equal o.*.id m.*.id with
+           | true -> Int.ge d.link.*.index 0
+           | false -> false)
+        | _ -> false
+      in
+      match running with
+      | true -> ()
+      | false ->
+        raise
+          (Failure
+             "Incr.Expert.Dependency: read outside the computation of the node it is a dependency of")
 
-    let with_value (d : t['a]) (f : 'a @ local -> 'b) : 'b =
-      Borrow.with_value {Borrow.node = d.node} f
+    let value (d : t['a]) : 'a =
+      check d;
+      Handle.cache_exn d.node.cell
+
+    let with_value (d : t['a]) (f : 'a @ local read_only -> 'b) : 'b =
+      check d;
+      Handle.with_value_exn d.node.cell f
   end
 
   (* A dependency of an expert node, type-erased. *)
   module Edge = struct
-    type t = {id : int; meta : ptr[Node_meta.t]; changed : unit -> unit}
+    type t = {
+      meta : ptr[Node_meta.t];
+      changed : unit -> unit;
+      link : ptr[Dependency.Link.t];
+    }
   end
 
   module Node = struct
@@ -640,8 +674,14 @@ module Expert = struct
        way. *)
     let add_dependency (n : t['a]) (d : Dependency.t['b]) =
       let m = Handle.meta n.node in
+      (match d.link.*.owner with
+       | None -> d.link.*.owner <- Some m
+       | Some _ ->
+         raise
+           (Failure
+              "Incr.Expert.Node.add_dependency: already added to a node"));
       let edge = {
-        Edge.id = d.id;
+        Edge.link = d.link;
         meta = Handle.meta d.node;
         changed =
           fun _ ->
@@ -654,53 +694,67 @@ module Expert = struct
       } in
       Scheduler.enqueue
         m.*.st
-        (fun _ -> Array.push n.edges edge; Scheduler.force_stale m)
+        (fun _ ->
+           d.link.*.index <- Array.length n.edges;
+           Array.push n.edges edge;
+           Scheduler.force_stale m)
 
     let remove_dependency (n : t['a]) (d : Dependency.t['b]) =
       let m = Handle.meta n.node in
+      let mine =
+        match d.link.*.owner with
+        | Some o -> Int.equal o.*.id m.*.id
+        | None -> false
+      in
+      (match mine with
+       | true -> d.link.*.owner <- None
+       | false ->
+         raise
+           (Failure
+              "Incr.Expert.Node.remove_dependency: not a dependency of the node"));
       Scheduler.enqueue
         m.*.st
         (fun _ ->
-           let len = Array.length n.edges in
-           let shift j =
-             match Int.lt j (Int.sub len 1) with
-             | false -> ()
-             | true ->
-               n.edges.[j] <- n.edges.[Int.add j 1];
-               shift (Int.add j 1)
-           in
-           let loop i =
-             match Int.lt i len with
-             | false -> ()
-             | true ->
-               match Int.equal n.edges.[i].id d.id with
+           let i = d.link.*.index in
+           d.link.*.index <- -1;
+           (match Array.pop n.edges with
+            | Some e ->
+              (match Int.lt i (Array.length n.edges) with
                | true ->
-                 shift i;
-                 let _ = Array.pop n.edges in
-                 Scheduler.force_stale m
-               | false -> loop (Int.add i 1)
-           in
-           loop 0)
+                 n.edges.[i] <- e;
+                 e.link.*.index <- i
+               | false -> ())
+            | None -> ());
+           Scheduler.force_stale m)
 
     let set_cutoff (n : node['a]) (c : Cutoff.t['a]) = n.cell.*.cutoff <- c
+  end
 
-    (* Replaces how the node computes (eg. by a compiled specialization of
-       it), from its next stabilization. The node's handles, observers and
-       dependents are kept. *)
-    let swap_runner (n : node['a]) (r : (module RUNNER)) =
-      let m = Handle.meta n in
-      Scheduler.enqueue
-        m.*.st
-        (fun _ -> m.*.runner <- Some r; Scheduler.force_stale m)
+  (* A node whose body can be replaced (eg. by a compiled specialization of
+     it), keeping its handles, observers and dependents. *)
+  module Replaceable = struct
+    type t['a] = {node : .Sink.Incr.t['a]; checkpoint : bool}
 
-    (* A runner computing [n] by [body] (a node's own is replaced by
-       [swap_runner]), checkpointed if [adaptive]. *)
-    let body_runner
+    let create
         {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
-        (n : node['a])
-        (adaptive : bool)
-        (body : C.t) : (module RUNNER) =
-      Runners.value_runner {C} n.cell adaptive body
+        (st : State.t)
+        (options : Node_options.t['a])
+        (body : C.t) : t['a] = {
+      node = .Sink.Incr.node_with {C} st options body;
+      checkpoint = options.checkpoint;
+    }
+
+    let watch (r : t['a]) : .Sink.Incr.t['a] = r.node
+
+    (* From the next stabilization, the node runs [body]; the old body's
+       frame and checkpoints are freed. *)
+    let replace_body
+        {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+        (r : t['a])
+        (body : C.t) =
+      let m = Handle.meta r.node in
+      let runner = Runners.value_runner {C} r.node.cell r.checkpoint body in
+      Scheduler.enqueue m.*.st (fun _ -> Scheduler.replace_runner m runner)
   end
 end
 

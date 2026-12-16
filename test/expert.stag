@@ -12,19 +12,21 @@ let%expect_test "an expert node with manual dependencies" =
       (fun x -> U.log (Core.String.concat "" ["a is now "; Int.to_string x]))
   in
   let db = I.Expert.Dependency.create (I.Var.watch b) in
-  let total : ptr[int] = Ptr.make 0 in
+  (* The dependencies the node reads: those added to it. *)
+  let deps : array[I.Expert.Dependency.t[int]] = [||] in
   let n =
     I.Expert.Node.create
       st
       (fun _ ->
          U.log "compute";
-         total.* <-
-           Int.add
-             (I.Expert.Dependency.value da)
-             (I.Expert.Dependency.value db);
-         total.*)
+         Array.fold_left
+           (fun acc (d : I.Expert.Dependency.t[int]) ->
+              Int.add acc (I.Expert.Dependency.value d))
+           0
+           deps)
   in
   I.Expert.Node.add_dependency n da;
+  Array.push deps da;
   let o = I.Observer.create (I.Expert.Node.watch n) in
   I.State.stabilize st;
   [%expect {|
@@ -32,6 +34,7 @@ let%expect_test "an expert node with manual dependencies" =
     compute
     |}];
   I.Expert.Node.add_dependency n db;
+  Array.push deps db;
   I.State.stabilize st;
   U.print_obs "n" o;
   [%expect {|
@@ -47,46 +50,95 @@ let%expect_test "an expert node with manual dependencies" =
     n = 12
     |}];
   I.Expert.Node.remove_dependency n da;
+  deps.[0] <- db;
+  let _ = Array.pop deps in
   I.State.stabilize st;
   I.Var.set a 3;
   I.State.stabilize st;
   U.print_obs "n" o;
   [%expect {|
     compute
-    n = 12
+    n = 10
     |}];
   I.Expert.Node.make_stale n;
   I.State.stabilize st;
   [%expect {| compute |}]
 
-let%expect_test "swap_runner replaces a node's computation in place" =
+let print_attempt (what : string) (f : unit -> int) =
+  match f () with
+  | v -> print_endline (Core.String.concat "" [what; ": "; Int.to_string v])
+  | exception Failure e -> print_endline (Core.String.concat "" [what; ": "; e])
+
+(* A dependency's value is only read by the computation of the node it was
+   added to, once the edge is in effect (the next stabilization): elsewhere
+   nothing keeps it up to date. *)
+let%expect_test "expert dependencies are read only by their node's computation" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let da = I.Expert.Dependency.create (I.map wa (fun x -> Int.mul x 10)) in
+  let early = I.Expert.Dependency.create wa in
+  let n = I.Expert.Node.create st (fun _ -> I.Expert.Dependency.value da) in
+  let reads_early =
+    I.Expert.Node.create st (fun _ -> I.Expert.Dependency.value early)
+  in
+  I.Expert.Node.add_dependency n da;
+  let o = I.Observer.create (I.Expert.Node.watch n) in
+  let o_early = I.Observer.create (I.Expert.Node.watch reads_early) in
+  print_attempt "before stabilizing" (fun _ -> I.Expert.Dependency.value da);
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_obs "reads a dependency of another node" o_early;
+  print_attempt "after stabilizing" (fun _ -> I.Expert.Dependency.value da);
+  print_attempt
+    "with_value outside"
+    (fun _ -> I.Expert.Dependency.with_value da (fun (x : int) -> x));
+  print_attempt
+    "added to a second node"
+    (fun _ -> I.Expert.Node.add_dependency reads_early da; 0);
+  print_attempt
+    "removed from a node it isn't in"
+    (fun _ -> I.Expert.Node.remove_dependency reads_early early; 0);
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    before stabilizing: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
+    n = 10
+    reads a dependency of another node = Error: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
+    after stabilizing: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
+    with_value outside: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
+    added to a second node: Incr.Expert.Node.add_dependency: already added to a node
+    removed from a node it isn't in: Incr.Expert.Node.remove_dependency: not a dependency of the node
+    n = 20
+    |}]
+
+let%expect_test "replace_body replaces a node's computation in place" =
   let st = I.State.create () in
   let a = I.Var.create st 3 in
   let b = I.Var.create st 4 in
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
-  let n =
-    I.node
+  let r =
+    I.Expert.Replaceable.create
       st
+      (I.Node_options.default ())
       (fun (_ : unit) =>
          let x = yield_from (I.read wa) () in
          let y = yield_from (I.read wb) () in
          Int.add x y)
   in
-  let after = I.map n (fun x -> Int.add x 1000) in
+  let after = I.map (I.Expert.Replaceable.watch r) (fun x -> Int.add x 1000) in
   let o = I.Observer.create after in
   I.State.stabilize st;
   U.print_obs "after" o;
-  I.Expert.Node.swap_runner
-    n
-    (I.Expert.Node.body_runner
-       n
-       true
-       (fun (_ : unit) =>
-          U.log "new runner";
-          let x = yield_from (I.read wa) () in
-          let y = yield_from (I.read wb) () in
-          Int.mul x y));
+  I.Expert.Replaceable.replace_body
+    r
+    (fun (_ : unit) =>
+       U.log "new runner";
+       let x = yield_from (I.read wa) () in
+       let y = yield_from (I.read wb) () in
+       Int.mul x y);
   I.State.stabilize st;
   U.print_obs "after" o;
   I.Var.set a 5;
@@ -98,6 +150,51 @@ let%expect_test "swap_runner replaces a node's computation in place" =
     after = 1012
     new runner
     after = 1020
+    |}]
+
+(* The old body's checkpoints are freed with it: a change after the
+   replacement restarts the new body rather than restoring the old one's
+   frame. *)
+let%expect_test "replace_body drops the old body's checkpoints" =
+  let st = I.State.create_with (I.State.Config.create 1 4096 4) in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let r =
+    I.Expert.Replaceable.create
+      st
+      (I.Node_options.default ())
+      (fun (_ : unit) =>
+         U.log "old";
+         let x = yield_from (I.read wa) () in
+         let y = yield_from (I.read wb) () in
+         Int.add x y)
+  in
+  let o = I.Observer.create (I.Expert.Replaceable.watch r) in
+  I.State.stabilize st;
+  I.Var.set b 2;
+  I.State.stabilize st;
+  U.print_obs "old" o;
+  U.print_stats st;
+  I.Expert.Replaceable.replace_body
+    r
+    (fun (_ : unit) =>
+       U.log "new";
+       let x = yield_from (I.read wa) () in
+       let y = yield_from (I.read wb) () in
+       Int.mul x y);
+  I.Var.set b 3;
+  I.State.stabilize st;
+  U.print_obs "new" o;
+  U.print_stats st;
+  [%expect {|
+    old
+    old = 3
+    recomputes=2 restores=1 snapshots=1 cycles=0
+    new
+    new = 3
+    recomputes=3 restores=1 snapshots=2 cycles=0
     |}]
 
 let%expect_test "set_cutoff" =

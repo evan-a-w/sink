@@ -51,6 +51,17 @@ let set_cache (cell : ptr[Node_cell.t['a]]) (nv : Node_value.t['a]) : bool =
 
 (* The value of a node read by a computation: an error or cycle propagates to
    the reader, as an exception its runner stores. *)
+(* Lends a read node's value to [f]; an error or cycle is raised to the
+   reader. *)
+let with_value_exn
+    (cell : ptr[Node_cell.t['a]])
+    (f : 'a @ local read_only -> 'b) : 'b =
+  match cell.*.cache with
+  | Node_value.Value v -> f v
+  | Node_value.Error e -> raise e
+  | Node_value.Cycle -> raise Graph.Cycle_error
+  | Node_value.Unset -> raise (Failure "Incr: read of a node not computed yet")
+
 let cache_exn (cell : ptr[Node_cell.t['a]]) : 'a =
   match cell.*.cache with
   | Node_value.Value v -> v

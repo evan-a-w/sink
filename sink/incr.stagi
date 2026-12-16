@@ -3,8 +3,6 @@
 
 module Req = Graph.Req
 
-module type RUNNER = Graph.RUNNER
-
 type req = Req.t
 type t['a] = Handle.t['a]
 
@@ -86,7 +84,7 @@ module Observer : sig
   (* These raise while a stabilization is paused. *)
   val value : t['a] -> Value.t['a]
   val value_exn : t['a] -> 'a
-  val with_value : t['a] -> ('a @ local -> 'b) -> Value.t['b]
+  val with_value : t['a] -> ('a @ local read_only -> 'b) -> Value.t['b]
 
   (* Runs after each stabilization in which the value changed. *)
   val on_update_exn : t['a] -> (Value.t['a] -> unit) -> unit
@@ -96,15 +94,9 @@ end
 val read : t['a] -> (unit =[Req.t]=> 'a)[_ : Copy]
 val read_result : t['a] -> (unit =[Req.t]=> Value.t['a])[_ : Copy]
 
-module Borrow : sig
-  type t['a]
-
-  implicit module Copy ['a] : Copy with type t = t['a]
-
-  val with_value : t['a] -> ('a @ local -> 'b) -> 'b
-end
-
-val read_local : t['a] -> (unit =[Req.t]=> Borrow.t['a])[_ : Copy]
+(* Applies the function to the value in place, before the body's next
+   suspension: the value is lent for the call only, read-only. *)
+val read_with : t['a] -> ('a @ local read_only -> 'b) -> (unit =[Req.t]=> 'b)[_ : Copy]
 val checkpoint : unit -> (unit =[Req.t]=> unit)[_ : Copy]
 
 module Node_options : sig
@@ -157,22 +149,26 @@ module Clock : sig
   val step_function : t -> 'a -> list[int * 'a] -> Handle.t['a]
 end
 
-module Stream : sig
+(* Latest-value scans: a node whose value is the latest output of a
+   persistent operator. Not a delta stream: dependents see only the latest
+   output. *)
+module Signal : sig
   type emitter['a]
 
   implicit module Emitter_copy ['a] : Copy with type t = emitter['a]
 
-  (* Sets the node's value, and ends the operator's epoch. *)
+  (* Ends the operator's epoch, with this output. Raises outside the
+     operator the emitter was given to. *)
   val emit : emitter['a] -> 'a -> (unit =[Req.t]=> unit)[_ : Copy]
 
-  val stateful_with
+  val scan_with
     :  {F : Free with type t = (unit =[Req.t]=> never)['k]}
     -> State.t
     -> Cutoff.t['d]
     -> (emitter['d] -> F.t)
     -> Handle.t['d]
 
-  val stateful
+  val scan
     :  {F : Free with type t = (unit =[Req.t]=> never)['k]}
     -> State.t
     -> (emitter['d] -> F.t)
@@ -199,9 +195,11 @@ module Expert : sig
     type t['a]
 
     val create : Handle.t['a] -> t['a]
-    val create_with_on_change : Handle.t['a] -> ('a @ local -> unit) -> t['a]
+    val create_with_on_change : Handle.t['a] -> ('a @ local read_only -> unit) -> t['a]
+    (* Only from the computation of the node it was added to: raises
+       otherwise. *)
     val value : t['a] -> 'a
-    val with_value : t['a] -> ('a @ local -> 'b) -> 'b
+    val with_value : t['a] -> ('a @ local read_only -> 'b) -> 'b
   end
 
   module Node : sig
@@ -218,15 +216,29 @@ module Expert : sig
     val remove_dependency : t['a] -> Dependency.t['b] -> unit
     val set_cutoff : node['a] -> Cutoff.t['a] -> unit
 
-    (* Takes effect at the next stabilization. *)
-    val swap_runner : node['a] -> (module RUNNER) -> unit
+  end
 
-    val body_runner
+  (* A node whose body can be replaced, keeping its handles, observers and
+     dependents. *)
+  module Replaceable : sig
+    type t['a]
+
+    val create
       :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
-      -> node['a]
-      -> bool
+      -> State.t
+      -> Node_options.t['a]
       -> C.t
-      -> (module RUNNER)
+      -> t['a]
+
+    val watch : t['a] -> Handle.t['a]
+
+    (* From the next stabilization; the old body's frame and checkpoints are
+       freed. *)
+    val replace_body
+      :  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+      -> t['a]
+      -> C.t
+      -> unit
   end
 end
 

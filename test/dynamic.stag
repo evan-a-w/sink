@@ -136,7 +136,7 @@ let%expect_test "the same node read twice" =
   U.print_obs "sq" o;
   [%expect {| sq = 16 |}]
 
-let%expect_test "read_local borrows a dependency's value" =
+let%expect_test "read_with lends a dependency's value in place" =
   let st = I.State.create () in
   let names = I.Var.create st [|"a"; "bb"; "ccc"|] in
   let wn = I.Var.watch names in
@@ -144,14 +144,15 @@ let%expect_test "read_local borrows a dependency's value" =
     I.node
       st
       (fun (_ : unit) =>
-         let b = yield_from (I.read_local wn) () in
-         I.Borrow.with_value
-           b
-           (fun (a : array[string]) ->
-              Array.fold_left
-                (fun acc (s : string) -> Int.add acc (String.length s))
-                0
-                a))
+         yield_from
+           (I.read_with
+              wn
+              (fun (a : array[string]) ->
+                 Array.fold_left
+                   (fun acc (s : string) -> Int.add acc (String.length s))
+                   0
+                   a))
+           ())
   in
   let o = I.Observer.create total_length in
   I.State.stabilize st;
