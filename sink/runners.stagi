@@ -1,0 +1,35 @@
+(* Runners of the kinds of computed nodes. Each stores its node's value in
+   its cell, reporting whether it changed. *)
+
+(* A node whose body is a coroutine returning its value. It restarts from a
+   copy of the body, or (if [adaptive], or at the body's explicit
+   checkpoints) from a checkpoint. *)
+val value_runner
+  :  {C : Copy with type t = (unit =[Graph.Req.t]=> 'b)['a]}
+  -> ptr[Graph.Node_cell.t['b]]
+  -> bool
+  -> C.t
+  -> (module Graph.RUNNER)
+
+(* A node reading [count ()] dependencies ([dep i]) in order, then storing
+   [compute cycle], where [cycle] says whether one was a cycle. *)
+val static_runner
+  :  (unit -> int)
+  -> (int -> ptr[Graph.Node_meta.t])
+  -> (bool -> bool)
+  -> (module Graph.RUNNER)
+
+val lift_value : (unit -> 'a) -> Graph.Node_value.t['a]
+
+val bind_runner
+  :  ptr[Graph.Node_cell.t['b]]
+  -> Handle.t['a]
+  -> ('a -> Handle.t['b])
+  -> (module Graph.RUNNER)
+
+(* A persistent operator, resumed each epoch until it emits. *)
+val stream_runner
+  :  {F : Free with type t = (unit =[Graph.Req.t]=> never)['a]}
+  -> ptr[Graph.Node_cell.t['b]]
+  -> F.t
+  -> (module Graph.RUNNER)

@@ -2,54 +2,19 @@ module Node_meta = Graph.Node_meta
 module Node_cell = Graph.Node_cell
 module Node_value = Graph.Node_value
 module Req = Graph.Req
-module Run = Graph.Run
-module Start = Graph.Start
 module Answer = Graph.Answer
 module Status = Graph.Status
 module State_data = Graph.State_data
 module type RUNNER = Graph.RUNNER
-module Pending = Graph.Pending
 
-exception Cycle_error
 
 type req = Req.t
 
-(* A node: one word, pointing at its cell (metadata and typed cache in one
-   block). Handles alias: copying one (as a checkpoint copies a frame holding
-   it) gives the same node. *)
-type t['a] = { cell : ptr[Node_cell.t['a]] }
+(* A node: one word, pointing at its cell. *)
+type t['a] = Handle.t['a]
 
-implicit module Copy ['a] : Copy with type t = t['a] = struct
-  type nonrec t = t['a]
-
-  let free (_ : t @ local) = ()
-  let copy (x : t) = x
-end
-
-let meta (x : t['a]) : ptr[Node_meta.t] = Ptr.at x.cell (.meta)
-let id (x : t['a]) = (meta x).*.id
-let height (x : t['a]) = (meta x).*.height
-
-let size_behind (_ : ptr['a] @ local) : int =
-  Stag.Layout.size_of (type 'a : Stag.Type.t['a])
-
-(* Stores a node's new value, returning whether it changed: by its cutoff
-   between values, a cycle stays a cycle, and anything else changes. *)
-let set_cache (cell : ptr[Node_cell.t['a]]) (nv : Node_value.t['a]) : bool =
-  let changed =
-    match cell.*.cache with
-    | Node_value.Value old ->
-      (match nv with
-       | Node_value.Value nw -> Bool.not (cell.*.cutoff old nw)
-       | Node_value.Unset | Node_value.Error _ | Node_value.Cycle -> true)
-    | Node_value.Cycle ->
-      (match nv with
-       | Node_value.Cycle -> false
-       | Node_value.Unset | Node_value.Value _ | Node_value.Error _ -> true)
-    | Node_value.Unset | Node_value.Error _ -> true
-  in
-  cell.*.cache <- nv;
-  changed
+let id (x : t['a]) = (Handle.meta x).*.id
+let height (x : t['a]) = (Handle.meta x).*.height
 
 module Value = struct
   type t['a] =
@@ -68,17 +33,8 @@ module Value = struct
     match v with
     | Value x -> x
     | Error e -> raise e
-    | Cycle -> raise Cycle_error
+    | Cycle -> raise Graph.Cycle_error
 end
-
-(* The value of a node read by a computation: an error or cycle propagates to
-   the reader, as an exception its runner stores. *)
-let cache_exn (cell : ptr[Node_cell.t['a]]) : 'a =
-  match cell.*.cache with
-  | Node_value.Value v -> v
-  | Node_value.Error e -> raise e
-  | Node_value.Cycle -> raise Graph.Cycle_detected
-  | Node_value.Unset -> raise (Failure "Incr: read of a node not computed yet")
 
 module Cutoff = struct
   type t['a] = Graph.Cutoff.t['a]
@@ -162,20 +118,8 @@ module State = struct
   let stats (st : t) : Stats.t = st.*.stats
 end
 
-let state (x : t['a]) : State.t = (meta x).*.st
-
-let leaf_cell (st : State.t) (v : Node_value.t['a]) : Node_cell.t['a] =
-  { Node_cell.meta = Graph.new_meta st true; cache = v; cutoff = Cutoff.never }
-
-let computed_cell (st : State.t) (cutoff : Cutoff.t['a]) : ptr[Node_cell.t['a]] =
-  Ptr.make { Node_cell.meta = Graph.new_meta st false; cache = Node_value.Unset; cutoff = cutoff }
-
-let install (cell : ptr[Node_cell.t['a]]) (r : (module RUNNER)) : t['a] =
-  (Ptr.at cell (.meta)).*.runner <- Some r;
-  { cell = cell }
-
 let return (st : State.t) (x : 'a) : t['a] =
-  { cell = Ptr.make (leaf_cell st (Node_value.Value x)) }
+  { cell = Ptr.make (Handle.leaf_cell st (Node_value.Value x)) }
 
 module Var = struct
   module Cell = struct
@@ -195,7 +139,7 @@ module Var = struct
   end
 
   let create_with (st : State.t) (cutoff : Cutoff.t['a]) (x : 'a) : t['a] =
-    let node = leaf_cell st (Node_value.Value x) in
+    let node = Handle.leaf_cell st (Node_value.Value x) in
     { var = Ptr.make { Cell.node = { node with cutoff = cutoff }; latest = x } }
 
   let create (st : State.t) (x : 'a) : t['a] = create_with st Cutoff.never x
@@ -206,9 +150,9 @@ module Var = struct
   let set (v : t['a]) (x : 'a) =
     v.var.*.latest <- x;
     let node = watch v in
-    Scheduler.enqueue (state node) (fun _ ->
-      match set_cache node.cell (Node_value.Value x) with
-      | true -> Scheduler.leaf_changed (meta node)
+    Scheduler.enqueue (Handle.state node) (fun _ ->
+      match Handle.set_cache node.cell (Node_value.Value x) with
+      | true -> Scheduler.leaf_changed (Handle.meta node)
       | false -> ())
 end
 
@@ -223,7 +167,7 @@ module Observer = struct
     }
 
   let create (n : .Sink.Incr.t['a]) : t['a] =
-    Scheduler.add_observer (meta n);
+    Scheduler.add_observer (Handle.meta n);
     { node = n; data = Ptr.make { Data.active = true } }
 
   let check_active (o : t['a]) =
@@ -253,7 +197,7 @@ module Observer = struct
      (the first after it was computed included). *)
   let on_update_exn (o : t['a]) (f : Value.t['a] -> unit) =
     check_active o;
-    let m = meta o.node in
+    let m = Handle.meta o.node in
     let last = Ptr.make (-1) in
     Array.push m.*.st.*.after_stabilize (fun _ ->
       match o.data.*.active with
@@ -273,26 +217,26 @@ module Observer = struct
     | false -> ()
     | true ->
       o.data.*.active <- false;
-      Scheduler.remove_observer (meta o.node)
+      Scheduler.remove_observer (Handle.meta o.node)
 end
 
 (* Reading primitives, run with [yield_from]. A read of a node already up to
    date returns at once, without suspending the body. *)
 let read (n : t['a]) = fun (_ : unit) =>
-  match Scheduler.try_read_now (meta n) with
-  | true -> cache_exn n.cell
+  match Scheduler.try_read_now (Handle.meta n) with
+  | true -> Handle.cache_exn n.cell
   | false ->
-    yield Req.Need (meta n);
-    (match Scheduler.take_answer (state n) with
-     | Answer.Cycle -> raise Graph.Cycle_detected
-     | Answer.Ready -> cache_exn n.cell)
+    yield Req.Need (Handle.meta n);
+    (match Scheduler.take_answer (Handle.state n) with
+     | Answer.Cycle -> raise Graph.Cycle_error
+     | Answer.Ready -> Handle.cache_exn n.cell)
 
 let read_result (n : t['a]) = fun (_ : unit) =>
-  match Scheduler.try_read_now (meta n) with
+  match Scheduler.try_read_now (Handle.meta n) with
   | true -> Value.of_node_value n.cell.*.cache
   | false ->
-    yield Req.Need (meta n);
-    (match Scheduler.take_answer (state n) with
+    yield Req.Need (Handle.meta n);
+    (match Scheduler.take_answer (Handle.state n) with
      | Answer.Cycle -> Value.Cycle
      | Answer.Ready -> Value.of_node_value n.cell.*.cache)
 
@@ -313,126 +257,22 @@ module Borrow = struct
     match b.node.cell.*.cache with
     | Node_value.Value v -> f v
     | Node_value.Error e -> raise e
-    | Node_value.Cycle -> raise Graph.Cycle_detected
+    | Node_value.Cycle -> raise Graph.Cycle_error
     | Node_value.Unset ->
       raise (Failure "Incr: read of a node not computed yet")
 end
 
 let read_local (n : t['a]) = fun (_ : unit) =>
   let b = { Borrow.node = n } in
-  match Scheduler.try_read_now (meta n) with
+  match Scheduler.try_read_now (Handle.meta n) with
   | true -> b
   | false ->
-    yield Req.Need (meta n);
-    (match Scheduler.take_answer (state n) with
-     | Answer.Cycle -> raise Graph.Cycle_detected
+    yield Req.Need (Handle.meta n);
+    (match Scheduler.take_answer (Handle.state n) with
+     | Answer.Cycle -> raise Graph.Cycle_error
      | Answer.Ready -> b)
 
 let checkpoint (_ : unit) = fun (_ : unit) => yield Req.Checkpoint
-
-module Snap = struct
-  type t['k] =
-    { index : int
-    ; pending : option[ptr[Node_meta.t]]
-    ; frame : box['k]
-    }
-end
-
-(* The runner of a node whose body is a coroutine returning its value: each
-   recomputation restarts the body from a copy of its initial frame, or from
-   a checkpoint. *)
-let value_runner
-  {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
-  (cell : ptr[Node_cell.t['a]])
-  (adaptive : bool)
-  (body : C.t)
-  : (module RUNNER)
-  =
-  (module struct
-    type k = C.t
-
-    let mut co = C.copy body
-    let frame_bytes = size_behind (&co)
-    let nonrec adaptive = adaptive
-    let snaps : array[Snap.t[C.t]] = [| |]
-
-    let drop_from (n : int) =
-      let loop _ =
-        match Int.gt (Array.length snaps) n with
-        | false -> ()
-        | true ->
-          (match Array.pop snaps with
-           | Some s -> C.free s.frame.*
-           | None -> ());
-          loop ()
-      in
-      loop ()
-
-    let latest_at_most (k : int) : int =
-      let loop i =
-        match Int.lt i 0 with
-        | true -> -1
-        | false ->
-          (match Int.le snaps.[i].index k with
-           | true -> i
-           | false -> loop (Int.sub i 1))
-      in
-      loop (Int.sub (Array.length snaps) 1)
-
-    let start (p : ptr[C.t] @ local) (k : int) : Start.t =
-      match latest_at_most k with
-      | -1 ->
-        drop_from 0;
-        C.free p.*;
-        p.* <- C.copy body;
-        Start.Fresh
-      | i ->
-        drop_from (Int.add i 1);
-        let s = snaps.[i] in
-        C.free p.*;
-        p.* <- C.copy s.frame.*;
-        Start.Restored (s.index, s.pending)
-
-    let step (p : ptr[C.t] @ local) : Run.t =
-      match resume p () with
-      | Yield (Req.Need m) -> Run.Need m
-      | Yield Req.Checkpoint -> Run.Checkpoint
-      | Yield (Req.Emit_changed _) ->
-        Run.Done
-          (set_cache cell
-             (Node_value.Error (Failure "Incr: emit outside a stream node")))
-      | Return v -> Run.Done (set_cache cell (Node_value.Value v))
-      | exception Graph.Cycle_detected -> Run.Done (set_cache cell Node_value.Cycle)
-      | exception e -> Run.Done (set_cache cell (Node_value.Error e))
-
-    let snapshot
-      (p : ptr[C.t] @ local)
-      (index : int)
-      (pending : option[ptr[Node_meta.t]])
-      (max : int)
-      =
-      match Int.le max 0 with
-      | true -> ()
-      | false ->
-        (match Int.ge (Array.length snaps) max with
-         | true ->
-           C.free snaps.[0].frame.*;
-           let n = Array.length snaps in
-           let loop i =
-             match Int.lt i (Int.sub n 1) with
-             | true ->
-               snaps.[i] <- snaps.[Int.add i 1];
-               loop (Int.add i 1)
-             | false -> ()
-           in
-           loop 0;
-           let _ = Array.pop snaps in
-           ()
-         | false -> ());
-        Array.push snaps { Snap.index = index; pending = pending; frame = Box.make (C.copy p.*) }
-
-    let checkpoint_count (_ : unit) = Array.length snaps
-  end : RUNNER)
 
 module Node_options = struct
   type t['a] =
@@ -450,8 +290,8 @@ let node_with
   (body : C.t)
   : t['a]
   =
-  let cell = computed_cell st options.cutoff in
-  install cell (value_runner {C} cell options.checkpoint body)
+  let cell = Handle.computed_cell st options.cutoff in
+  Handle.install cell (Runners.value_runner {C} cell options.checkpoint body)
 
 (* The caller promises [body] is deterministic given what it reads, so it may
    be replayed from checkpoints. *)
@@ -460,91 +300,36 @@ let node {C : Copy with type t = (unit =[Req.t]=> 'a)['k]} (st : State.t) (body 
   =
   node_with {C} st (Node_options.default ()) body
 
-(* The state of a runner with a fixed sequence of dependencies: how many it
-   has asked for, and whether one was found to be a cycle. *)
-module Static = struct
-  type t =
-    { stage : int
-    ; cycle : bool
-    }
-
-  let initial : t = { stage = 0; cycle = false }
-
-  (* After asking for a dependency, notes the scheduler's answer. *)
-  let note (p : ptr[t] @ local) (st : State.t) =
-    match Scheduler.take_answer st with
-    | Answer.Cycle -> p.*.cycle <- true
-    | Answer.Ready -> ()
-end
-
-let static_runner
-  (count : unit -> int)
-  (dep : int -> ptr[Node_meta.t])
-  (compute : bool -> bool)
-  : (module RUNNER)
-  =
-  (module struct
-    type k = Static.t
-
-    let mut co = Static.initial
-    let frame_bytes = 0
-    let adaptive = false
-
-    let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
-      p.* <- Static.initial;
-      Start.Fresh
-
-    let step (p : ptr[Static.t] @ local) : Run.t =
-      let stage = p.*.stage in
-      (match Int.gt stage 0 with
-       | true -> Static.note p (dep (Int.sub stage 1)).*.st
-       | false -> ());
-      match Int.lt stage (count ()) with
-      | true ->
-        p.*.stage <- Int.add stage 1;
-        Run.Need (dep stage)
-      | false -> Run.Done (compute p.*.cycle)
-
-    let snapshot (_ : ptr[Static.t] @ local) (_ : int) (_ : option[ptr[Node_meta.t]]) (_ : int) = ()
-    let checkpoint_count (_ : unit) = 0
-  end : RUNNER)
-
-let lift_value (f : unit -> 'b) : Node_value.t['b] =
-  match f () with
-  | v -> Node_value.Value v
-  | exception Graph.Cycle_detected -> Node_value.Cycle
-  | exception e -> Node_value.Error e
-
 let map_with (cutoff : Cutoff.t['b]) (a : t['a]) (f : 'a -> 'b) : t['b] =
-  let cell = computed_cell (state a) cutoff in
-  install cell
-    (static_runner (fun _ -> 1) (fun _ -> meta a) (fun cycle ->
-       set_cache cell
+  let cell = Handle.computed_cell (Handle.state a) cutoff in
+  Handle.install cell
+    (Runners.static_runner (fun _ -> 1) (fun _ -> Handle.meta a) (fun cycle ->
+       Handle.set_cache cell
          (match cycle with
           | true -> Node_value.Cycle
-          | false -> lift_value (fun _ -> f (cache_exn a.cell)))))
+          | false -> Runners.lift_value (fun _ -> f (Handle.cache_exn a.cell)))))
 
 let map (a : t['a]) (f : 'a -> 'b) : t['b] = map_with Cutoff.never a f
 
 let map2_with (cutoff : Cutoff.t['c]) (a : t['a]) (b : t['b]) (f : 'a -> 'b -> 'c)
   : t['c]
   =
-  let cell = computed_cell (state a) cutoff in
-  install cell
-    (static_runner
+  let cell = Handle.computed_cell (Handle.state a) cutoff in
+  Handle.install cell
+    (Runners.static_runner
        (fun _ -> 2)
        (fun (i : int) ->
          match i with
-         | 0 -> meta a
-         | _ -> meta b)
+         | 0 -> Handle.meta a
+         | _ -> Handle.meta b)
        (fun cycle ->
-       set_cache cell
+       Handle.set_cache cell
          (match cycle with
           | true -> Node_value.Cycle
           | false ->
-            lift_value (fun _ ->
-              let x = cache_exn a.cell in
-              let y = cache_exn b.cell in
+            Runners.lift_value (fun _ ->
+              let x = Handle.cache_exn a.cell in
+              let y = Handle.cache_exn b.cell in
               f x y))))
 
 let map2 (a : t['a]) (b : t['b]) (f : 'a -> 'b -> 'c) : t['c] =
@@ -555,66 +340,8 @@ let both (a : t['a]) (b : t['b]) : t['a * 'b] = map2 a b (fun x y -> (x, y))
 (* [f]'s result is read as a dynamic dependency, so the nodes of the result
    of an earlier [f] are no longer needed once it changes. *)
 let bind (a : t['a]) (f : 'a -> t['b]) : t['b] =
-  let cell = computed_cell (state a) Cutoff.never in
-  let mut rhs : option[t['b]] = None in
-  install cell
-    (module struct
-      type k = Static.t
-
-      let mut co = Static.initial
-      let frame_bytes = 0
-      let adaptive = false
-
-      (* Unless its left-hand side changed, the right-hand side is kept, and
-         only re-read. *)
-      let start (p : ptr[Static.t] @ local) (k : int) : Start.t =
-        match rhs with
-        | Some r ->
-          (match Int.ge k 1 with
-           | true ->
-             p.* <- { Static.stage = 2; cycle = false };
-             Start.Restored (1, Some (meta r))
-           | false ->
-             p.* <- Static.initial;
-             Start.Fresh)
-        | None ->
-          p.* <- Static.initial;
-          Start.Fresh
-
-      let step (p : ptr[Static.t] @ local) : Run.t =
-        match p.*.stage with
-        | 0 ->
-          p.*.stage <- 1;
-          Run.Need (meta a)
-        | 1 ->
-          Static.note p (state a);
-          (match p.*.cycle with
-           | true -> Run.Done (set_cache cell Node_value.Cycle)
-           | false ->
-             (match cell_rhs (fun _ -> f (cache_exn a.cell)) with
-              | Ok r ->
-                rhs <- Some r;
-                p.*.stage <- 2;
-                Run.Need (meta r)
-              | Error v -> Run.Done (set_cache cell v)))
-        | _ ->
-          (match rhs with
-           | None -> Run.Done (set_cache cell (Node_value.Error (Failure "Incr.bind")))
-           | Some r ->
-             Static.note p (state a);
-             (match p.*.cycle with
-              | true -> Run.Done (set_cache cell Node_value.Cycle)
-              | false -> Run.Done (set_cache cell r.cell.*.cache)))
-
-      let snapshot (_ : ptr[Static.t] @ local) (_ : int) (_ : option[ptr[Node_meta.t]]) (_ : int) = ()
-      let checkpoint_count (_ : unit) = 0
-    end : RUNNER)
-
-let cell_rhs (f : unit -> 'r) : result['r, Node_value.t['b]] =
-  match f () with
-  | r -> Ok r
-  | exception Graph.Cycle_detected -> Error Node_value.Cycle
-  | exception e -> Error (Node_value.Error e)
+  let cell = Handle.computed_cell (Handle.state a) Cutoff.never in
+  Handle.install cell (Runners.bind_runner cell a f)
 
 module Scope = struct
   type t =
@@ -703,11 +430,11 @@ module Stream = struct
 
   (* Ends the operator's current epoch, with [d] as its output. *)
   let emit (e : emitter['d]) (d : 'd) = fun (_ : unit) =>
-    let changed = set_cache e.cell (Node_value.Value d) in
+    let changed = Handle.set_cache e.cell (Node_value.Value d) in
     yield Req.Emit_changed changed
 
   (* A persistent operator: [make]'s coroutine runs for the node's whole life,
-     keeping its state in its frame. Each epoch resumes it (when something it
+     keeping its Handle.state in its frame. Each epoch resumes it (when something it
      read in the last one changed) until it [emit]s; it is never restarted. An
      exception ends it, leaving the node in error. *)
   let stateful_with
@@ -717,38 +444,8 @@ module Stream = struct
     (make : emitter['d] -> F.t)
     : .Sink.Incr.t['d]
     =
-    let cell = computed_cell st cutoff in
-    install
-      cell
-      (module struct
-        type k = F.t
-
-        let mut co = make { cell = cell }
-        let frame_bytes = size_behind (&co)
-        let adaptive = false
-        let mut ended = false
-        let start (_ : ptr[k] @ local) (_ : int) : Start.t = Start.Fresh
-
-        let ended_with (v : Node_value.t['d]) : Run.t =
-          ended <- true;
-          Run.Done (set_cache cell v)
-
-        (* Once ended, the operator keeps its last output (its error). *)
-        let step (p : ptr[k] @ local) : Run.t =
-          match ended with
-          | true -> Run.Done false
-          | false ->
-            (match resume p () with
-             | Yield (Req.Need m) -> Run.Need m
-             | Yield Req.Checkpoint -> Run.Checkpoint
-             | Yield (Req.Emit_changed changed) -> Run.Done changed
-             | Return v -> absurd v
-             | exception Graph.Cycle_detected -> ended_with Node_value.Cycle
-             | exception e -> ended_with (Node_value.Error e))
-
-        let snapshot (_ : ptr[k] @ local) (_ : int) (_ : Pending.t) (_ : int) = ()
-        let checkpoint_count (_ : unit) = 0
-      end : RUNNER)
+    let cell = Handle.computed_cell st cutoff in
+    Handle.install cell (Runners.stream_runner {F} cell (make { cell = cell }))
 
   let stateful
     {F : Free with type t = (unit =[Req.t]=> never)['k]}
@@ -785,14 +482,14 @@ module Expert = struct
       }
 
     let create (n : .Sink.Incr.t['a]) : t['a] =
-      { id = Graph.fresh_stamp (state n); node = n; on_change = None }
+      { id = Graph.fresh_stamp (Handle.state n); node = n; on_change = None }
 
     (* [f] runs when the node depending on it recomputes after this
        dependency changed. *)
     let create_with_on_change (n : .Sink.Incr.t['a]) (f : 'a @ local -> unit) : t['a] =
-      { id = Graph.fresh_stamp (state n); node = n; on_change = Some f }
+      { id = Graph.fresh_stamp (Handle.state n); node = n; on_change = Some f }
 
-    let value (d : t['a]) : 'a = cache_exn d.node.cell
+    let value (d : t['a]) : 'a = Handle.cache_exn d.node.cell
     let with_value (d : t['a]) (f : 'a @ local -> 'b) : 'b = Borrow.with_value { Borrow.node = d.node } f
   end
 
@@ -818,7 +515,7 @@ module Expert = struct
     (* A node computing [f ()] from the dependencies added to it, which [f]
        reads with [Dependency.value]. *)
     let create_with (st : State.t) (cutoff : Cutoff.t['a]) (f : unit -> 'a) : t['a] =
-      let cell = computed_cell st cutoff in
+      let cell = Handle.computed_cell st cutoff in
       let edges : array[Edge.t] = [| |] in
       let m = Ptr.at cell (.meta) in
       let compute (cycle : bool) =
@@ -829,16 +526,16 @@ module Expert = struct
             | true -> e.changed ()
             | false -> ())
           (Array.copy edges);
-        set_cache
+        Handle.set_cache
           cell
           (match cycle with
            | true -> Node_value.Cycle
-           | false -> lift_value f)
+           | false -> Runners.lift_value f)
       in
       let node =
-        install
+        Handle.install
           cell
-          (static_runner
+          (Runners.static_runner
              (fun _ -> Array.length edges)
              (fun (i : int) -> edges.[i].meta)
              compute)
@@ -849,14 +546,14 @@ module Expert = struct
 
     (* Recomputes the node at the next stabilization. *)
     let make_stale (n : t['a]) =
-      let m = meta n.node in
+      let m = Handle.meta n.node in
       Scheduler.enqueue m.*.st (fun _ -> Scheduler.force_stale m)
 
     let add_dependency (n : t['a]) (d : Dependency.t['b]) =
       Array.push
         n.edges
         { Edge.id = d.id
-        ; meta = meta d.node
+        ; meta = Handle.meta d.node
         ; changed =
             (fun _ ->
               match d.on_change with
@@ -896,7 +593,7 @@ module Expert = struct
        it), from its next stabilization. The node's handles, observers and
        dependents are kept. *)
     let swap_runner (n : node['a]) (r : (module RUNNER)) =
-      let m = meta n in
+      let m = Handle.meta n in
       Scheduler.enqueue m.*.st (fun _ ->
         m.*.runner <- Some r;
         Scheduler.force_stale m)
@@ -910,6 +607,6 @@ module Expert = struct
       (body : C.t)
       : (module RUNNER)
       =
-      value_runner {C} n.cell adaptive body
+      Runners.value_runner {C} n.cell adaptive body
   end
 end

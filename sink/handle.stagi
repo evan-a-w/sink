@@ -1,0 +1,16 @@
+type t['a] = { cell : ptr[Graph.Node_cell.t['a]] }
+
+implicit module Copy ['a] : Copy with type t = t['a]
+
+val meta : t['a] -> ptr[Graph.Node_meta.t]
+val state : t['a] -> ptr[Graph.State_data.t]
+val size_behind : ptr['a] @ local -> int
+
+(* Stores a node's new value, returning whether it changed. *)
+val set_cache : ptr[Graph.Node_cell.t['a]] -> Graph.Node_value.t['a] -> bool
+
+(* A read node's value; an error or cycle is raised to the reader. *)
+val cache_exn : ptr[Graph.Node_cell.t['a]] -> 'a
+val leaf_cell : ptr[Graph.State_data.t] -> Graph.Node_value.t['a] -> Graph.Node_cell.t['a]
+val computed_cell : ptr[Graph.State_data.t] -> Graph.Cutoff.t['a] -> ptr[Graph.Node_cell.t['a]]
+val install : ptr[Graph.Node_cell.t['a]] -> (module Graph.RUNNER) -> t['a]

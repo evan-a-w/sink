@@ -1,0 +1,74 @@
+module I = Sink.Incr
+module U = Util
+
+let%expect_test "with_value, cutoffs, stabilization numbers" =
+  let st = I.State.create () in
+  let a = I.Var.create st [| 1; 2; 3 |] in
+  let o = I.Observer.create (I.Var.watch a) in
+  I.State.stabilize st;
+  print_endline (U.show_value Int.to_string (I.Observer.with_value o (fun (x : array[int]) -> Array.length x)));
+  print_int (I.State.stabilization_num st);
+  [%expect {|
+    3
+    1
+    |}];
+  let b = I.Var.create st 1 in
+  let always = I.map_with I.Cutoff.always (I.Var.watch b) (fun x -> x) in
+  let by_tens = I.map_with (I.Cutoff.of_equal (fun x y -> Int.equal (Int.div x 10) (Int.div y 10))) (I.Var.watch b) (fun x -> x) in
+  let after_always = I.map always (fun x -> U.log "after always"; x) in
+  let after_tens = I.map by_tens (fun x -> U.log "after tens"; x) in
+  let o1 = I.Observer.create after_always in
+  let o2 = I.Observer.create after_tens in
+  I.State.stabilize st;
+  I.Var.set b 5;
+  I.State.stabilize st;
+  I.Var.set b 15;
+  I.State.stabilize st;
+  U.print_obs "after_always" o1;
+  U.print_obs "after_tens" o2;
+  print_int (I.State.stabilization_num st);
+  [%expect {|
+    after always
+    after tens
+    after tens
+    after_always = 1
+    after_tens = 15
+    4
+    |}]
+
+let%expect_test "value_exn of a cycle" =
+  let st = I.State.create () in
+  let sheet : array[I.t[int]] = [| |] in
+  let n = I.node st (fun (_ : unit) => yield_from (I.read sheet.[0]) ()) in
+  Array.push sheet n;
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  (match I.Observer.value_exn o with
+   | _ -> ()
+   | exception Sink.Graph.Cycle_error -> U.log "Cycle_error");
+  [%expect {| Cycle_error |}]
+
+let%expect_test "an expert node opting in to checkpoints" =
+  let st = I.State.create_with (I.State.Config.create 1 4096 8) in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 2 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let n =
+    I.Expert.node_with st { (I.Node_options.default ()) with checkpoint = true } (fun (_ : unit) =>
+      U.log "start";
+      let x = yield_from (I.read wa) () in
+      let y = yield_from (I.read wb) () in
+      Int.add x y)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  I.Var.set b 3;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    start
+    n = 4
+    recomputes=2 restores=1 snapshots=1 cycles=0
+    |}]

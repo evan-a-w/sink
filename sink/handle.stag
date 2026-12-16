@@ -1,0 +1,61 @@
+module Node_meta = Graph.Node_meta
+module Node_cell = Graph.Node_cell
+module Node_value = Graph.Node_value
+module type RUNNER = Graph.RUNNER
+
+(* A node: one word, pointing at its cell (metadata and typed cache in one
+   block). Handles alias: copying one (as a checkpoint copies a frame holding
+   it) gives the same node. *)
+type t['a] = { cell : ptr[Node_cell.t['a]] }
+
+implicit module Copy ['a] : Copy with type t = t['a] = struct
+  type nonrec t = t['a]
+
+  let free (_ : t @ local) = ()
+  let copy (x : t) = x
+end
+
+let meta (x : t['a]) : ptr[Node_meta.t] = Ptr.at x.cell (.meta)
+
+let size_behind (_ : ptr['a] @ local) : int =
+  Stag.Layout.size_of (type 'a : Stag.Type.t['a])
+
+(* Stores a node's new value, returning whether it changed: by its cutoff
+   between values, a cycle stays a cycle, and anything else changes. *)
+let set_cache (cell : ptr[Node_cell.t['a]]) (nv : Node_value.t['a]) : bool =
+  let changed =
+    match cell.*.cache with
+    | Node_value.Value old ->
+      (match nv with
+       | Node_value.Value nw -> Bool.not (cell.*.cutoff old nw)
+       | Node_value.Unset | Node_value.Error _ | Node_value.Cycle -> true)
+    | Node_value.Cycle ->
+      (match nv with
+       | Node_value.Cycle -> false
+       | Node_value.Unset | Node_value.Value _ | Node_value.Error _ -> true)
+    | Node_value.Unset | Node_value.Error _ -> true
+  in
+  cell.*.cache <- nv;
+  changed
+
+(* The value of a node read by a computation: an error or cycle propagates to
+   the reader, as an exception its runner stores. *)
+let cache_exn (cell : ptr[Node_cell.t['a]]) : 'a =
+  match cell.*.cache with
+  | Node_value.Value v -> v
+  | Node_value.Error e -> raise e
+  | Node_value.Cycle -> raise Graph.Cycle_error
+  | Node_value.Unset -> raise (Failure "Incr: read of a node not computed yet")
+
+let state (x : t['a]) : ptr[Graph.State_data.t] = (meta x).*.st
+
+let leaf_cell (st : ptr[Graph.State_data.t]) (v : Node_value.t['a]) : Node_cell.t['a] =
+  { Node_cell.meta = Graph.new_meta st true; cache = v; cutoff = (fun _ _ -> false) }
+
+let computed_cell (st : ptr[Graph.State_data.t]) (cutoff : Graph.Cutoff.t['a]) : ptr[Node_cell.t['a]] =
+  Ptr.make { Node_cell.meta = Graph.new_meta st false; cache = Node_value.Unset; cutoff = cutoff }
+
+let install (cell : ptr[Node_cell.t['a]]) (r : (module RUNNER)) : t['a] =
+  (Ptr.at cell (.meta)).*.runner <- Some r;
+  { cell = cell }
+

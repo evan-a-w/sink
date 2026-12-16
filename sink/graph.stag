@@ -2,7 +2,7 @@
    Types are mutually recursive: a node's metadata holds its runner, whose
    steps name the metadata of the nodes it needs. *)
 
-exception Cycle_detected
+exception Cycle_error
 
 module Node_value = struct
   type t['a] =
@@ -67,7 +67,6 @@ module type RUNNER = sig
   val start : ptr[k] @ local -> int -> Start.t
   val step : ptr[k] @ local -> Run.t
   val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> unit
-  val checkpoint_count : unit -> int
 end
 
 module Node_state = struct
