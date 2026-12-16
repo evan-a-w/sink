@@ -1,0 +1,30 @@
+module I = Sink.Incr
+
+let show_value (show_a : 'a -> string) (v : I.Value.t['a]) : string =
+  match v with
+  | I.Value.Value x -> show_a x
+  | I.Value.Error e ->
+    (match e with
+     | Failure s -> Core.String.concat "" [ "Error: "; s ]
+     | _ -> "Error")
+  | I.Value.Cycle -> "Cycle"
+
+let print_obs (name : string) (o : I.Observer.t[int]) =
+  print_endline (Core.String.concat "" [ name; " = "; show_value Int.to_string (I.Observer.value o) ])
+
+let print_stats (st : I.State.t) =
+  let s = I.State.stats st in
+  print_endline
+    (String.concat
+       ""
+       [ "recomputes="
+       ; Int.to_string (I.State.Stats.recomputes s)
+       ; " restores="
+       ; Int.to_string (I.State.Stats.restores s)
+       ; " snapshots="
+       ; Int.to_string (I.State.Stats.snapshots s)
+       ; " cycles="
+       ; Int.to_string (I.State.Stats.cycles s)
+       ])
+
+let log (s : string) = print_endline s

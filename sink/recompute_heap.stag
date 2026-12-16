@@ -1,0 +1,104 @@
+(* A binary min-heap of nodes by height, each node knowing its index in it
+   ([heap_index], -1 when absent), so that it can be removed or moved when its
+   height changes. *)
+
+module Node_meta = Graph.Node_meta
+
+let height (m : ptr[Node_meta.t]) = m.*.height
+
+let swap (h : array[ptr[Node_meta.t]]) (i : int) (j : int) =
+  let a = h.[i] in
+  let b = h.[j] in
+  h.[i] <- b;
+  h.[j] <- a;
+  b.*.heap_index <- i;
+  a.*.heap_index <- j
+
+let sift_up (h : array[ptr[Node_meta.t]]) (i : int) =
+  let loop i =
+    match Int.gt i 0 with
+    | false -> ()
+    | true ->
+      let parent = Int.div (Int.sub i 1) 2 in
+      (match Int.lt (height h.[i]) (height h.[parent]) with
+       | true ->
+         swap h i parent;
+         loop parent
+       | false -> ())
+  in
+  loop i
+
+let sift_down (h : array[ptr[Node_meta.t]]) (i : int) =
+  let n = Array.length h in
+  let loop i =
+    let l = Int.add (Int.mul i 2) 1 in
+    let r = Int.add l 1 in
+    let smallest =
+      match Int.lt l n with
+      | true ->
+        (match Int.lt (height h.[l]) (height h.[i]) with
+         | true -> l
+         | false -> i)
+      | false -> i
+    in
+    let nonrec smallest =
+      match Int.lt r n with
+      | true ->
+        (match Int.lt (height h.[r]) (height h.[smallest]) with
+         | true -> r
+         | false -> smallest)
+      | false -> smallest
+    in
+    match Int.equal smallest i with
+    | true -> ()
+    | false ->
+      swap h i smallest;
+      loop smallest
+  in
+  loop i
+
+let mem (m : ptr[Node_meta.t]) = Int.ge m.*.heap_index 0
+
+let add (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =
+  match mem m with
+  | true -> ()
+  | false ->
+    let i = Array.length h in
+    Array.push h m;
+    m.*.heap_index <- i;
+    sift_up h i
+
+let remove (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =
+  match mem m with
+  | false -> ()
+  | true ->
+    let i = m.*.heap_index in
+    let last = Int.sub (Array.length h) 1 in
+    (match Int.equal i last with
+     | true -> ()
+     | false -> swap h i last);
+    let _ = Array.pop h in
+    m.*.heap_index <- -1;
+    (match Int.lt i last with
+     | true ->
+       let moved = h.[i] in
+       sift_up h i;
+       sift_down h moved.*.heap_index
+     | false -> ())
+
+(* Restores the order after [m]'s height changed. *)
+let update (h : array[ptr[Node_meta.t]]) (m : ptr[Node_meta.t]) =
+  match mem m with
+  | false -> ()
+  | true ->
+    let i = m.*.heap_index in
+    sift_up h i;
+    sift_down h m.*.heap_index
+
+let pop_min (h : array[ptr[Node_meta.t]]) : option[ptr[Node_meta.t]] =
+  match Int.equal (Array.length h) 0 with
+  | true -> None
+  | false ->
+    let m = h.[0] in
+    remove h m;
+    Some m

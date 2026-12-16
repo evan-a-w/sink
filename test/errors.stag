@@ -1,0 +1,174 @@
+module I = Sink.Incr
+module U = Util
+
+exception Div_by_zero
+
+let%expect_test "an error poisons only its dependents" =
+  let st = I.State.create () in
+  let a = I.Var.create st 10 in
+  let b = I.Var.create st 2 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let q =
+    I.node st (fun (_ : unit) =>
+      let x = yield_from (I.read wa) () in
+      let y = yield_from (I.read wb) () in
+      match Int.equal y 0 with
+      | true -> raise (Failure "division by zero")
+      | false -> Int.div x y)
+  in
+  let q1 = I.map q (fun x -> Int.add x 1) in
+  let other = I.map wa (fun x -> Int.neg x) in
+  (* IFERROR(q, -1) *)
+  let safe =
+    I.node st (fun (_ : unit) =>
+      match yield_from (I.read_result q) () with
+      | I.Value.Value v -> v
+      | I.Value.Error _ -> -1
+      | I.Value.Cycle -> -2)
+  in
+  let oq = I.Observer.create q1 in
+  let oo = I.Observer.create other in
+  let os = I.Observer.create safe in
+  let show _ =
+    U.print_obs "q1" oq;
+    U.print_obs "other" oo;
+    U.print_obs "safe" os
+  in
+  I.State.stabilize st;
+  show ();
+  [%expect {|
+    q1 = 6
+    other = -10
+    safe = 5
+    |}];
+  I.Var.set b 0;
+  I.State.stabilize st;
+  show ();
+  [%expect {|
+    q1 = Error: division by zero
+    other = -10
+    safe = -1
+    |}];
+  (match I.Observer.value_exn oq with
+   | _ -> ()
+   | exception Failure s -> U.log s);
+  [%expect {| division by zero |}];
+  (* Recovery: the error goes when its cause does. *)
+  I.Var.set b 5;
+  I.State.stabilize st;
+  show ();
+  [%expect {|
+    q1 = 3
+    other = -10
+    safe = 2
+    |}]
+
+let%expect_test "user exceptions are kept" =
+  let st = I.State.create () in
+  let a = I.Var.create st 0 in
+  let n =
+    I.map (I.Var.watch a) (fun x ->
+      match Int.equal x 0 with
+      | true -> raise Div_by_zero
+      | false -> x)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  (match I.Observer.value o with
+   | I.Value.Error Div_by_zero -> U.log "Div_by_zero"
+   | _ -> U.log "other");
+  [%expect {| Div_by_zero |}]
+
+let%expect_test "a cycle poisons the nodes on it, and breaking it recovers" =
+  let st = I.State.create () in
+  let use_x = I.Var.create st false in
+  let base = I.Var.create st 1 in
+  let wu = I.Var.watch use_x in
+  let wbase = I.Var.watch base in
+  (* x = y + 1; y = IF(use_x, x, base) * 10 *)
+  (* A sheet: cells refer to each other through it. *)
+  let sheet : array[I.t[int]] = [| |] in
+  let x =
+    I.node st (fun (_ : unit) =>
+      U.log "x";
+      let y = yield_from (I.read sheet.[0]) () in
+      Int.add y 1)
+  in
+  let y =
+    I.node st (fun (_ : unit) =>
+      U.log "y";
+      let u = yield_from (I.read wu) () in
+      let v =
+        match u with
+        | true -> yield_from (I.read x) ()
+        | false -> yield_from (I.read wbase) ()
+      in
+      Int.mul v 10)
+  in
+  Array.push sheet y;
+  let unrelated = I.map wbase (fun b -> Int.add b 1000) in
+  let ox = I.Observer.create x in
+  let oy = I.Observer.create y in
+  let ou = I.Observer.create unrelated in
+  let show _ =
+    U.print_obs "x" ox;
+    U.print_obs "y" oy;
+    U.print_obs "unrelated" ou
+  in
+  I.State.stabilize st;
+  show ();
+  [%expect {|
+    x
+    y
+    x = 11
+    y = 10
+    unrelated = 1001
+    |}];
+  I.Var.set use_x true;
+  I.State.stabilize st;
+  show ();
+  U.print_stats st;
+  [%expect {|
+    y
+    x
+    x = Cycle
+    y = Cycle
+    unrelated = 1001
+    recomputes=5 restores=0 snapshots=0 cycles=1
+    |}];
+  (* Still a cycle when unrelated inputs change. *)
+  I.Var.set base 2;
+  I.State.stabilize st;
+  show ();
+  [%expect {|
+    x = Cycle
+    y = Cycle
+    unrelated = 1002
+    |}];
+  I.Var.set use_x false;
+  I.State.stabilize st;
+  show ();
+  [%expect {|
+    y
+    x
+    x = 21
+    y = 20
+    unrelated = 1002
+    |}]
+
+let%expect_test "a node reading itself" =
+  let st = I.State.create () in
+  let sheet : array[I.t[int]] = [| |] in
+  let n =
+    I.node st (fun (_ : unit) =>
+      match yield_from (I.read_result sheet.[0]) () with
+      | I.Value.Cycle -> 7
+      | I.Value.Value v -> Int.add v 1
+      | I.Value.Error _ -> 0)
+  in
+  Array.push sheet n;
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {| n = 7 |}]

@@ -1,0 +1,289 @@
+module I = Sink.Incr
+module U = Util
+
+let config (min_work : int) (max_bytes : int) (max_per_node : int) =
+  I.State.Config.create min_work max_bytes max_per_node
+
+(* A body reading inputs in sequence, logging its progress, so the logs show
+   where a recomputation resumes from. *)
+let sequential (st : I.State.t) (inputs : array[I.t[int]]) =
+  I.node st (fun (_ : unit) =>
+    U.log "start";
+    let loop (i : int) (acc : int) =
+      match Int.lt i (Array.length inputs) with
+      | false -> acc
+      | true ->
+        let x = yield_from (I.read inputs.[i]) () in
+        U.log (Core.String.concat "" [ "read "; Int.to_string i ]);
+        loop (Int.add i 1) (Int.add (Int.mul acc 10) x)
+    in
+    loop 0 0)
+
+let make_inputs (st : I.State.t) =
+  Array.init 5 (fun (i : int) -> I.Var.create st (Int.add i 1))
+
+let%expect_test "a change resumes from the last checkpoint before it" =
+  let st = I.State.create_with (config 1 4096 8) in
+  let vars = make_inputs st in
+  let n = sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars) in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    n = 12345
+    recomputes=1 restores=0 snapshots=4 cycles=0
+    |}];
+  I.Var.set vars.[3] 9;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    read 3
+    read 4
+    n = 12395
+    recomputes=2 restores=1 snapshots=5 cycles=0
+    |}];
+  I.Var.set vars.[0] 7;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    n = 72395
+    recomputes=3 restores=1 snapshots=9 cycles=0
+    |}];
+  (* Two changes: from the first. *)
+  I.Var.set vars.[4] 0;
+  I.Var.set vars.[2] 0;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    read 2
+    read 3
+    read 4
+    n = 72090
+    |}]
+
+let%expect_test "restoring agrees with recomputing from scratch" =
+  let st = I.State.create_with (config 1 4096 8) in
+  let plain = I.State.create_with (config 1000 4096 8) in
+  let vars = make_inputs st in
+  let pvars = make_inputs plain in
+  let n = sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars) in
+  let p = sequential plain (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) pvars) in
+  let o = I.Observer.create n in
+  let po = I.Observer.create p in
+  let changes = [| (3, 1); (1, 4); (4, 4); (0, 2); (2, 8); (2, 3); (1, 1) |] in
+  let quiet (f : unit -> unit) = f () in
+  quiet (fun _ ->
+    I.State.stabilize st;
+    I.State.stabilize plain);
+  Array.iter
+    (fun (c : int * int) ->
+      match c with
+      | (i, v) ->
+        I.Var.set vars.[i] v;
+        I.Var.set pvars.[i] v;
+        I.State.stabilize st;
+        I.State.stabilize plain;
+        print_endline
+          (Core.String.concat
+             ""
+             [ Int.to_string (I.Observer.value_exn o)
+             ; " "
+             ; Int.to_string (I.Observer.value_exn po)
+             ]))
+    changes;
+  U.print_stats st;
+  U.print_stats plain;
+  [%expect {|
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    12315 12315
+    read 1
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    14315 14315
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    14314 14314
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    24314 24314
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    24814 24814
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    24314 24314
+    read 1
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    21314 21314
+    recomputes=8 restores=6 snapshots=19 cycles=0
+    recomputes=8 restores=0 snapshots=0 cycles=0
+    |}]
+
+let%expect_test "checkpoints are bounded per node, oldest dropped" =
+  let st = I.State.create_with (config 1 4096 2) in
+  let vars = make_inputs st in
+  let n = sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars) in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  (* Only the checkpoints at the last reads are kept: a change to the second
+     input restarts. *)
+  I.Var.set vars.[1] 0;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    n = 10345
+    |}]
+
+let%expect_test "frames too large are not checkpointed" =
+  let st = I.State.create_with (config 1 0 8) in
+  let vars = make_inputs st in
+  let n = sequential st (Array.map (fun (v : I.Var.t[int]) -> I.Var.watch v) vars) in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  I.Var.set vars.[4] 0;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    start
+    read 0
+    read 1
+    read 2
+    read 3
+    read 4
+    n = 12340
+    recomputes=2 restores=0 snapshots=0 cycles=0
+    |}]
+
+let%expect_test "explicit checkpoints in an expert node" =
+  let st = I.State.create_with (config 1 4096 8) in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 2 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let n =
+    I.Expert.node st (fun (_ : unit) =>
+      U.log "effect 1";
+      let x = yield_from (I.read wa) () in
+      yield_from (I.checkpoint ()) ();
+      U.log "effect 2";
+      let y = yield_from (I.read wb) () in
+      Int.add x y)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  [%expect {|
+    effect 1
+    effect 2
+    |}];
+  I.Var.set b 5;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    effect 2
+    n = 6
+    |}];
+  I.Var.set a 5;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    effect 1
+    effect 2
+    n = 10
+    |}]

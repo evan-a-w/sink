@@ -1,0 +1,183 @@
+module I = Sink.Incr
+module U = Util
+
+(* A1, B1 inputs; C1 = A1 + B1; D1 = C1 * 2; E1 = A1 * 10. Bodies log when
+   they run, showing what each change recomputes. *)
+let%expect_test "formulas recompute only what changed" =
+  let st = I.State.create () in
+  let a1 = I.Var.create st 1 in
+  let b1 = I.Var.create st 2 in
+  let wa = I.Var.watch a1 in
+  let wb = I.Var.watch b1 in
+  let c1 =
+    I.node st (fun (_ : unit) =>
+      U.log "C1";
+      let a = yield_from (I.read wa) () in
+      let b = yield_from (I.read wb) () in
+      Int.add a b)
+  in
+  let d1 =
+    I.node st (fun (_ : unit) =>
+      U.log "D1";
+      Int.mul (yield_from (I.read c1) ()) 2)
+  in
+  let e1 =
+    I.node st (fun (_ : unit) =>
+      U.log "E1";
+      Int.mul (yield_from (I.read wa) ()) 10)
+  in
+  let od = I.Observer.create d1 in
+  let oe = I.Observer.create e1 in
+  I.State.stabilize st;
+  U.print_obs "D1" od;
+  U.print_obs "E1" oe;
+  [%expect {|
+    D1
+    C1
+    E1
+    D1 = 6
+    E1 = 10
+    |}];
+  I.Var.set b1 5;
+  I.State.stabilize st;
+  U.print_obs "D1" od;
+  U.print_obs "E1" oe;
+  [%expect {|
+    C1
+    D1
+    D1 = 12
+    E1 = 10
+    |}];
+  I.Var.set a1 3;
+  I.State.stabilize st;
+  U.print_obs "D1" od;
+  U.print_obs "E1" oe;
+  [%expect {|
+    C1
+    E1
+    D1
+    D1 = 16
+    E1 = 30
+    |}];
+  (* Nothing changed: nothing runs. *)
+  I.State.stabilize st;
+  [%expect {| |}]
+
+let%expect_test "a value set twice before stabilizing takes the last" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let n = I.map wa (fun x -> Int.add x 100) in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  I.Var.set a 2;
+  I.Var.set a 3;
+  print_int (I.Var.value a);
+  I.State.stabilize st;
+  U.print_obs " n" o;
+  [%expect {| 3 n = 103 |}]
+
+let%expect_test "cutoff stops propagation" =
+  let st = I.State.create () in
+  let a = I.Var.create st 7 in
+  let wa = I.Var.watch a in
+  let parity =
+    I.node_with
+      st
+      { (I.Node_options.default ()) with cutoff = I.Cutoff.equal }
+      (fun (_ : unit) =>
+        U.log "parity";
+        Int.rem (yield_from (I.read wa) ()) 2)
+  in
+  let label =
+    I.node st (fun (_ : unit) =>
+      U.log "label";
+      let p = yield_from (I.read parity) () in
+      Int.add 1000 p)
+  in
+  let o = I.Observer.create label in
+  I.State.stabilize st;
+  U.print_obs "label" o;
+  [%expect {|
+    label
+    parity
+    label = 1001
+    |}];
+  (* 9 has the same parity: label is not recomputed. *)
+  I.Var.set a 9;
+  I.State.stabilize st;
+  U.print_obs "label" o;
+  [%expect {|
+    parity
+    label = 1001
+    |}];
+  I.Var.set a 4;
+  I.State.stabilize st;
+  U.print_obs "label" o;
+  [%expect {|
+    parity
+    label
+    label = 1000
+    |}]
+
+let%expect_test "var cutoff" =
+  let st = I.State.create () in
+  let a = I.Var.create_with st I.Cutoff.equal 1 in
+  let n = I.map (I.Var.watch a) (fun x -> U.log "n"; x) in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  I.Var.set a 1;
+  I.State.stabilize st;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    n
+    n
+    n = 2
+    |}]
+
+let%expect_test "on_update" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let n = I.map_with I.Cutoff.equal (I.Var.watch a) (fun x -> Int.div x 10) in
+  let o = I.Observer.create n in
+  I.Observer.on_update_exn o (fun v -> U.log (U.show_value Int.to_string v));
+  I.State.stabilize st;
+  I.Var.set a 5;
+  I.State.stabilize st;
+  I.Var.set a 25;
+  I.State.stabilize st;
+  [%expect {|
+    0
+    2
+    |}];
+  I.Observer.disallow_future_use o;
+  I.Var.set a 35;
+  I.State.stabilize st;
+  (match I.Observer.value o with
+   | _ -> ()
+   | exception Failure s -> U.log s);
+  [%expect {| Incr.Observer: used after disallow_future_use |}]
+
+let%expect_test "a long chain" =
+  let st = I.State.create () in
+  let a = I.Var.create st 0 in
+  let build (n : int) =
+    let loop (i : int) (acc : I.t[int]) =
+      match Int.equal i n with
+      | true -> acc
+      | false -> loop (Int.add i 1) (I.map acc (fun x -> Int.add x 1))
+    in
+    loop 0 (I.Var.watch a)
+  in
+  let o = I.Observer.create (build 1000) in
+  I.State.stabilize st;
+  U.print_obs "end" o;
+  I.Var.set a 5;
+  I.State.stabilize st;
+  U.print_obs "end" o;
+  [%expect {|
+    end = 1000
+    end = 1005
+    |}]

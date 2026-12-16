@@ -1,0 +1,111 @@
+module I = Sink.Incr
+module U = Util
+
+let%expect_test "unobserved nodes are not computed" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let n = I.map wa (fun x -> U.log "n"; Int.add x 1) in
+  let m = I.map n (fun x -> U.log "m"; Int.mul x 2) in
+  I.State.stabilize st;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  [%expect {| |}];
+  let o = I.Observer.create m in
+  I.State.stabilize st;
+  U.print_obs "m" o;
+  [%expect {|
+    n
+    m
+    m = 6
+    |}];
+  (* No longer observed: changes don't recompute it. *)
+  I.Observer.disallow_future_use o;
+  I.Var.set a 3;
+  I.State.stabilize st;
+  [%expect {| |}];
+  (* Observed again: it catches up, recomputing only what changed. *)
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  let o2 = I.Observer.create m in
+  I.State.stabilize st;
+  U.print_obs "m" o2;
+  [%expect {|
+    n
+    n = 4
+    m
+    m = 8
+    |}];
+  (* Re-observing an up-to-date node computes nothing. *)
+  I.Observer.disallow_future_use o2;
+  let o3 = I.Observer.create m in
+  I.State.stabilize st;
+  U.print_obs "m" o3;
+  [%expect {| m = 8 |}]
+
+let%expect_test "two observers of one node" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let n = I.map (I.Var.watch a) (fun x -> U.log "n"; x) in
+  let o1 = I.Observer.create n in
+  let o2 = I.Observer.create n in
+  I.State.stabilize st;
+  I.Observer.disallow_future_use o1;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.print_obs "n" o2;
+  I.Observer.disallow_future_use o2;
+  I.Var.set a 3;
+  I.State.stabilize st;
+  [%expect {|
+    n
+    n
+    n = 2
+    |}]
+
+let%expect_test "a branch no longer taken is not computed" =
+  let st = I.State.create () in
+  let flag = I.Var.create st true in
+  let a = I.Var.create st 1 in
+  let wf = I.Var.watch flag in
+  let expensive = I.map (I.Var.watch a) (fun x -> U.log "expensive"; Int.mul x 100) in
+  let n =
+    I.node st (fun (_ : unit) =>
+      match yield_from (I.read wf) () with
+      | true -> yield_from (I.read expensive) ()
+      | false -> 0)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  I.Var.set flag false;
+  I.State.stabilize st;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  I.Var.set a 3;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    expensive
+    n = 0
+    |}];
+  I.Var.set flag true;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    expensive
+    n = 300
+    |}]
+
+let%expect_test "scope" =
+  let st = I.State.create () in
+  print_endline (show (I.Scope.is_necessary (I.Scope.top st)));
+  let a = I.Var.create st 1 in
+  let seen = I.map (I.Var.watch a) (fun _ -> I.Scope.is_necessary (I.Scope.current st)) in
+  let o = I.Observer.create seen in
+  I.State.stabilize st;
+  print_endline (show (I.Observer.value_exn o));
+  [%expect {|
+    true
+    true
+    |}]
