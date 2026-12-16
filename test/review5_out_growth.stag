@@ -1,0 +1,89 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 5: a cycle's [Component.out] gets every read of a running member
+   appended ([record_read]), with repeats, and is only pruned (of edges
+   within the cycle; repeats of edges leaving it stay) when [cycle_with]
+   visits it. A long-lived cycle whose members recompute reading an outside
+   node keeps growing it: memory O(reads ever made), and the next search
+   through it O(that) too, not O(edges). *)
+let out_len (n : I.t[int]) : int =
+  Array.length (Sink.Handle.meta n).*.comp.*.out
+
+let%expect_test "a cycle's out list grows with every recomputation" =
+  let st = I.State.create () in
+  let v = I.Var.create st 0 in
+  let wv = I.Var.watch v in
+  let f = I.Var.create st false in
+  let wf = I.Var.watch f in
+  let cell : array[I.t[int]] = [||] in
+  let shared = Shared.make cell in
+  let a =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wv) () in
+         let y = yield_from (I.read (Shared.get shared).[0]) () in
+         Int.add x y)
+  in
+  let e = I.map a (fun y -> Int.add y 1) in
+  let b =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wv) () in
+         let z =
+           match yield_from (I.read wf) () with
+           | true -> yield_from (I.read e) ()
+           | false -> 0
+         in
+         let y = yield_from (I.read a) () in
+         Int.add x (Int.add y z))
+  in
+  Array.push cell b;
+  let o = I.Observer.create a in
+  I.State.stabilize st;
+  (* b, on the stack, reads e, which reads a (busy): the cycle search
+     starts at {a, b}, making its [out] valid. *)
+  I.Var.set f true;
+  I.State.stabilize st;
+  let report (k : int) =
+    print_endline
+      (Core.String.concat
+         ""
+         [
+           "after ";
+           Int.to_string k;
+           " changes: out within 4x the cycle's 7 edges: ";
+           (match Int.le (out_len a) 28 with
+            | true -> "true"
+            | false ->
+              Core.String.concat
+                ""
+                ["false ("; Int.to_string (out_len a); ")"]);
+         ])
+  in
+  report 0;
+  let loop (k : int) =
+    match Int.le k 1000 with
+    | false -> ()
+    | true ->
+      I.Var.set v k;
+      I.State.stabilize st;
+      (match Int.rem k 250 with
+       | 0 -> report k
+       | _ -> ());
+      loop (Int.add k 1)
+  in
+  loop 1;
+  U.print_obs "a" o;
+  U.check_invariants st;
+  [%expect {|
+    after 0 changes: out within 4x the cycle's 7 edges: true
+    after 250 changes: out within 4x the cycle's 7 edges: true
+    after 500 changes: out within 4x the cycle's 7 edges: true
+    after 750 changes: out within 4x the cycle's 7 edges: true
+    after 1000 changes: out within 4x the cycle's 7 edges: true
+    a = Cycle
+    |}]

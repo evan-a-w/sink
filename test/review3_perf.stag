@@ -187,4 +187,4 @@ let ring_chords (n : int) : int =
 
 let%expect_test "review3: dropping edges within a large cycle that stays one" =
   scaling "ring chords" 100 ring_chords;
-  [%expect {| ring chords: x2.0 linear |}]
+  [%expect {| ring chords: x1.9 linear |}]

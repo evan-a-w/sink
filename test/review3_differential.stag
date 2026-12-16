@@ -6,8 +6,8 @@ module H = Incr_harness.Review3_differential
    each rerun (review3_bind_livelock). *)
 let%expect_test "review3: small dense sheets, aborts, handlers, fuel" =
   H.sweep {H.Params.inputs = 2; cells = 6; forward = 50} 33 40 6;
-  [%expect {| checks=243 non-values=75 cycles=71 aborts=14 settled-bug hits=0 failing seeds=0 |}]
+  [%expect {| checks=242 non-values=63 cycles=76 aborts=17 settled-bug hits=0 failing seeds=0 |}]
 
 let%expect_test "review3: dense forward references, aborts, handlers, fuel" =
   H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 1 1 25;
-  [%expect {| checks=441 non-values=210 cycles=66 aborts=13 settled-bug hits=0 failing seeds=0 |}]
+  [%expect {| checks=441 non-values=240 cycles=73 aborts=17 settled-bug hits=0 failing seeds=0 |}]

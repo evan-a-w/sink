@@ -55,14 +55,12 @@ let%expect_test "stabilizing with fuel pauses and resumes" =
     paused; stabilizing=true
     n1
     paused; stabilizing=true
-    paused; stabilizing=true
     n2
     paused; stabilizing=true
     n3
     paused; stabilizing=true
     n4
-    paused; stabilizing=true
-    done after 8 rounds
+    done after 6 rounds
     total = 15
     |}];
   (* A change made while paused waits for the next stabilization. *)
@@ -78,14 +76,13 @@ let%expect_test "stabilizing with fuel pauses and resumes" =
     paused; stabilizing=true
     n3
     paused; stabilizing=true
-    paused; stabilizing=true
     n2
     paused; stabilizing=true
     n1
     paused; stabilizing=true
     n0
     paused; stabilizing=true
-    done after 7 rounds
+    done after 6 rounds
     total = 60
     n4
     n3

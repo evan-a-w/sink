@@ -1,0 +1,22 @@
+(* The [i]th edge of a node: its dependencies, then, while it runs, its new
+   reads. *)
+val edge_count : ptr[Graph.Node_meta.t] -> int
+val edge : ptr[Graph.Node_meta.t] -> int -> ptr[Graph.Node_meta.t]
+
+(* Tarjan's algorithm from each of the roots, over the nodes the predicate
+   admits and the edges between them: the strongly connected components,
+   dependencies first. *)
+val tarjan
+  :  ptr[Graph.State_data.t]
+  -> (ptr[Graph.Node_meta.t] -> bool)
+  -> array[ptr[Graph.Node_meta.t]]
+  -> array[array[ptr[Graph.Node_meta.t]]]
+
+(* The strongly connected components of a component's members. *)
+val sccs
+  :  ptr[Graph.State_data.t]
+  -> ptr[Graph.Component.t]
+  -> array[array[ptr[Graph.Node_meta.t]]]
+
+(* The same node. *)
+val same : ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t] -> bool

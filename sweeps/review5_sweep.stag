@@ -1,0 +1,29 @@
+module I = Sink.Incr
+
+module H = Incr_harness.Review4_differential
+
+(* Review 5: the review4 generator over many more seeds and shapes
+   (compiled only). *)
+let%expect_test "review5 wide seed sweep, fresh oracle" =
+  H.no_expert.* <- true;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 2; cells = 5; forward = 60} 100 1100 8;
+  H.sweep {H.Params.inputs = 2; cells = 8; forward = 80} 100 700 8;
+  H.sweep {H.Params.inputs = 3; cells = 12; forward = 50} 100 400 12;
+  H.sweep {H.Params.inputs = 5; cells = 24; forward = 30} 100 200 15;
+  [%expect {|
+    checks=44056 non-values=17322 cycles=8750 aborts=2079 paused clean checks=49120 failing seeds=0
+    checks=40767 non-values=21333 cycles=9368 aborts=2234 paused clean checks=78878 failing seeds=0
+    checks=46449 non-values=17676 cycles=5892 aborts=2850 paused clean checks=156091 failing seeds=0
+    checks=39714 non-values=10310 cycles=2495 aborts=3004 paused clean checks=329953 failing seeds=0
+    |}]
+
+let%expect_test "review5 wide seed sweep, experts" =
+  H.no_expert.* <- false;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 2; cells = 6; forward = 60} 100 800 8;
+  H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 100 250 15;
+  [%expect {|
+    checks=36616 non-values=14308 cycles=6987 aborts=2030 paused clean checks=54976 failing seeds=0
+    checks=39797 non-values=11935 cycles=3506 aborts=2696 paused clean checks=190957 failing seeds=0
+    |}]

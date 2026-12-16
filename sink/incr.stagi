@@ -8,6 +8,10 @@ module Req = Graph.Req
 type req = Req.t
 type t['a] = Handle.t['a]
 
+(* [Foreign_state]: a node read by, or made to depend on, a node of another
+   state. [Outside_computation]: a read not from a node's body. *)
+module Read_error = Graph.Read_error
+
 val id : t['a] -> int
 val height : t['a] -> int
 

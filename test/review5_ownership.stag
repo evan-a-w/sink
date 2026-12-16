@@ -1,0 +1,113 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 5. A scan whose body asks for a node of another state (here
+   directly, as [Req]'s constructors are visible, compiler-gaps G2) is ended
+   with [Foreign_state], and no longer waits on it: every edge, including a
+   persistent operator's pending [Need] on its next run, is checked where
+   it is made ([Scheduler.handle_need]). *)
+let%expect_test "a scan's Need of another state's node ends it, and isn't linked later" =
+  let a = I.State.create () in
+  let b = I.State.create () in
+  let input = I.Var.create a 1 in
+  let wi = I.Var.watch input in
+  let foreign_var = I.Var.create b 7 in
+  let foreign = I.Var.watch foreign_var in
+  let s =
+    I.Signal.scan
+      a
+      (fun (e : I.Signal.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop _ =
+             let x = yield_from (I.read wi) () in
+             (match Int.equal x 5 with
+              | true -> yield I.Req.Need (Sink.Handle.meta foreign)
+              | false -> ());
+             yield_from (I.Signal.emit e x) ();
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  I.State.stabilize a;
+  U.print_obs "s" o;
+  I.Var.set input 5;
+  I.State.stabilize a;
+  U.print_obs "s" o;
+  I.Var.set input 6;
+  I.State.stabilize a;
+  U.print_obs "s" o;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "b's var necessary (b has no observer): ";
+         (match I.Debug.is_necessary foreign with
+          | true -> "true"
+          | false -> "false");
+       ]);
+  U.log "invariants of a:";
+  U.check_invariants a;
+  U.log "invariants of b:";
+  U.check_invariants b;
+  (* A change in b now schedules a's node in a's heap from b's
+     stabilization. *)
+  I.Var.set foreign_var 8;
+  I.State.stabilize b;
+  U.log "invariants of a after b stabilized:";
+  U.check_invariants a;
+  [%expect {|
+    s = 1
+    s = Error: Foreign_state
+    s = Error: Foreign_state
+    b's var necessary (b has no observer): false
+    invariants of a:
+    invariants of b:
+    invariants of a after b stabilized:
+    |}]
+
+(* Nested stabilizations of different states: a node of [b] stabilizes
+   [a], whose node reads a node of [b]. The read used to be answered with
+   [b]'s current computation (the edge recorded on the [b] node, none on
+   [a]'s reader). The innermost running state is [a] ([Running]), so the
+   read is of a node of another state: [Foreign_state]. *)
+let%expect_test "a read across nested stabilizations is of another state" =
+  let a = I.State.create () in
+  let b = I.State.create () in
+  let xb_var = I.Var.create b 10 in
+  let xb = I.Var.watch xb_var in
+  let ka = I.Var.create a 0 in
+  let wka = I.Var.watch ka in
+  let reader_a =
+    I.node
+      a
+      (fun (_ : unit) =>
+         let k = yield_from (I.read wka) () in
+         let v = yield_from (I.read xb) () in
+         Int.add k v)
+  in
+  let oa = I.Observer.create reader_a in
+  let sa = Shared.make a in
+  let driver =
+    I.node
+      b
+      (fun (_ : unit) =>
+         let v = yield_from (I.read xb) () in
+         I.State.stabilize (Shared.get sa);
+         v)
+  in
+  let ob = I.Observer.create driver in
+  I.State.stabilize b;
+  U.print_obs "reader in a" oa;
+  U.print_obs "driver in b" ob;
+  I.Var.set xb_var 20;
+  I.State.stabilize b;
+  U.print_obs "reader in a after xb := 20 (from scratch: 20)" oa;
+  U.check_invariants a;
+  U.check_invariants b;
+  [%expect {|
+    reader in a = Error: Foreign_state
+    driver in b = 10
+    reader in a after xb := 20 (from scratch: 20) = Error: Foreign_state
+    |}]

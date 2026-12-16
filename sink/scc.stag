@@ -1,0 +1,118 @@
+(* Strongly connected components (Tarjan) of the dependency graph. *)
+
+module Node_meta = Graph.Node_meta
+
+module Node_state = Graph.Node_state
+
+module Component = Graph.Component
+
+module State_data = Graph.State_data
+
+let tick = Graph.tick
+let same (a : ptr[Node_meta.t]) (b : ptr[Node_meta.t]) = Int.equal a.*.id b.*.id
+
+(* The [i]th edge of [x]: its dependencies, then, while it runs, its new
+   reads. *)
+let edge_count (x : ptr[Node_meta.t]) =
+  match x.*.state with
+  | Node_state.Running ->
+    Int.add (Array.length x.*.deps) (Array.length x.*.new_reads)
+  | Node_state.Clean | Node_state.Stale | Node_state.Verifying ->
+    Array.length x.*.deps
+
+let edge (x : ptr[Node_meta.t]) (i : int) =
+  let k = Array.length x.*.deps in
+  match Int.lt i k with
+  | true -> x.*.deps.[i].node
+  | false -> x.*.new_reads.[Int.sub i k]
+
+(* Tarjan's algorithm from each of [roots], over the nodes [within] admits
+   and the edges between them: the strongly connected components,
+   dependencies first. *)
+let tarjan
+    (st : ptr[State_data.t])
+    (within : ptr[Node_meta.t] -> bool)
+    (roots : array[ptr[Node_meta.t]]) : array[array[ptr[Node_meta.t]]] =
+  let stamp = Graph.fresh_stamp st in
+  let out : array[array[ptr[Node_meta.t]]] = [||] in
+  let stack = st.*.scratch.scc_stack in
+  let work = st.*.scratch.scc_work in
+  let pos = st.*.scratch.scc_pos in
+  Array.clear stack;
+  let counter = Ptr.make 0 in
+  let visit (x : ptr[Node_meta.t]) =
+    x.*.scc_stamp <- stamp;
+    x.*.scc_index <- counter.*;
+    x.*.scc_low <- counter.*;
+    counter.* <- Int.add counter.* 1;
+    x.*.scc_on_stack <- true;
+    Array.push stack x;
+    Array.push work x;
+    Array.push pos 0
+  in
+  let run (root : ptr[Node_meta.t]) =
+    Array.clear work;
+    Array.clear pos;
+    visit root;
+    let loop _ =
+      let n = Array.length work in
+      match Int.equal n 0 with
+      | true -> ()
+      | false ->
+        let x = work.[Int.sub n 1] in
+        let i = pos.[Int.sub n 1] in
+        tick st;
+        (match Int.lt i (edge_count x) with
+         | true ->
+           (pos.[Int.sub n 1] <- Int.add i 1;
+            let y = edge x i in
+            match within y with
+            | false -> ()
+            | true ->
+              match Int.equal y.*.scc_stamp stamp with
+              | false -> visit y
+              | true ->
+                match y.*.scc_on_stack with
+                | true -> x.*.scc_low <- Core.Int.min x.*.scc_low y.*.scc_index
+                | false -> ())
+         | false ->
+           let _ = Array.pop work in
+           let _ = Array.pop pos in
+           (match Int.gt n 1 with
+            | true ->
+              let p = work.[Int.sub n 2] in
+              p.*.scc_low <- Core.Int.min p.*.scc_low x.*.scc_low
+            | false -> ());
+           match Int.equal x.*.scc_low x.*.scc_index with
+           | false -> ()
+           | true ->
+             let scc : array[ptr[Node_meta.t]] = [||] in
+             let pop_until _ =
+               match Array.pop stack with
+               | None -> ()
+               | Some y ->
+                 y.*.scc_on_stack <- false;
+                 Array.push scc y;
+                 match same y x with
+                 | true -> ()
+                 | false -> pop_until ()
+             in
+             pop_until ();
+             Array.push out scc);
+        loop ()
+    in
+    loop ()
+  in
+  Array.iter
+    (fun (x : ptr[Node_meta.t]) ->
+       match Int.equal x.*.scc_stamp stamp with
+       | true -> ()
+       | false -> run x)
+    roots;
+  out
+
+let sccs (st : ptr[State_data.t]) (c : ptr[Component.t]) =
+  tarjan
+    st
+    (fun (y : ptr[Node_meta.t]) -> Int.equal y.*.comp.*.id c.*.id)
+    c.*.members

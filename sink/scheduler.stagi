@@ -29,5 +29,12 @@ val try_read_now : ptr[Graph.Node_meta.t] -> bool
 (* How a [Need] of the node, by the running node, was answered. *)
 val answer : ptr[Graph.Node_meta.t] -> Graph.Answer.t
 
-(* The violations of the graph's invariants (none: empty). *)
-val invariant_violations : ptr[Graph.State_data.t] -> array[Graph.Violation.t]
+(* For the oracle. *)
+val count_support : ptr[Graph.Component.t] -> int
+val is_leaf : ptr[Graph.Node_meta.t] -> bool
+val same : ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t] -> bool
+val same_comp : ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t] -> bool
+val same_cycle : ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t] -> bool
+
+(* Stabilized, and nothing changed since. *)
+val settled : ptr[Graph.State_data.t] -> bool

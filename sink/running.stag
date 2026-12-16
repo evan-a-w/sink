@@ -1,0 +1,55 @@
+(* The states whose node bodies are running, innermost last (a body may
+   stabilize another state), and the source of state ids: the only state
+   shared by all graphs (to become per thread). *)
+
+module Node_meta = Graph.Node_meta
+
+module State_data = Graph.State_data
+
+let states : array[ptr[State_data.t]] = [||]
+let last_state_id = Ptr.make 0
+
+let fresh_state_id (_ : unit) =
+  last_state_id.* <- Int.add last_state_id.* 1;
+  last_state_id.*
+
+let step (m : ptr[Node_meta.t]) (f : unit -> 'r) : 'r =
+  let st = m.*.st in
+  st.*.current <- Some m;
+  Array.push states st;
+  let leave _ =
+    let _ = Array.pop states in
+    st.*.current <- None
+  in
+  match f () with
+  | r ->
+    leave ();
+    r
+  | exception e ->
+    leave ();
+    raise e
+
+let node (_ : unit) : option[ptr[Node_meta.t]] =
+  match Array.length states with
+  | 0 -> None
+  | n -> states.[Int.sub n 1].*.current
+
+let is_running (m : ptr[Node_meta.t]) =
+  match node () with
+  | None -> false
+  | Some r ->
+    match Int.equal r.*.st.*.id m.*.st.*.id with
+    | false -> false
+    | true -> Int.equal r.*.id m.*.id
+
+let same_state (a : ptr[State_data.t]) (b : ptr[State_data.t]) =
+  match Int.equal a.*.id b.*.id with
+  | true -> ()
+  | false -> raise Graph.Read_error.Foreign_state
+
+let reader (d : ptr[Node_meta.t]) : ptr[Node_meta.t] =
+  match node () with
+  | None -> raise Graph.Read_error.Outside_computation
+  | Some m ->
+    same_state m.*.st d.*.st;
+    m

@@ -2,6 +2,14 @@
    Types are mutually recursive: a node's metadata holds its runner, whose
    steps name the metadata of the nodes it needs. *)
 
+module Read_error = struct
+  (* A node read by, or made to depend on, a node of another state. *)
+  exception Foreign_state
+
+  (* A read not from a node's body. *)
+  exception Outside_computation
+end
+
 exception Cycle_error
 
 module Node_value = struct
@@ -72,8 +80,8 @@ module type RUNNER = sig
   val step : ptr[k] @ local -> Run.t
 
   (* Ends the computation, which asked for something it can't have, with
-     the error. *)
-  val fail : ptr[k] @ local -> exn -> Run.t
+     the error, returning whether its value changed. *)
+  val fail : ptr[k] @ local -> exn -> bool
   (* Whether the snapshot was kept. *)
   val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> bool
 
@@ -123,9 +131,14 @@ module Component = struct
     needs_split : bool;
     (* For a cycle, when [out_valid]: the dependencies of its members (in
        it or not, possibly repeated), running members' new reads included.
-       Edges are added as they're read; dropping one invalidates it. *)
+       Edges are added as they're read; dropping one invalidates it. It is
+       compacted (deduplicated, pruned of edges within the cycle) by each
+       search, and once it is twice [out_compacted] (its length after the
+       last compaction), so it stays within a constant factor of the
+       cycle's distinct edges out. *)
     out : array[ptr[Node_meta.t]];
     out_valid : bool;
+    out_compacted : int;
     (* Scratch for finding cycles. *)
     scc_stamp : int;
     scc_index : int;
@@ -188,6 +201,8 @@ module Node_meta = struct
     (* The last stabilization in which a node outside its component read
        it. *)
     read_out_at : int;
+    (* Scratch for compacting a cycle's [out]. *)
+    out_mark : int;
     scc_stamp : int;
     scc_index : int;
     scc_low : int;
@@ -365,6 +380,7 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
           needs_split = false;
           out = [||];
           out_valid = false;
+          out_compacted = 0;
           scc_stamp = -1;
           scc_index = 0;
           scc_low = 0;
@@ -395,6 +411,7 @@ let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
     changed_mark = -1;
     slot = -1;
     read_out_at = -1;
+    out_mark = -1;
     scc_stamp = -1;
     scc_index = 0;
     scc_low = 0;
@@ -463,17 +480,6 @@ module Violation = struct
     | Pending_when_settled -> "changes pending, though settled"
     | Observers i -> node "observer lists and counts disagree" i
 end
-
-(* Raises unless [a] and [b] are the same state. *)
-let check_same_state
-    (what : string)
-    (a : ptr[State_data.t])
-    (b : ptr[State_data.t]) =
-  match Int.equal a.*.id b.*.id with
-  | true -> ()
-  | false ->
-    raise
-      (Failure (Core.String.concat "" [what; ": nodes of different states"]))
 
 (* The one way a node gets a runner. *)
 let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =

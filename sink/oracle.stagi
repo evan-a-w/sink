@@ -1,0 +1,2 @@
+(* The violations of the scheduler's invariants (none: empty). *)
+val invariant_violations : ptr[Graph.State_data.t] -> array[Graph.Violation.t]

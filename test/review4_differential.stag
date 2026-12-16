@@ -12,8 +12,8 @@ let%expect_test "review4 fresh oracle, small sheets" =
   H.sweep {H.Params.inputs = 2; cells = 6; forward = 50} 1 10 6;
   H.sweep {H.Params.inputs = 3; cells = 10; forward = 70} 1 5 10;
   [%expect {|
-    checks=405 non-values=82 cycles=56 aborts=9 paused clean checks=740 failing seeds=0
-    checks=485 non-values=159 cycles=66 aborts=30 paused clean checks=1083 failing seeds=0
+    checks=382 non-values=77 cycles=47 aborts=3 paused clean checks=504 failing seeds=0
+    checks=490 non-values=186 cycles=69 aborts=24 paused clean checks=652 failing seeds=0
     |}]
 
 let%expect_test "review4 fresh oracle, wider sheets" =
@@ -22,8 +22,8 @@ let%expect_test "review4 fresh oracle, wider sheets" =
   H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 1 2 20;
   H.sweep {H.Params.inputs = 6; cells = 40; forward = 5} 1 1 20;
   [%expect {|
-    checks=742 non-values=190 cycles=50 aborts=53 paused clean checks=5175 failing seeds=0
-    checks=860 non-values=112 cycles=0 aborts=110 paused clean checks=12521 failing seeds=0
+    checks=677 non-values=173 cycles=41 aborts=38 paused clean checks=3219 failing seeds=0
+    checks=911 non-values=15 cycles=0 aborts=175 paused clean checks=22191 failing seeds=0
     |}]
 
 (* Fuel slices (1..6 steps each) needed over a deep-sheet H.sweep, as a
@@ -37,6 +37,6 @@ let%expect_test "review4 fuel slices" =
   print_endline
     (Core.String.concat "" ["total slices "; Int.to_string H.total_slices.*]);
   [%expect {|
-    checks=1996 non-values=62 cycles=0 aborts=121 paused clean checks=32473 failing seeds=0
-    total slices 2749
+    checks=1895 non-values=69 cycles=0 aborts=135 paused clean checks=38395 failing seeds=0
+    total slices 3143
     |}]

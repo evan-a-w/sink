@@ -98,7 +98,7 @@ let%expect_test "bind with checkpoints and fuel" =
     slices: 9
     n = 105
     n
-    slices: 20
+    slices: 17
     n = 113
     recomputes=15 restores=3 snapshots=1 cycles=0
     |}]
@@ -226,10 +226,10 @@ let%expect_test "streams and expert nodes under fuel" =
   U.print_obs "expert" oe;
   print_int total.*;
   [%expect {|
-    slices: 19
+    slices: 16
     sum = 3
     expert = 5
-    slices: 27
+    slices: 20
     sum = 8
     expert = 103
     2

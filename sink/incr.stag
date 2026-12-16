@@ -19,6 +19,8 @@ type req = Req.t
 (* A node: one word, pointing at its cell. *)
 type t['a] = Handle.t['a]
 
+module Read_error = Graph.Read_error
+
 let id (x : t['a]) = (Handle.meta x).*.id
 let height (x : t['a]) = Scheduler.height (Handle.meta x)
 
@@ -64,14 +66,10 @@ module State = struct
 
   type t = ptr[State_data.t]
 
-  (* The only state shared by all graphs: the source of their ids. *)
-  let last_id = Ptr.make 0
-
   let create_with_config (config : Config.t) : t =
-    last_id.* <- Int.add last_id.* 1;
     Ptr.make
       {
-        State_data.id = last_id.*;
+        State_data.id = Running.fresh_state_id ();
         config = config;
         stabilization = 0;
         started_at = 0;
@@ -363,7 +361,7 @@ let map2_with_cutoff
     (a : t['a])
     (b : t['b])
     (f : 'a -> 'b -> 'c) : t['c] =
-  Graph.check_same_state "Incr.map2" (Handle.state a) (Handle.state b);
+  Running.same_state (Handle.state a) (Handle.state b);
   let cell = Handle.computed_cell (Handle.state a) cutoff Checkpoint_mode.Off in
   Handle.install
     cell
@@ -508,12 +506,7 @@ module Signal = struct
      the operator the emitter was given to. *)
   let emit (e : emitter['d]) (d : 'd) =
     fun (_ : unit) =>
-      let own =
-        match e.owner.*.st.*.current with
-        | Some m -> Int.equal m.*.id e.owner.*.id
-        | None -> false
-      in
-      (match own with
+      (match Running.is_running e.owner with
        | true -> e.slot.* <- Some d
        | false ->
          raise
@@ -596,12 +589,12 @@ module Expert = struct
 
     let check (d : t['a]) =
       let running =
-        match (d.link.*.owner, (Handle.state d.node).*.current) with
-        | Some o, Some m ->
-          (match Int.equal o.*.id m.*.id with
+        match d.link.*.owner with
+        | Some o ->
+          (match Running.is_running o with
            | true -> Int.ge d.link.*.index 0
            | false -> false)
-        | _ -> false
+        | None -> false
       in
       match running with
       | true -> ()
@@ -685,10 +678,7 @@ module Expert = struct
        way. *)
     let add_dependency (n : t['a]) (d : Dependency.t['b]) =
       let m = Handle.meta n.node in
-      Graph.check_same_state
-        "Incr.Expert.Node.add_dependency"
-        m.*.st
-        (Handle.state d.node);
+      Running.same_state m.*.st (Handle.state d.node);
       (match d.link.*.owner with
        | None -> d.link.*.owner <- Some m
        | Some _ ->
@@ -776,7 +766,7 @@ module Debug = struct
   module Violation = Graph.Violation
 
   let invariant_violations (st : State.t) : array[Violation.t] =
-    Scheduler.invariant_violations st
+    Oracle.invariant_violations st
 
   let is_necessary (n : t['a]) = Scheduler.is_necessary (Handle.meta n)
   let is_clean (n : t['a]) = Scheduler.is_clean (Handle.meta n)

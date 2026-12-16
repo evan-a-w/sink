@@ -6,6 +6,10 @@ let attempt (what : string) (f : unit -> unit) =
   match f () with
   | () -> U.log (Core.String.concat "" [what; ": ok"])
   | exception Failure s -> U.log (Core.String.concat "" [what; ": "; s])
+  | exception I.Read_error.Foreign_state ->
+    U.log (Core.String.concat "" [what; ": Foreign_state"])
+  | exception I.Read_error.Outside_computation ->
+    U.log (Core.String.concat "" [what; ": Outside_computation"])
 
 (* A node of [b] reading [x], a node of [a]. *)
 let reader (b : I.State.t) (x : I.t[int]) : I.t[int] =
@@ -40,8 +44,8 @@ let%expect_test "nodes of two states share ids, not edges" =
   U.check_invariants b;
   [%expect {|
     ids: 0 0
-    reading a clean node of another state = Error: Incr: a read outside a computation of a node of its state
-    reading a stale node of another state = Error: Incr: a read outside a computation of a node of its state
+    reading a clean node of another state = Error: Foreign_state
+    reading a stale node of another state = Error: Foreign_state
     a's own observer = 2
     |}]
 
@@ -61,9 +65,9 @@ let%expect_test "combinators reject nodes of other states" =
     "map2, same state"
     (fun _ -> let _ = I.map2 xa xa (fun x y -> Int.add x y) in ());
   [%expect {|
-    map2: Incr.map2: nodes of different states
-    both: Incr.map2: nodes of different states
-    add_dependency: Incr.Expert.Node.add_dependency: nodes of different states
+    map2: Foreign_state
+    both: Foreign_state
+    add_dependency: Foreign_state
     map2, same state: ok
     |}]
 
@@ -94,7 +98,7 @@ let%expect_test "a bind whose right-hand side is of another state" =
   U.check_invariants a;
   [%expect {|
     rhs of its state = 1
-    rhs of another state = Error: Incr: a read of a node of another state
+    rhs of another state = Error: Foreign_state
     back = 1
     |}]
 
@@ -118,6 +122,6 @@ let%expect_test "a read outside any computation" =
        | Yield _ -> U.log "suspended"
        | Return _ -> U.log "returned");
   [%expect {|
-    resuming a read by hand: Incr: a read outside a computation of a node of its state
-    read_result by hand: Incr: a read outside a computation of a node of its state
+    resuming a read by hand: Outside_computation
+    read_result by hand: Outside_computation
     |}]

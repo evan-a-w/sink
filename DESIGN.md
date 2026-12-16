@@ -12,9 +12,12 @@ differs from that document, and why.
 |---|---|
 | `graph.stag` | Shared types: `Node_meta` (per-node metadata), `Node_cell` (metadata and typed cache in one block), `Component`, `Dep`/`Parent` (indexed edges), `Node_value`, `Req`, `Run`, `Start`, `Answer`, the `RUNNER` existential, `State_data`, `Config`, `Stats`, `Handler`, `Violation`, `Cycle_error`. |
 | `recompute_heap` | The recompute heap: necessary stale nodes in buckets indexed by height, each node knowing its position (`.stagi`). |
-| `scheduler` | Stabilization: the stack of suspended computations, components (cycles), reference-counted necessity, dependency diffing, the adjust-heights heap, fuel, checkpoint decisions, and the invariant oracle (`.stagi`). |
+| `scheduler` | Stabilization: the stack of suspended computations, components (cycles), reference-counted necessity, dependency diffing, the adjust-heights heap, fuel and checkpoint decisions (`.stagi`). |
+| `running` | The stack of states whose bodies are running (innermost last) and the state id counter: how a read finds its reader and checks its state (`.stagi`). |
+| `scc` | Tarjan's strongly connected components over a component's members and edges, for splits (`.stagi`). |
+| `oracle` | The invariant oracle (`Incr.Debug.invariant_violations`), checking every invariant from scratch over every reachable node (`.stagi`). |
 | `handle` | `Incr.t['a]`, a nominal one-word handle with an aliasing `Copy`, plus the cell helpers (`.stagi`). |
-| `runners` | Runners for body, static (`map`/`map2`/expert), bind and stream nodes, with checkpoints and rollback (`.stagi`). |
+| `runners` | Runners for body, static (`map`/`map2`/expert), bind and stream nodes, with checkpoints and rollback (`.stagi`). A static runner reads its dependencies that are already up to date in place (`Scheduler.try_read_now`), suspending only on one that isn't, so a recompute of a `map` over a clean node is one step, not a `Need` and a resume per dependency. |
 | `incr` | The public API. |
 
 ## The model
@@ -202,8 +205,12 @@ node of a strongly connected component is `Cycle`.
 - Finding a cycle searches the graph of components, not of nodes: a known
   cycle is a single vertex, whose edges out are its `out` list (its
   members' dependencies and running members' new reads, appended as they're
-  read, pruned of edges within it as the search meets them, rebuilt after
-  an edge of a member is dropped). The cycle's components are merged into
+  read, rebuilt after an edge of a member is dropped). It is compacted
+  (deduplicated with a per-node mark, pruned of edges within the cycle) by
+  each search, and whenever it grows past twice its last compacted length,
+  so re-reads of the same dependencies, run after run, keep it within a
+  constant factor of the cycle's distinct edges out, each compaction paid
+  for by the appends before it (`test/review5_out_growth.stag`). The cycle's components are merged into
   the one with the most members (small into large), whose support, height
   and `out` are updated from the smaller ones' members alone. So a cycle
   grown one edge at a time costs O(1) per edge (`test/review3_perf.stag`,
@@ -286,12 +293,7 @@ opaque to the library.
 
 ### Known gaps
 
-- Stabilizing a state from within a node's body of another state, whose
-  bodies then read nodes of the first, isn't detected: the fast path of such
-  a read trusts the first state's running computation (the outer body),
-  recording the read for it. Detecting it needs to know which body runs
-  innermost, i.e. state shared by all graphs (or a reader token threaded
-  through reads, which changes the frame type of every body).
+None open (`compiler-gaps.md` lists the compiler's).
 
 ### Differences from Jane Street Incremental
 
@@ -436,16 +438,19 @@ without checkpointing.
     applications are expanded at compile time, so a graph per run-time call
     (one per seed of a randomised test) can't be a functor application
     (`compiler-gaps.md` K). Instead `State.t` stays first class, each state
-    has a unique id (from the only state shared by all graphs, a counter),
-    and every way of joining two nodes checks it: `map2`/`both` and
-    `Expert.Node.add_dependency` raise at once ("nodes of different
-    states"); a body's read of another state's node, or a bind's right-hand
-    side from another state, ends that computation with the error "a read
-    of a node of another state" (the scheduler checks each `Need`, the one
-    place reads reach it), and the fast path of a read (no suspension) only
-    trusts a node's own state's running computation, raising "a read outside
-    a computation of a node of its state" when there is none — also for a
-    read frame resumed by hand (`test/ownership.stag`). Branding with a
+    has a unique id, and every edge is checked where it is made
+    (`Scheduler.handle_need`, which every `Need` of every runner goes
+    through, including a persistent operator's pending one on its next
+    run): one to another state's node ends the computation with
+    `Read_error.Foreign_state`. `map2`/`both` and
+    `Expert.Node.add_dependency` raise it at once. Reads find their reader
+    through `Running`, the stack of states whose bodies are running,
+    innermost last (a body may stabilize another state): a read of a node
+    of a state other than the innermost raises `Foreign_state`, and one
+    with nothing running `Read_error.Outside_computation`, also for a
+    read frame resumed by hand (`test/ownership.stag`,
+    `test/review5_ownership.stag`). `Running` and the id counter are the
+    only state shared by all graphs (to become per thread). Branding with a
     generative `Make ()` (zero run-time cost, mixed graphs a type error) is
     future work, once Stag has generative functors.
 17. **`Req`'s constructors are visible** in `incr.stagi`: making `req`

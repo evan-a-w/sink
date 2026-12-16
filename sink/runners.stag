@@ -133,8 +133,8 @@ let value_runner
               | exception e ->
                 Run.Done (Handle.set_cache cell (Node_value.Error e))
 
-            let fail (_ : ptr[C.t] @ local) (e : exn) : Run.t =
-              Run.Done (Handle.set_cache cell (Node_value.Error e))
+            let fail (_ : ptr[C.t] @ local) (e : exn) : bool =
+              Handle.set_cache cell (Node_value.Error e)
 
             let snapshot
                 (p : ptr[C.t] @ local)
@@ -175,6 +175,23 @@ module Static = struct
     match Scheduler.answer d with
     | Answer.Cycle -> p.*.cycle <- true
     | Answer.Ready -> ()
+
+  (* Reads the dependencies from the current stage on: those already up to
+     date in place, suspending on the first that isn't. *)
+  let advance
+      (p : ptr[t] @ local)
+      (n : int)
+      (dep : int -> ptr[Node_meta.t])
+      (compute : bool -> bool) : Run.t =
+    let stage = p.*.stage in
+    match Int.lt stage n with
+    | false -> Run.Done (compute p.*.cycle)
+    | true ->
+      let d = dep stage in
+      p.*.stage <- Int.add stage 1;
+      match Scheduler.try_read_now d with
+      | true -> advance p n dep compute
+      | false -> Run.Need d
 end
 
 let static_runner
@@ -194,18 +211,13 @@ let static_runner
               Start.Fresh
 
             let step (p : ptr[Static.t] @ local) : Run.t =
-              let stage = p.*.stage in
-              (match Int.gt stage 0 with
-               | true -> Static.note p (dep (Int.sub stage 1))
+              (match Int.gt p.*.stage 0 with
+               | true -> Static.note p (dep (Int.sub p.*.stage 1))
                | false -> ());
-              match Int.lt stage (count ()) with
-              | true ->
-                p.*.stage <- Int.add stage 1;
-                Run.Need (dep stage)
-              | false -> Run.Done (compute p.*.cycle)
+              Static.advance p (count ()) dep compute
 
-            let fail (_ : ptr[Static.t] @ local) (e : exn) : Run.t =
-              Run.Done (Handle.set_cache cell (Node_value.Error e))
+            let fail (_ : ptr[Static.t] @ local) (e : exn) : bool =
+              Handle.set_cache cell (Node_value.Error e)
 
             let snapshot
                 (_ : ptr[Static.t] @ local)
@@ -330,8 +342,8 @@ let bind_runner
                   | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
                   | false -> Run.Done (Handle.set_cache cell r.cell.*.cache)
 
-            let fail (_ : ptr[k] @ local) (e : exn) : Run.t =
-              Run.Done (Handle.set_cache cell (Node_value.Error e))
+            let fail (_ : ptr[k] @ local) (e : exn) : bool =
+              Handle.set_cache cell (Node_value.Error e)
 
             let snapshot
                 (_ : ptr[k] @ local)
@@ -406,8 +418,10 @@ let scan_runner
                     waiting <- None;
                     resume_body p
 
-            let fail (_ : ptr[k] @ local) (e : exn) : Run.t =
-              ended_with (Node_value.Error e)
+            let fail (_ : ptr[k] @ local) (e : exn) : bool =
+              waiting <- None;
+              ended <- true;
+              Handle.set_cache cell (Node_value.Error e)
 
             let snapshot
                 (_ : ptr[k] @ local)

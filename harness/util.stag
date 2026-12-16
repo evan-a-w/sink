@@ -6,6 +6,8 @@ let show_value (show_a : 'a -> string) (v : I.Value.t['a]) : string =
   | I.Value.Error e ->
     (match e with
      | Failure s -> Core.String.concat "" ["Error: "; s]
+     | I.Read_error.Foreign_state -> "Error: Foreign_state"
+     | I.Read_error.Outside_computation -> "Error: Outside_computation"
      | _ -> "Error")
   | I.Value.Cycle -> "Cycle"
 

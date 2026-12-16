@@ -10,7 +10,9 @@ let try_stabilize (st : I.State.t) =
 
 (* An expert node's dependency list is mutated at once by remove_dependency,
    while the static runner reading it may be suspended part-way (fuel): it
-   then indexes past the end of the list, from inside the scheduler. *)
+   then indexes past the end of the list, from inside the scheduler. (Its
+   dependencies being up to date, it reads them in place and finishes within
+   the fuel; removing them recomputes it.) *)
 let%expect_test "review: remove_dependency while an expert node is suspended" =
   let st = I.State.create () in
   let a = I.Var.create st 1 in
@@ -31,6 +33,7 @@ let%expect_test "review: remove_dependency while an expert node is suspended" =
   print_endline (show (I.State.is_stabilizing st));
   U.print_obs "n" o;
   [%expect {|
+    compute
     compute
     compute
     stabilized

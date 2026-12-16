@@ -1,0 +1,425 @@
+(* The invariant oracle: checks the scheduler's invariants over every node
+   it can reach, from scratch. For tests (Incr.Debug). *)
+
+module Node_meta = Graph.Node_meta
+
+module Node_state = Graph.Node_state
+
+module Component = Graph.Component
+
+module State_data = Graph.State_data
+
+module Observer_entry = Graph.Observer_entry
+
+module Dep = Graph.Dep
+
+module Parent = Graph.Parent
+
+let count_support = Scheduler.count_support
+let height = Scheduler.height
+let is_leaf = Scheduler.is_leaf
+let is_necessary = Scheduler.is_necessary
+let same = Scheduler.same
+let same_comp = Scheduler.same_comp
+let same_cycle = Scheduler.same_cycle
+let settled = Scheduler.settled
+
+module Violation = Graph.Violation
+
+let iteri (f : int -> 'a -> unit) (xs : array['a]) =
+  let n = Array.length xs in
+  let loop i =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      f i xs.[i];
+      loop (Int.add i 1)
+  in
+  loop 0
+
+(* The violations of the invariants, over every node, checked against
+   structures recomputed from scratch: reachability from observers (for
+   necessity), Tarjan's strongly connected components (for components and
+   heights), the reads (for the dependencies), the stack and heap (for the
+   states). *)
+(* Every node the scheduler can reach: from the observers, the stack and
+   the heaps, over dependencies (committed and new), parents and component
+   members. Others are only referenced by user handles, and hold no edges
+   to these. Each gets its position in [slot]. *)
+let known_nodes (st : ptr[State_data.t]) : array[ptr[Node_meta.t]] =
+  let stamp = Graph.fresh_stamp st in
+  let out : array[ptr[Node_meta.t]] = [||] in
+  let add (m : ptr[Node_meta.t]) =
+    match Int.equal m.*.mark stamp with
+    | true -> ()
+    | false ->
+      m.*.mark <- stamp;
+      m.*.slot <- Array.length out;
+      Array.push out m
+  in
+  Array.iter (fun (e : ptr[Observer_entry.t]) -> add e.*.meta) st.*.observers;
+  Array.iter add st.*.stack;
+  Array.iter (fun (b : array[ptr[Node_meta.t]]) -> Array.iter add b) st.*.heap;
+  Array.iter
+    (fun (b : array[ptr[Component.t]]) ->
+       Array.iter (fun (c : ptr[Component.t]) -> Array.iter add c.*.members) b)
+    st.*.adjust;
+  let loop i =
+    match Int.lt i (Array.length out) with
+    | false -> ()
+    | true ->
+      let m = out.[i] in
+      Array.iter (fun (d : Dep.t) -> add d.node) m.*.deps;
+      Array.iter add m.*.new_reads;
+      Array.iter add m.*.reads;
+      Array.iter (fun (p : Parent.t) -> add p.node) m.*.parents;
+      Array.iter add m.*.comp.*.members;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  out
+
+let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
+  let out : array[Violation.t] = [||] in
+  let nodes = known_nodes st in
+  let n = Array.length nodes in
+  let ix (m : ptr[Node_meta.t]) = m.*.slot in
+  let committed (m : ptr[Node_meta.t]) = m.*.deps in
+  (* Observed reachability over the committed dependencies. The members of
+     a component with one on the stack are needed together: the cycle found
+     may not be one over the committed dependencies until they commit. *)
+  let busy (m : ptr[Node_meta.t]) =
+    Array.fold_left
+      (fun acc (x : ptr[Node_meta.t]) ->
+         match acc with
+         | true -> true
+         | false -> x.*.on_stack)
+      false
+      m.*.comp.*.members
+  in
+  let needed = Array.init n (fun (_ : int) -> false) in
+  let work : array[ptr[Node_meta.t]] = [||] in
+  let need (m : ptr[Node_meta.t]) =
+    match needed.[ix m] with
+    | true -> ()
+    | false ->
+      needed.[ix m] <- true;
+      Array.push work m
+  in
+  Array.iter (fun (e : ptr[Observer_entry.t]) -> need e.*.meta) st.*.observers;
+  let reach _ =
+    match Array.pop work with
+    | None -> ()
+    | Some m ->
+      Array.iter (fun (d : Dep.t) -> need d.node) (committed m);
+      (match busy m with
+       | true -> Array.iter need m.*.comp.*.members
+       | false -> ());
+      reach ()
+  in
+  reach ();
+  (* Strongly connected components, by Tarjan's algorithm (recursively: the
+     graphs checked are small). *)
+  let index = Array.init n (fun (_ : int) -> -1) in
+  let low = Array.init n (fun (_ : int) -> 0) in
+  let on = Array.init n (fun (_ : int) -> false) in
+  let scc = Array.init n (fun (_ : int) -> -1) in
+  let scc_size : array[int] = [||] in
+  let stack : array[int] = [||] in
+  let counter = Ptr.make 0 in
+  let strong (v : int) =
+    index.[v] <- counter.*;
+    low.[v] <- counter.*;
+    counter.* <- Int.add counter.* 1;
+    Array.push stack v;
+    on.[v] <- true;
+    Array.iter
+      (fun (d : Dep.t) ->
+         let w = ix d.node in
+         match Int.lt index.[w] 0 with
+         | true ->
+           strong w;
+           low.[v] <- Core.Int.min low.[v] low.[w]
+         | false ->
+           match on.[w] with
+           | true -> low.[v] <- Core.Int.min low.[v] index.[w]
+           | false -> ())
+      (committed nodes.[v]);
+    match Int.equal low.[v] index.[v] with
+    | false -> ()
+    | true ->
+      let id = Array.length scc_size in
+      Array.push scc_size 0;
+      let pop_until _ =
+        match Array.pop stack with
+        | None -> ()
+        | Some w ->
+          on.[w] <- false;
+          scc.[w] <- id;
+          scc_size.[id] <- Int.add scc_size.[id] 1;
+          match Int.equal w v with
+          | true -> ()
+          | false -> pop_until ()
+      in
+      pop_until ()
+  in
+  let each (f : int -> unit) =
+    let loop i =
+      match Int.lt i n with
+      | false -> ()
+      | true ->
+        f i;
+        loop (Int.add i 1)
+    in
+    loop 0
+  in
+  each
+    (fun (v : int) ->
+       match Int.lt index.[v] 0 with
+       | true -> strong v
+       | false -> ());
+  let idle = Int.equal (Array.length st.*.stack) 0 in
+  let in_stack = Array.init n (fun (_ : int) -> false) in
+  Array.iter (fun (m : ptr[Node_meta.t]) -> in_stack.[ix m] <- true) st.*.stack;
+  let heap_count = Ptr.make 0 in
+  iteri
+    (fun (h : int) (b : array[ptr[Node_meta.t]]) ->
+       iteri
+         (fun (i : int) (m : ptr[Node_meta.t]) ->
+            heap_count.* <- Int.add heap_count.* 1;
+            match Int.equal m.*.heap_index i with
+            | false -> Array.push out (Violation.Heap m.*.id)
+            | true ->
+              match Int.equal (height m) h with
+              | true -> ()
+              | false -> Array.push out (Violation.Heap m.*.id))
+         b)
+    st.*.heap;
+  let obs_count = Array.init n (fun (_ : int) -> 0) in
+  iteri
+    (fun (i : int) (e : ptr[Observer_entry.t]) ->
+       obs_count.[ix e.*.meta] <- Int.add obs_count.[ix e.*.meta] 1;
+       match Int.equal e.*.index i with
+       | true -> ()
+       | false -> Array.push out (Violation.Observers e.*.meta.*.id))
+    st.*.observers;
+  (match Int.equal heap_count.* st.*.heap_size with
+   | true -> ()
+   | false -> Array.push out (Violation.Heap (-1)));
+  (match settled st with
+   | true ->
+     (match Int.equal (Array.length st.*.pending) 0 with
+      | true -> ()
+      | false -> Array.push out Violation.Pending_when_settled)
+   | false -> ());
+  each
+    (fun (v : int) ->
+       let m = nodes.[v] in
+       let id = m.*.id in
+       let necessary = is_necessary m in
+       (* Necessity. *)
+       (* A component waiting to be split may keep members necessary that
+          no longer are. *)
+       (match
+          (match Bool_ord.equal necessary needed.[v] with
+           | true -> true
+           | false -> m.*.comp.*.needs_split)
+        with
+        | true -> ()
+        | false ->
+          match necessary with
+          | true -> Array.push out (Violation.Wrongly_necessary id)
+          | false -> Array.push out (Violation.Not_necessary id));
+       (match Int.equal (count_support m.*.comp) m.*.comp.*.support with
+        | true -> ()
+        | false -> Array.push out (Violation.Support id));
+       (* Components are the strongly connected components. *)
+       (match idle with
+        | false -> ()
+        | true ->
+          let same_scc_size =
+            Int.equal (Array.length m.*.comp.*.members) scc_size.[scc.[v]]
+          in
+          let all_same =
+            Array.fold_left
+              (fun acc (x : ptr[Node_meta.t]) ->
+                 match acc with
+                 | false -> false
+                 | true -> Int.equal scc.[ix x] scc.[v])
+              true
+              m.*.comp.*.members
+          in
+          let member =
+            Array.fold_left
+              (fun acc (x : ptr[Node_meta.t]) ->
+                 match acc with
+                 | true -> true
+                 | false -> same x m)
+              false
+              m.*.comp.*.members
+          in
+          match (same_scc_size, all_same, member) with
+          | true, true, true -> ()
+          | _ -> Array.push out (Violation.Component_not_scc id));
+       (* Edges, linked exactly while necessary, and heights. *)
+       iteri
+         (fun (j : int) (d : Dep.t) ->
+            let linked =
+              match Int.ge d.parent_index 0 with
+              | false -> false
+              | true ->
+                match Int.lt d.parent_index (Array.length d.node.*.parents) with
+                | false -> false
+                | true ->
+                  let p = d.node.*.parents.[d.parent_index] in
+                  match same p.node m with
+                  | false -> false
+                  | true -> Int.equal p.dep_index j
+            in
+            (match Bool_ord.equal linked necessary with
+             | true -> ()
+             | false -> Array.push out (Violation.Unlinked (id, d.node.*.id)));
+            (match necessary with
+             | false -> ()
+             | true ->
+               match same_comp m d.node with
+               | true -> ()
+               | false ->
+                 match Int.gt (height m) (height d.node) with
+                 | true -> ()
+                 | false ->
+                   Array.push out (Violation.Height (id, d.node.*.id)));
+            match (settled st, necessary, m.*.state) with
+            | true, true, Node_state.Clean ->
+              (match
+                 (match same_cycle m d.node with
+                  | true -> false
+                  | false -> Int.gt d.node.*.changed_at m.*.checked_at)
+               with
+               | true ->
+                 Array.push
+                   out
+                   (Violation.Changed_under_clean (id, d.node.*.id))
+               | false -> ())
+            | _ -> ())
+         m.*.deps;
+       iteri
+         (fun (i : int) (p : Parent.t) ->
+            let ok =
+              match is_necessary p.node with
+              | false -> false
+              | true ->
+                match Int.lt p.dep_index (Array.length p.node.*.deps) with
+                | false -> false
+                | true ->
+                  let d = p.node.*.deps.[p.dep_index] in
+                  match same d.node m with
+                  | false -> false
+                  | true -> Int.equal d.parent_index i
+            in
+            match ok with
+            | true -> ()
+            | false ->
+              Array.push out (Violation.Stray_parent (id, p.node.*.id)))
+         m.*.parents;
+       (* Dependencies are the distinct reads, in order of first read. *)
+       (match m.*.on_stack with
+        | true -> ()
+        | false ->
+          let distinct : array[ptr[Node_meta.t]] = [||] in
+          Array.iter
+            (fun (r : ptr[Node_meta.t]) ->
+               let seen =
+                 Array.fold_left
+                   (fun acc (x : ptr[Node_meta.t]) ->
+                      match acc with
+                      | true -> true
+                      | false -> same x r)
+                   false
+                   distinct
+               in
+               match seen with
+               | true -> ()
+               | false -> Array.push distinct r)
+            m.*.reads;
+          let ok =
+            match Int.equal (Array.length distinct) (Array.length m.*.deps) with
+            | false -> false
+            | true ->
+              let k = Array.length distinct in
+              let loop i =
+                match Int.lt i k with
+                | false -> true
+                | true ->
+                  match same distinct.[i] m.*.deps.[i].node with
+                  | false -> false
+                  | true -> loop (Int.add i 1)
+              in
+              loop 0
+          in
+          match ok with
+          | true -> ()
+          | false -> Array.push out (Violation.Deps_not_reads id));
+       (* The stack and the heap. *)
+       let running =
+         match m.*.state with
+         | Node_state.Verifying | Node_state.Running -> true
+         | Node_state.Clean | Node_state.Stale -> false
+       in
+       let clean =
+         match m.*.state with
+         | Node_state.Clean -> true
+         | Node_state.Stale | Node_state.Verifying | Node_state.Running -> false
+       in
+       (* A node on the stack is [Stale] until it starts. *)
+       let stack_ok =
+         match (Bool_ord.equal m.*.on_stack in_stack.[v], m.*.on_stack) with
+         | false, _ -> false
+         | true, true -> Bool_ord.equal clean false
+         | true, false -> Bool_ord.equal running false
+       in
+       (match stack_ok with
+        | true -> ()
+        | false -> Array.push out (Violation.Stack id));
+       let should_heap =
+         match (necessary, m.*.state, m.*.on_stack) with
+         | true, Node_state.Stale, false -> true
+         | _ -> false
+       in
+       (match Bool_ord.equal should_heap (Recompute_heap.mem m) with
+        | true -> ()
+        | false -> Array.push out (Violation.Heap id));
+       (match (settled st, necessary, m.*.state, m.*.cycle_answered) with
+        | true, true, Node_state.Clean, false ->
+          (match Int.gt (Array.length m.*.comp.*.members) 1 with
+           | true -> Array.push out (Violation.Not_computed_on_cycle id)
+           | false -> ())
+        | _ -> ());
+       (match (settled st, necessary, is_leaf m, m.*.state) with
+        | true, true, false, Node_state.Clean -> ()
+        | true, true, false, _ ->
+          Array.push out (Violation.Not_clean_when_settled id)
+        | _ -> ());
+       (* Observers. *)
+       let entries_ok =
+         match Int.equal (Array.length m.*.observer_entries) m.*.observers with
+         | false -> false
+         | true ->
+           let k = Array.length m.*.observer_entries in
+           let loop i =
+             match Int.lt i k with
+             | false -> true
+             | true ->
+               let e = m.*.observer_entries.[i] in
+               match
+                 (Int.equal e.*.node_index i, same e.*.meta m, e.*.active)
+               with
+               | true, true, true -> loop (Int.add i 1)
+               | _ -> false
+           in
+           loop 0
+       in
+       match (entries_ok, Int.equal obs_count.[v] m.*.observers) with
+       | true, true -> ()
+       | _ -> Array.push out (Violation.Observers id));
+  out

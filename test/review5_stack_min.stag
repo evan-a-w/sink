@@ -1,0 +1,143 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 5: [stack_min.[i]] must be at most the height of every necessary
+   node of [stack.[0..i]] (the frontier relies on it, and since d7ad5c3 so
+   does [became_necessary_members], which no longer takes a dependency on
+   the stack as stale). [reassign] (a split) sets the new components'
+   heights directly, without [set_height]'s [refresh_stack_min], and a split
+   can happen with a member on the stack ([settle_read] from the running
+   member). {m, p} is a cycle of height 11 (m reads a chain of 10 while s is
+   odd). s turns even and t changes: p runs, reads m (pushed: it drops p
+   and the chain, so the split waits), then reads u: the split puts p alone
+   at height 2, its [stack_min] entry staying 11. Checked after every step
+   (nothing prints when it holds). *)
+let check_stack_min (n : I.t[int]) (step : int) =
+  let st = (Sink.Handle.meta n).*.st in
+  let stack = st.*.stack in
+  let mins = st.*.stack_min in
+  let loop (i : int) (least : int) =
+    match Int.lt i (Array.length stack) with
+    | false -> ()
+    | true ->
+      let m = stack.[i] in
+      let h =
+        match Int.gt m.*.comp.*.support 0 with
+        | true -> m.*.comp.*.height
+        | false -> Core.Int.max_value
+      in
+      let nonrec least = Core.Int.min least h in
+      (match Int.gt mins.[i] least with
+       | false -> ()
+       | true ->
+         print_endline
+           (Core.String.concat
+              ""
+              [
+                "step ";
+                Int.to_string step;
+                ": stack_min.[";
+                Int.to_string i;
+                "] = ";
+                Int.to_string mins.[i];
+                " > least necessary height ";
+                Int.to_string least;
+                " (node ";
+                Int.to_string m.*.id;
+                ")";
+              ]));
+      loop (Int.add i 1) least
+  in
+  loop 0 Core.Int.max_value
+
+let%expect_test "stack_min after a split under a running member" =
+  let st = I.State.create () in
+  let s = I.Var.create st 1 in
+  let t = I.Var.create st 0 in
+  let u = I.Var.create st 0 in
+  let ws = I.Var.watch s in
+  let wt = I.Var.watch t in
+  let wu = I.Var.watch u in
+  let chain =
+    let loop (i : int) (x : I.t[int]) =
+      match Int.lt i 10 with
+      | false -> x
+      | true -> loop (Int.add i 1) (I.map x (fun y -> Int.add y 1))
+    in
+    loop 0 (I.Var.watch (I.Var.create st 0))
+  in
+  let cell : array[I.t[int]] = [||] in
+  let shared = Shared.make cell in
+  let m =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let k = yield_from (I.read ws) () in
+         match Int.equal (Int.rem k 2) 1 with
+         | true ->
+           (let c = yield_from (I.read chain) () in
+            let q = yield_from (I.read_result (Shared.get shared).[0]) () in
+            match q with
+            | I.Value.Value v -> Int.add c v
+            | I.Value.Error _ | I.Value.Cycle -> c)
+         | false -> k)
+  in
+  let p =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let a = yield_from (I.read wt) () in
+         let b =
+           match yield_from (I.read_result m) () with
+           | I.Value.Value v -> v
+           | I.Value.Error _ | I.Value.Cycle -> -1
+         in
+         let c = yield_from (I.read wu) () in
+         Int.add a (Int.add b c))
+  in
+  Array.push cell p;
+  let om = I.Observer.create m in
+  let op = I.Observer.create p in
+  I.State.stabilize st;
+  U.print_obs "m" om;
+  U.print_obs "p" op;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "heights: m ";
+         Int.to_string (I.height m);
+         " p ";
+         Int.to_string (I.height p);
+       ]);
+  I.Var.set s 2;
+  I.Var.set t 5;
+  let loop (k : int) =
+    match I.State.stabilize_with_fuel st 1 with
+    | `Done -> ()
+    | `Incomplete ->
+      check_stack_min p k;
+      loop (Int.add k 1)
+  in
+  loop 0;
+  U.print_obs "m" om;
+  U.print_obs "p" op;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "heights: m ";
+         Int.to_string (I.height m);
+         " p ";
+         Int.to_string (I.height p);
+       ]);
+  U.check_invariants st;
+  [%expect {|
+    m = Cycle
+    p = Cycle
+    heights: m 11 p 11
+    m = 2
+    p = 7
+    heights: m 1 p 2
+    |}]

@@ -1,0 +1,21 @@
+(* The states whose node bodies are running, innermost last (a body may
+   stabilize another state), and the source of state ids: the only state
+   shared by all graphs. *)
+
+val fresh_state_id : unit -> int
+
+(* Runs [f] as a step of the node's body: it is its state's running node,
+   and its state the innermost running one. *)
+val step : ptr[Graph.Node_meta.t] -> (unit -> 'r) -> 'r
+
+(* The node whose body is running innermost. *)
+val node : unit -> option[ptr[Graph.Node_meta.t]]
+val is_running : ptr[Graph.Node_meta.t] -> bool
+
+(* Raises [Graph.Read_error.Foreign_state] unless the states are the same. *)
+val same_state : ptr[Graph.State_data.t] -> ptr[Graph.State_data.t] -> unit
+
+(* The node whose body reads the given node: the innermost running node.
+   Raises [Graph.Read_error.Outside_computation] if none, [Graph.Read_error.Foreign_state] if
+   it is of another state. *)
+val reader : ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t]
