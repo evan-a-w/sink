@@ -57,7 +57,9 @@ let%expect_test "an error poisons only its dependents" =
     |}];
   (match I.Observer.value_exn oq with
    | _ -> ()
-   | exception Failure s -> U.log s);
+   | exception exn_ ->
+     let s = U.exn_message exn_ in
+     U.log s);
   [%expect {| division by zero |}];
   (* Recovery: the error goes when its cause does. *)
   I.Var.set b 5;

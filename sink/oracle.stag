@@ -233,6 +233,24 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
        (match Int.equal (count_support m.*.comp) m.*.comp.*.support with
         | true -> ()
         | false -> Array.push out (Violation.Support id));
+       (match m.*.comp.*.cycle with
+        | None -> ()
+        | Some y ->
+          let n =
+            Array.fold_left
+              (fun n (x : ptr[Node_meta.t]) ->
+                 match x.*.state with
+                 | Node_state.Clean -> n
+                 | Node_state.Stale
+                 | Node_state.Verifying
+                 | Node_state.Running ->
+                   Int.add n 1)
+              0
+              m.*.comp.*.members
+          in
+          match Int.equal n y.*.unsettled with
+          | true -> ()
+          | false -> Array.push out (Violation.Unsettled id));
        (* Components are the strongly connected components. *)
        (match idle with
         | false -> ()

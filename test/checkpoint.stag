@@ -269,8 +269,8 @@ let%expect_test "frames too large are not checkpointed" =
     recomputes=2 restores=0 snapshots=0 cycles=0
     |}]
 
-(* Expert nodes default to [Off] (an effect before a checkpoint would not be
-   replayed): they resume from their checkpoints only if asked. *)
+(* Expert nodes default to [Explicit]: they resume only from their own
+   checkpoints (an effect before one is not replayed). *)
 let%expect_test "explicit checkpoints in an expert node" =
   let st = I.State.create_with_config (config 1 4096 8) in
   let a = I.Var.create st 1 in
@@ -278,9 +278,8 @@ let%expect_test "explicit checkpoints in an expert node" =
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
   let n =
-    I.Expert.node_with_options
+    I.Expert.node
       st
-      {(I.Node_options.default ()) with checkpoint = I.Checkpoint_mode.Explicit}
       (fun (_ : unit) =>
          U.log "effect 1";
          let x = yield_from (I.read wa) () in

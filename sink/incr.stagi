@@ -10,7 +10,7 @@ type t['a] = Handle.t['a]
 
 (* [Foreign_state]: a node read by, or made to depend on, a node of another
    state. [Outside_computation]: a read not from a node's body. *)
-module Read_error = Graph.Read_error
+module Usage_error = Graph.Usage_error
 
 val id : t['a] -> int
 val height : t['a] -> int
@@ -46,10 +46,22 @@ module State : sig
 
   type t
 
+  (* Raises [Usage_error.Invalid_config] unless [Config.is_valid]. *)
   val create_with_config : Config.t -> t
   val create : unit -> t
   val stabilize : t -> unit
-  val stabilize_with_fuel : t -> int -> [`Done | `Incomplete]
+  module Outcome = Graph.Outcome
+
+  (* Runs at most [fuel] steps: a verification, or a body's resume (until
+     its next read of a node not up to date, [checkpoint] or [poll]). *)
+  val stabilize_with_fuel : t -> int -> Outcome.t
+
+  (* Abandons the stabilization in progress, if any (from a body or cutoff:
+     once the running step is done). Values computed so far are kept;
+     abandoned computations keep their checkpoints from before the read
+     they restarted from; handlers run only when a stabilization finishes.
+     Observers can't be read until one does. *)
+  val cancel : t -> unit
   val is_stabilizing : t -> bool
   val stabilization_num : t -> int
   val stats : t -> Stats.t
@@ -97,8 +109,13 @@ val read_result : t['a] -> (unit =[req]=> Value.t['a])[_ : Copy]
 val read_with : t['a] -> ('a @ local read_only -> 'b) -> (unit =[req]=> 'b)[_ : Copy]
 val checkpoint : unit -> (unit =[req]=> unit)[_ : Copy]
 
+(* Yields to the scheduler: costs a unit of fuel, so a stabilization can
+   pause (or be cancelled) within a long body; it counts as work towards an
+   adaptive checkpoint. *)
+val poll : unit -> (unit =[req]=> unit)[_ : Copy]
+
 (* Where a recomputation may resume instead of restarting: [node]s default
-   to [Adaptive], [Expert] nodes to [Off]. *)
+   to [Adaptive], [Expert.node]s to [Explicit]. *)
 module Checkpoint_mode = Graph.Checkpoint_mode
 
 module Node_options : sig
@@ -178,15 +195,10 @@ module Signal : sig
 end
 
 module Expert : sig
-  (* Nodes whose bodies may have effects: checkpointed only at explicit
-     [checkpoint ()]s, unless [Node_options.checkpoint]. *)
-  val node_with_options
-    :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
-    -> State.t
-    -> Node_options.t['a]
-    -> C.t
-    -> Handle.t['a]
-
+  (* A node whose body may have effects before its reads: it resumes only
+     from its own [checkpoint ()]s, by which its author asserts that what
+     came before need not be replayed ([Checkpoint_mode.Explicit]; other
+     modes through [node_with_options]). *)
   val node
     :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
     -> State.t

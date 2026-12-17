@@ -24,6 +24,8 @@ module Run = Graph.Run
 
 module Status = Graph.Status
 
+module Outcome = Graph.Outcome
+
 module State_data = Graph.State_data
 
 module Checkpoint_mode = Graph.Checkpoint_mode
@@ -76,6 +78,12 @@ let busy_cycle (m : ptr[Node_meta.t]) =
   | false -> false
   | true -> Int.gt (Array.length c.*.members) 1
 
+(* [m] is on a cycle with a member not [Clean]. *)
+let unsettled_cycle (m : ptr[Node_meta.t]) =
+  match m.*.comp.*.cycle with
+  | None -> false
+  | Some y -> Int.gt y.*.unsettled 0
+
 (* [d] reaches the top of the stack: it is on it (the nodes above it wait
    each on the next), or on a cycle with a node on it. *)
 let waits_on_reader (d : ptr[Node_meta.t]) =
@@ -104,6 +112,37 @@ let fresh (m : ptr[Node_meta.t]) =
   | true -> true
   | false -> Int.gt m.*.checked_at m.*.st.*.stale_at
 
+let is_settled_state (s : Node_state.t) =
+  match s with
+  | Node_state.Clean -> true
+  | Node_state.Stale | Node_state.Verifying | Node_state.Running -> false
+
+(* The one way a node's state changes: it keeps its cycle's [unsettled]
+   count. *)
+let set_state (m : ptr[Node_meta.t]) (s : Node_state.t) =
+  (match m.*.comp.*.cycle with
+   | None -> ()
+   | Some y ->
+     match (is_settled_state m.*.state, is_settled_state s) with
+     | true, false -> y.*.unsettled <- Int.add y.*.unsettled 1
+     | false, true -> y.*.unsettled <- Int.sub y.*.unsettled 1
+     | true, true | false, false -> ());
+  m.*.state <- s
+
+(* Sets [c]'s [unsettled] count from its members (once they are its). *)
+let count_unsettled (c : ptr[Component.t]) =
+  match c.*.cycle with
+  | None -> ()
+  | Some y ->
+    y.*.unsettled <-
+      Array.fold_left
+        (fun n (x : ptr[Node_meta.t]) ->
+           match is_settled_state x.*.state with
+           | true -> n
+           | false -> Int.add n 1)
+        0
+        c.*.members
+
 (* A value stopped holding: the nodes checked before are no longer known up
    to date (unless below the frontier). *)
 let invalidated (st : ptr[State_data.t]) = st.*.stale_at <- Graph.fresh_stamp st
@@ -111,9 +150,9 @@ let invalidated (st : ptr[State_data.t]) = st.*.stale_at <- Graph.fresh_stamp st
 (* The one way a node becomes [Stale]. Marking a node stale doesn't make
    others out of date: what made it stale did ([invalidated]), or it was
    only not known up to date. *)
-let set_stale (m : ptr[Node_meta.t]) = m.*.state <- Node_state.Stale
+let set_stale (m : ptr[Node_meta.t]) = set_state m Node_state.Stale
 
-(* Up to date: a leaf, or, not on a busy cycle, a necessary [Clean] node
+(* Up to date: a leaf, or, not on a busy or unsettled cycle, a necessary [Clean] node
    that is [fresh], or an unnecessary one verified since the last time
    a node could have become out of date ([verify_epoch]: the stabilization's
    start, or a node recomputed again within it). *)
@@ -126,10 +165,15 @@ let is_clean (m : ptr[Node_meta.t]) =
        match busy_cycle m with
        | true -> false
        | false ->
-         match is_necessary m with
-         | true -> fresh m
+         match unsettled_cycle m with
+         | true -> false
          | false ->
-           Int.equal (Graph.computed_exn m).*.verified_at m.*.st.*.verify_epoch)
+           match is_necessary m with
+           | true -> fresh m
+           | false ->
+             Int.equal
+               (Graph.computed_exn m).*.verified_at
+               m.*.st.*.verify_epoch)
   | Node_state.Stale | Node_state.Verifying | Node_state.Running -> false
 
 module Read = struct
@@ -261,13 +305,16 @@ let fresh_comp
   match Array.length members with
   | 1 -> Graph.reset_own st members.[0]
   | _ ->
-    Ptr.make
-      {(Graph.singleton st) with
-        members = members;
-        cycle = Some (Graph.new_cycle_data st);
-      }
+    let c =
+      Ptr.make
+        {(Graph.singleton st) with
+          members = members;
+          cycle = Some (Graph.new_cycle_data st);
+        }
+    in
+    count_unsettled c;
+    c
 
-(* Sets [c]'s height, moving its members in the recompute heap. *)
 (* The [stack_min] entry for [m] pushed on the stack. A necessary node
    depends only on necessary ones, so unnecessary ones don't bound the
    frontier; one becoming necessary on the stack, or lowered, refreshes the
@@ -289,6 +336,7 @@ let refresh_stack_min (st : ptr[State_data.t]) =
        Array.push st.*.stack_min (stack_min_with st m))
     st.*.stack
 
+(* Sets [c]'s height, moving its members in the recompute heap. *)
 let set_height (st : ptr[State_data.t]) (c : ptr[Component.t]) (h : int) =
   let old = c.*.height in
   c.*.height <- h;
@@ -1006,6 +1054,7 @@ let promote (st : ptr[State_data.t]) (c : ptr[Component.t]) : ptr[Component.t] =
       }
   in
   x.*.comp <- p;
+  count_unsettled p;
   p
 
 let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
@@ -1108,6 +1157,11 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
         | false -> ());
        x.*.comp <- big;
        Array.push big.*.members x;
+       (match is_settled_state x.*.state with
+        | true -> ()
+        | false ->
+          let y = Graph.cycle_exn big in
+          y.*.unsettled <- Int.add y.*.unsettled 1);
        let n = edge_count x in
        let loop i =
          match Int.lt i n with
@@ -1184,13 +1238,8 @@ let found_cycle (st : ptr[State_data.t]) (d : ptr[Node_meta.t]) =
   st.*.stats.cycles <- Int.add st.*.stats.cycles 1;
   merge_cycle st d
 
-(* Once none of a cycle's members is on the stack, its component is split
-   into the strongly connected components its edges now make. *)
-(* Splits [c] into the strongly connected components of its edges (with
-   the running members' new reads), if they're several. Members computed as
-   if on a cycle run again (persistent operators are resumed; a running one
-   once it's done), and nodes verified against them in this stabilization
-   are verified again. *)
+(* [m] reads [d], of another component: if [d] is on a cycle, its value was
+   relied on outside it (see [split_comp]). *)
 let note_read_out (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
   match same_comp m d with
   | true -> ()
@@ -1199,6 +1248,11 @@ let note_read_out (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
     | Some c -> c.*.read_out_at <- Graph.fresh_stamp m.*.st
     | None -> ()
 
+(* Splits [c] into the strongly connected components of its edges (with
+   the running members' new reads), if they're several. Members computed as
+   if on a cycle run again (persistent operators are resumed; a running one
+   once it's done), and nodes verified against them in this stabilization
+   are verified again. *)
 let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
   Graph.set_needs_split c false;
   match Int.gt (Array.length c.*.members) 1 with
@@ -1315,9 +1369,8 @@ let may_snapshot (m : ptr[Node_meta.t]) =
     match Int.gt config.max_checkpoints_per_node 0 with
     | false -> false
     | true ->
-      Int.le
-        (Graph.computed_exn m).*.frame_bytes
-        config.max_checkpoint_frame_bytes
+      let module R = (val runner_exn m : RUNNER) in
+      Int.le R.frame_bytes config.max_checkpoint_frame_bytes
 
 let wants_checkpoint (m : ptr[Node_meta.t]) =
   match (Graph.computed_exn m).*.checkpoint with
@@ -1506,7 +1559,7 @@ let commit (m : ptr[Node_meta.t]) =
    split), a dependency became [Stale] since it read it, or one it read
    changed ([rerun]). *)
 let become_clean (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
-  m.*.state <- Node_state.Clean;
+  set_state m Node_state.Clean;
   pop st;
   let stale =
     match (Graph.computed_exn m).*.force_recompute with
@@ -1558,7 +1611,9 @@ let handle_need (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) (fresh : bool) =
   match Int.equal d.*.st.*.id st.*.id with
   | false ->
     let module R = (val runner_exn m : RUNNER) in
-    finish_running m (R.fail &R.co Graph.Read_error.Foreign_state)
+    finish_running
+      m
+      (R.fail &R.co (Graph.Usage_error.Raised Graph.Usage_error.Foreign_state))
   | true ->
     (match fresh with
      | true ->
@@ -1586,16 +1641,19 @@ let handle_need (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) (fresh : bool) =
 let start_running (m : ptr[Node_meta.t]) (k : int) =
   let st = m.*.st in
   st.*.stats.recomputes <- Int.add st.*.stats.recomputes 1;
-  m.*.state <- Node_state.Running;
+  set_state m Node_state.Running;
   (Graph.computed_exn m).*.cycle_answered <- false;
   (Graph.computed_exn m).*.work <- 0;
   drop_new_reads m;
+  let x = Graph.computed_exn m in
   let nonrec k =
-    match (Graph.computed_exn m).*.force_recompute with
+    match x.*.force_recompute with
     | true -> -1
-    | false -> k
+    | false -> Core.Int.min k x.*.owed
   in
-  (Graph.computed_exn m).*.force_recompute <- false;
+  x.*.force_recompute <- false;
+  x.*.owed <- Core.Int.max_value;
+  x.*.started_from <- k;
   let copy_reads (n : int) =
     let old = (Graph.computed_exn m).*.reads in
     let loop i =
@@ -1632,6 +1690,12 @@ let run_step (m : ptr[Node_meta.t]) =
   match Running.step m (fun _ -> R.step &R.co) with
   | Run.Need d -> handle_need m d true
   | Run.Checkpoint -> snapshot m None
+  | Run.Poll ->
+    (let x = Graph.computed_exn m in
+     x.*.work <- Int.add x.*.work 1;
+     match wants_checkpoint m with
+     | true -> snapshot m None
+     | false -> ())
   | Run.Done changed -> finish_running m changed
 
 (* Checks [m]'s reads in order: the first that changed, or that is on the
@@ -1641,33 +1705,38 @@ let verify_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
   let i = (Graph.computed_exn m).*.verify_index in
   let reads = (Graph.computed_exn m).*.reads in
-  match Int.lt i (Array.length reads) with
+  match Int.ge i (Graph.computed_exn m).*.owed with
+  | true -> start_running m i
   | false ->
-    (Graph.computed_exn m).*.verified_at <- st.*.verify_epoch;
-    become_clean st m
-  | true ->
-    let c = reads.[i] in
-    tick st;
-    settle_read m c;
-    match classify m c with
-    | Read.Ready ->
-      (note_read_out m c;
-       let changed =
-         match Int.gt c.*.changed_at (Graph.computed_exn m).*.recomputed_at with
-         | true -> true
-         | false ->
-           (* [m] joined [c]'s cycle since it ran. *)
-           match same_cycle m c with
-           | true -> Bool.not (Graph.computed_exn m).*.cycle_answered
-           | false -> false
-       in
-       match changed with
-       | true -> start_running m i
-       | false -> (Graph.computed_exn m).*.verify_index <- Int.add i 1)
-    | Read.Cycle -> start_running m i
-    | Read.Pending ->
-      set_stale c;
-      push st c
+    match Int.lt i (Array.length reads) with
+    | false ->
+      (Graph.computed_exn m).*.verified_at <- st.*.verify_epoch;
+      become_clean st m
+    | true ->
+      let c = reads.[i] in
+      tick st;
+      settle_read m c;
+      match classify m c with
+      | Read.Ready ->
+        (note_read_out m c;
+         let changed =
+           match
+             Int.gt c.*.changed_at (Graph.computed_exn m).*.recomputed_at
+           with
+           | true -> true
+           | false ->
+             (* [m] joined [c]'s cycle since it ran. *)
+             match same_cycle m c with
+             | true -> Bool.not (Graph.computed_exn m).*.cycle_answered
+             | false -> false
+         in
+         match changed with
+         | true -> start_running m i
+         | false -> (Graph.computed_exn m).*.verify_index <- Int.add i 1)
+      | Read.Cycle -> start_running m i
+      | Read.Pending ->
+        set_stale c;
+        push st c
 
 let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   match is_clean m with
@@ -1682,7 +1751,7 @@ let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
          match (Graph.computed_exn m).*.force_recompute with
          | true -> start_running m (-1)
          | false ->
-           m.*.state <- Node_state.Verifying;
+           set_state m Node_state.Verifying;
            (Graph.computed_exn m).*.verify_index <- 0)
     | Node_state.Verifying -> verify_step m
     | Node_state.Running -> run_step m
@@ -1708,7 +1777,7 @@ let mutated (st : ptr[State_data.t]) = st.*.mutated_at <- Graph.fresh_stamp st
 (* Stabilized, and nothing changed since. *)
 let settled (st : ptr[State_data.t]) =
   match st.*.status with
-  | Status.Stabilizing -> false
+  | Status.Stabilizing | Status.Cancelled -> false
   | Status.Idle | Status.Running_handlers ->
     Int.lt st.*.mutated_at st.*.settled_from
 
@@ -1739,13 +1808,15 @@ let fire_one (first : ptr[option[exn]]) (hs : array[Handler.t]) (i : int) =
 let end_stabilization (st : ptr[State_data.t]) =
   st.*.status <- Status.Running_handlers;
   st.*.settled_from <- st.*.started_at;
+  let since = st.*.committed_at in
+  st.*.committed_at <- Graph.fresh_stamp st;
   let changed = Array.copy st.*.changed in
   Array.clear st.*.changed;
   st.*.changed_epoch <- Int.add st.*.changed_epoch 1;
   let first : ptr[option[exn]] = Ptr.make None in
   Array.iter
     (fun (m : ptr[Node_meta.t]) ->
-       let now = Int.gt m.*.changed_at st.*.started_at in
+       let now = Int.gt m.*.changed_at since in
        let entries = Array.copy (Graph.observer_entries m) in
        Array.iter
          (fun (e : ptr[Observer_entry.t]) ->
@@ -1775,12 +1846,12 @@ let end_stabilization (st : ptr[State_data.t]) =
   | None -> ()
   | Some e -> raise e
 
-(* After an exception escaped a step, the interrupted computations are
-   abandoned: the stabilization is left paused at a consistent point. A
-   computation that can rewind restarts from its start; a persistent
-   operator keeps the reads it made, committed, and is resumed. *)
-let abort (st : ptr[State_data.t]) =
-  st.*.current <- None;
+(* Abandons the computations on the stack, leaving the graph at a
+   consistent point. A computation that can rewind forgets its uncommitted
+   reads and the snapshots taken after the read it started from, and owes a
+   rerun from there; a persistent operator keeps the reads it made,
+   committed, and is resumed. *)
+let abandon_stack (st : ptr[State_data.t]) =
   st.*.verify_epoch <- Graph.fresh_stamp st;
   invalidated st;
   let stack = Array.copy st.*.stack in
@@ -1791,10 +1862,16 @@ let abort (st : ptr[State_data.t]) =
       let m = st.*.stack.[Int.sub (Array.length st.*.stack) 1] in
       (match m.*.state with
        | Node_state.Running ->
-         (match rewinds m with
-          | true -> drop_new_reads m
-          | false -> commit m);
-         (Graph.computed_exn m).*.force_recompute <- true
+         (let x = Graph.computed_exn m in
+          match rewinds m with
+          | true ->
+            drop_new_reads m;
+            let module R = (val x.*.runner : RUNNER) in
+            R.forget_after &R.co x.*.started_from;
+            x.*.owed <- Core.Int.min x.*.owed x.*.started_from
+          | false ->
+            commit m;
+            x.*.force_recompute <- true)
        | Node_state.Clean | Node_state.Stale | Node_state.Verifying -> ());
       set_stale m;
       pop st;
@@ -1805,51 +1882,84 @@ let abort (st : ptr[State_data.t]) =
 
 let check_not_running (st : ptr[State_data.t]) =
   let busy =
-    match st.*.current with
-    | Some _ -> true
-    | None ->
+    match st.*.in_slice with
+    | true -> true
+    | false ->
       match st.*.status with
       | Status.Running_handlers -> true
-      | Status.Idle | Status.Stabilizing -> false
+      | Status.Idle | Status.Stabilizing | Status.Cancelled -> false
   in
   match busy with
-  | true -> raise (Failure "Incr: stabilize called during stabilization")
+  | true ->
+    raise
+      (Graph.Usage_error.Raised
+         Graph.Usage_error.Stabilize_during_stabilization)
   | false -> ()
 
+let cancelled (st : ptr[State_data.t]) =
+  st.*.cancel_requested <- false;
+  abandon_stack st;
+  st.*.status <- Status.Cancelled
+
+(* Abandons the stabilization in progress, if any: at once if it is paused,
+   else (from a body) once the running step is done. *)
+let cancel (st : ptr[State_data.t]) =
+  match st.*.status with
+  | Status.Idle | Status.Cancelled | Status.Running_handlers -> ()
+  | Status.Stabilizing ->
+    match st.*.in_slice with
+    | true -> st.*.cancel_requested <- true
+    | false -> cancelled st
+
 (* Runs at most [fuel] steps (each a verification step or a resume of a
-   node's body), returning whether the stabilization finished. *)
-let stabilize_with_fuel (st : ptr[State_data.t]) (fuel : int) : bool =
+   node's body). *)
+let stabilize_with_fuel (st : ptr[State_data.t]) (fuel : int) : Outcome.t =
   check_not_running st;
   let loop fuel =
     let n = Array.length st.*.stack in
-    match Int.equal n 0 with
-    | true ->
-      (match Recompute_heap.pop_min st with
-       | None -> true
-       | Some m ->
-         push st m;
-         loop fuel)
+    match st.*.cancel_requested with
+    | true -> Outcome.Cancelled
     | false ->
-      match Int.le fuel 0 with
-      | true -> false
+      match Int.equal n 0 with
+      | true ->
+        (match Recompute_heap.pop_min st with
+         | None -> Outcome.Done
+         | Some m ->
+           push st m;
+           loop fuel)
       | false ->
-        step_top st st.*.stack.[Int.sub n 1];
-        loop (Int.sub fuel 1)
+        match Int.le fuel 0 with
+        | true -> Outcome.Incomplete
+        | false ->
+          step_top st st.*.stack.[Int.sub n 1];
+          loop (Int.sub fuel 1)
   in
   let run _ =
     (match st.*.status with
-     | Status.Idle -> begin_stabilization st
+     | Status.Idle | Status.Cancelled -> begin_stabilization st
      | Status.Stabilizing | Status.Running_handlers -> ());
     loop fuel
   in
-  match run () with
-  | false -> false
-  | true ->
+  st.*.in_slice <- true;
+  let outcome =
+    match run () with
+    | o ->
+      st.*.in_slice <- false;
+      o
+    | exception e ->
+      st.*.in_slice <- false;
+      st.*.cancel_requested <- false;
+      abandon_stack st;
+      raise e
+  in
+  match outcome with
+  | Outcome.Incomplete -> Outcome.Incomplete
+  | Outcome.Cancelled ->
+    cancelled st;
+    Outcome.Cancelled
+  | Outcome.Done ->
     end_stabilization st;
-    true
-  | exception e ->
-    abort st;
-    raise e
+    Outcome.Done
 
 let stabilize (st : ptr[State_data.t]) =
   let _ = stabilize_with_fuel st Core.Int.max_value in

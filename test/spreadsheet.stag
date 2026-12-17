@@ -162,8 +162,10 @@ let%expect_test "on_update" =
   I.State.stabilize st;
   (match I.Observer.value o with
    | _ -> ()
-   | exception Failure s -> U.log s);
-  [%expect {| Incr.Observer: used after disallow_future_use |}]
+   | exception exn_ ->
+     let s = U.exn_message exn_ in
+     U.log s);
+  [%expect {| Usage_error.Observer_disallowed |}]
 
 let%expect_test "a long chain" =
   let st = I.State.create () in

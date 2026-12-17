@@ -1,0 +1,118 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 6: Expert.node defaulted to Off, ignoring the body's explicit
+   [checkpoint ()]s its documentation promised to resume from. *)
+let%expect_test "expert node: resumes from its explicit checkpoint" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let b = I.Var.create st 2 in
+  let wa = I.Var.watch a in
+  let wb = I.Var.watch b in
+  let n =
+    I.Expert.node
+      st
+      (fun (_ : unit) =>
+         U.log "effect 1";
+         let x = yield_from (I.read wa) () in
+         yield_from (I.checkpoint ()) ();
+         U.log "effect 2";
+         let y = yield_from (I.read wb) () in
+         Int.add x y)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  I.Var.set b 5;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  [%expect {|
+    effect 1
+    effect 2
+    effect 2
+    n = 6
+    recomputes=2 restores=1 snapshots=1 cycles=0
+    |}]
+
+(* A body that drops the observer keeping it (and its reader chain)
+   necessary, while it is running. *)
+let%expect_test "body disallows the observer of its own node" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let holder : ptr[option[I.Observer.t[int]]] = Ptr.make None in
+  let hs = Shared.make holder in
+  let mid = I.map wa (fun x -> Int.add x 1) in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read mid) () in
+         (match (Shared.get hs).* with
+          | Some o ->
+            (match Int.equal x 3 with
+             | true -> I.Observer.disallow_future_use o
+             | false -> ())
+          | None -> ());
+         let y = yield_from (I.read wa) () in
+         Int.add x y)
+  in
+  let o = I.Observer.create n in
+  holder.* <- Some o;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  I.Var.set a 2;
+  I.State.stabilize st;
+  U.check_invariants st;
+  print_endline
+    (match I.Debug.is_necessary n with
+     | true -> "necessary"
+     | false -> "unnecessary");
+  let o2 = I.Observer.create n in
+  I.Var.set a 5;
+  I.State.stabilize st;
+  U.print_obs "n again" o2;
+  U.check_invariants st;
+  [%expect {|
+    n = 3
+    unnecessary
+    n again = 11
+    |}]
+
+(* A body that observes a fresh node of its own state while running. *)
+let%expect_test "body creates an observer mid-run" =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let late = I.map wa (fun x -> Int.mul x 10) in
+  let made : ptr[option[I.Observer.t[int]]] = Ptr.make None in
+  let ms = Shared.make made in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let x = yield_from (I.read wa) () in
+         (match (Shared.get ms).* with
+          | None -> (Shared.get ms).* <- Some (I.Observer.create late)
+          | Some _ -> ());
+         x)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.check_invariants st;
+  (match made.* with
+   | Some ol -> U.print_obs "late" ol
+   | None -> ());
+  I.Var.set a 3;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  (match made.* with
+   | Some ol -> U.print_obs "late" ol
+   | None -> ());
+  U.check_invariants st;
+  [%expect {|
+    late = 10
+    n = 3
+    late = 30
+    |}]

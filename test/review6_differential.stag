@@ -1,0 +1,22 @@
+module I = Sink.Incr
+
+module H = Incr_harness.Review6_differential
+
+(* Review 6: two states side by side, with interleaved fuel slices,
+   [Nested] cells stabilizing the other state from within a body, per-node
+   checkpoint modes, explicit checkpoints and small snapshot caps. *)
+let%expect_test "review6 two states, fresh oracle" =
+  H.no_expert.* <- true;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 2; cells = 6; forward = 50} 1 8 6;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 4 8;
+  [%expect {|
+    checks=277 non-values=51 cycles=35 aborts=15 paused clean checks=427 pokes=114 refused=12 failing seeds=0
+    checks=308 non-values=80 cycles=29 aborts=18 paused clean checks=713 pokes=83 refused=6 failing seeds=0
+    |}]
+
+let%expect_test "review6 two states, experts" =
+  H.no_expert.* <- false;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 40} 1 4 8;
+  [%expect {| checks=293 non-values=46 cycles=18 aborts=12 paused clean checks=570 pokes=95 refused=3 failing seeds=0 |}]

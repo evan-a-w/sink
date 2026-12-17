@@ -15,13 +15,14 @@ let%expect_test "review3: a change queued between slices is pending when the sta
   I.State.stabilize st;
   I.Var.set v 10;
   (match I.State.stabilize_with_fuel st 1 with
-   | `Done -> print_endline "done in one step"
-   | `Incomplete -> print_endline "paused");
+   | I.State.Outcome.Done -> print_endline "done in one step"
+   | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
+     print_endline "paused");
   I.Var.set v 20;
   let loop _ =
     match I.State.stabilize_with_fuel st 1 with
-    | `Done -> ()
-    | `Incomplete -> loop ()
+    | I.State.Outcome.Done -> ()
+    | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled -> loop ()
   in
   loop ();
   U.print_obs "c" o;

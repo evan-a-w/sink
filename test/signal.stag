@@ -162,6 +162,6 @@ let%expect_test "an emitter only emits from its own operator" =
   U.print_obs "a" oa;
   [%expect {|
     a = 1
-    b = Error: Incr.Signal.emit: outside the operator it was given to
+    b = Error: Emit_outside_operator
     a = 2
     |}]

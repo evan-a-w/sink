@@ -67,7 +67,9 @@ let%expect_test "an expert node with manual dependencies" =
 let print_attempt (what : string) (f : unit -> int) =
   match f () with
   | v -> print_endline (Core.String.concat "" [what; ": "; Int.to_string v])
-  | exception Failure e -> print_endline (Core.String.concat "" [what; ": "; e])
+  | exception exn_ ->
+    let e = U.exn_message exn_ in
+    print_endline (Core.String.concat "" [what; ": "; e])
 
 (* A dependency's value is only read by the computation of the node it was
    added to, once the edge is in effect (the next stabilization): elsewhere
@@ -103,13 +105,13 @@ let%expect_test "expert dependencies are read only by their node's computation" 
   I.State.stabilize st;
   U.print_obs "n" o;
   [%expect {|
-    before stabilizing: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
+    before stabilizing: Usage_error.Dependency_read_outside_node
     n = 10
-    reads a dependency of another node = Error: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
-    after stabilizing: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
-    with_value outside: Incr.Expert.Dependency: read outside the computation of the node it is a dependency of
-    added to a second node: Incr.Expert.Node.add_dependency: already added to a node
-    removed from a node it isn't in: Incr.Expert.Node.remove_dependency: not a dependency of the node
+    reads a dependency of another node = Error: Dependency_read_outside_node
+    after stabilizing: Usage_error.Dependency_read_outside_node
+    with_value outside: Usage_error.Dependency_read_outside_node
+    added to a second node: Usage_error.Dependency_added_twice
+    removed from a node it isn't in: Usage_error.Dependency_not_added
     n = 20
     |}]
 

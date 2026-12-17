@@ -5,11 +5,7 @@ module U = Incr_harness.Util
 let attempt (what : string) (f : unit -> unit) =
   match f () with
   | () -> U.log (Core.String.concat "" [what; ": ok"])
-  | exception Failure s -> U.log (Core.String.concat "" [what; ": "; s])
-  | exception I.Read_error.Foreign_state ->
-    U.log (Core.String.concat "" [what; ": Foreign_state"])
-  | exception I.Read_error.Outside_computation ->
-    U.log (Core.String.concat "" [what; ": Outside_computation"])
+  | exception e -> U.log (Core.String.concat "" [what; ": "; U.exn_message e])
 
 (* A node of [b] reading [x], a node of [a]. *)
 let reader (b : I.State.t) (x : I.t[int]) : I.t[int] =
@@ -65,9 +61,9 @@ let%expect_test "combinators reject nodes of other states" =
     "map2, same state"
     (fun _ -> let _ = I.map2 xa xa (fun x y -> Int.add x y) in ());
   [%expect {|
-    map2: Foreign_state
-    both: Foreign_state
-    add_dependency: Foreign_state
+    map2: Usage_error.Foreign_state
+    both: Usage_error.Foreign_state
+    add_dependency: Usage_error.Foreign_state
     map2, same state: ok
     |}]
 
@@ -122,6 +118,6 @@ let%expect_test "a read outside any computation" =
        | Yield _ -> U.log "suspended"
        | Return _ -> U.log "returned");
   [%expect {|
-    resuming a read by hand: Outside_computation
-    read_result by hand: Outside_computation
+    resuming a read by hand: Usage_error.Outside_computation
+    read_result by hand: Usage_error.Outside_computation
     |}]

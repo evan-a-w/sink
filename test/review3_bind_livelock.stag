@@ -35,8 +35,8 @@ let%expect_test "review3: a bind making its rhs on a cycle livelocks" =
   let run (what : string) =
     let finished =
       match I.State.stabilize_with_fuel st 10000 with
-      | `Done -> true
-      | `Incomplete -> false
+      | I.State.Outcome.Done -> true
+      | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled -> false
     in
     print_endline
       (Core.String.concat

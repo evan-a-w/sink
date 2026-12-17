@@ -1,7 +1,11 @@
 val stabilize : ptr[Graph.State_data.t] -> unit
 
-(* Runs at most [fuel] steps, returning whether the stabilization finished. *)
-val stabilize_with_fuel : ptr[Graph.State_data.t] -> int -> bool
+(* Runs at most [fuel] steps. *)
+val stabilize_with_fuel : ptr[Graph.State_data.t] -> int -> Graph.Outcome.t
+
+(* Abandons the stabilization in progress (from a body: once its step is
+   done). *)
+val cancel : ptr[Graph.State_data.t] -> unit
 
 (* Runs [f] at the start of the next stabilization. *)
 val enqueue : ptr[Graph.State_data.t] -> (unit -> unit) -> unit

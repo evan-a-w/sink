@@ -60,14 +60,16 @@ let with_value_exn
   | Node_value.Value v -> f v
   | Node_value.Error e -> raise e
   | Node_value.Cycle -> raise Graph.Cycle_error
-  | Node_value.Unset -> raise (Failure "Incr: read of a node not computed yet")
+  | Node_value.Unset ->
+    raise (Graph.Usage_error.Raised Graph.Usage_error.Not_computed)
 
 let cache_exn (cell : ptr[Node_cell.t['a]]) : 'a =
   match cell.*.cache with
   | Node_value.Value v -> v
   | Node_value.Error e -> raise e
   | Node_value.Cycle -> raise Graph.Cycle_error
-  | Node_value.Unset -> raise (Failure "Incr: read of a node not computed yet")
+  | Node_value.Unset ->
+    raise (Graph.Usage_error.Raised Graph.Usage_error.Not_computed)
 
 let state (x : t['a]) : ptr[Graph.State_data.t] = (meta x).*.st
 

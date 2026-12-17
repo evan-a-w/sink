@@ -12,8 +12,8 @@ let%expect_test "review4 fresh oracle, small sheets" =
   H.sweep {H.Params.inputs = 2; cells = 6; forward = 50} 1 60 6;
   H.sweep {H.Params.inputs = 3; cells = 10; forward = 70} 1 30 10;
   [%expect {|
-    checks=2125 non-values=562 cycles=314 aborts=77 paused clean checks=3068 failing seeds=0
-    checks=3157 non-values=1164 cycles=412 aborts=119 paused clean checks=8026 failing seeds=0
+    checks=2174 non-values=555 cycles=353 aborts=105 paused clean checks=3447 failing seeds=0
+    checks=3372 non-values=1277 cycles=434 aborts=151 paused clean checks=9045 failing seeds=0
     |}]
 
 let%expect_test "review4 fresh oracle, wider sheets" =
@@ -22,21 +22,30 @@ let%expect_test "review4 fresh oracle, wider sheets" =
   H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 1 15 20;
   H.sweep {H.Params.inputs = 6; cells = 40; forward = 5} 1 6 20;
   [%expect {|
-    checks=5620 non-values=1390 cycles=385 aborts=295 paused clean checks=28518 failing seeds=0
-    checks=5262 non-values=814 cycles=164 aborts=670 paused clean checks=138023 failing seeds=0
+    checks=5571 non-values=1438 cycles=426 aborts=413 paused clean checks=37095 failing seeds=0
+    checks=5644 non-values=791 cycles=263 aborts=1847 paused clean checks=339484 failing seeds=0
     |}]
 
 (* Fuel slices (1..6 steps each) needed over a deep-sheet H.sweep, as a
-   progress metric (cc695dd needed 211130 here, inflated by its livelocks;
-   e01d6e8 20935). *)
+   progress metric (over seeds 1..2 before cancels were added: cc695dd
+   needed 211130, inflated by its livelocks; e01d6e8 20935). A cancel
+   discards the work in progress, so cancels raise the count. *)
 let%expect_test "review4 fuel slices" =
   H.no_expert.* <- false;
   H.slice_limit.* <- 100000;
   H.total_slices.* <- 0;
+  H.cancels.* <- 0;
   H.sweep {H.Params.inputs = 6; cells = 40; forward = 5} 1 10 20;
   print_endline
-    (Core.String.concat "" ["total slices "; Int.to_string H.total_slices.*]);
+    (Core.String.concat
+       ""
+       [
+         "total slices ";
+         Int.to_string H.total_slices.*;
+         ", cancels ";
+         Int.to_string H.cancels.*;
+       ]);
   [%expect {|
-    checks=8742 non-values=1224 cycles=201 aborts=821 paused clean checks=183765 failing seeds=0
-    total slices 16724
+    checks=9703 non-values=1230 cycles=336 aborts=2364 paused clean checks=421096 failing seeds=0
+    total slices 38838, cancels 1651
     |}]

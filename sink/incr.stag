@@ -19,7 +19,7 @@ type req = Req.t
 (* A node: one word, pointing at its cell. *)
 type t['a] = Handle.t['a]
 
-module Read_error = Graph.Read_error
+module Usage_error = Graph.Usage_error
 
 let id (x : t['a]) = (Handle.meta x).*.id
 let height (x : t['a]) = Scheduler.height (Handle.meta x)
@@ -32,7 +32,7 @@ module Value = struct
     | Node_value.Value x -> Value x
     | Node_value.Error e -> Error e
     | Node_value.Cycle -> Cycle
-    | Node_value.Unset -> Error (Failure "Incr: node not computed yet")
+    | Node_value.Unset -> Error (Usage_error.Raised Usage_error.Not_computed)
 
   let get_exn (v : t['a]) : 'a =
     match v with
@@ -53,6 +53,8 @@ end
 module State = struct
   module Config = Graph.Config
 
+  module Outcome = Graph.Outcome
+
   module Stats = struct
     type t = Graph.Stats.t
 
@@ -67,6 +69,9 @@ module State = struct
   type t = ptr[State_data.t]
 
   let create_with_config (config : Config.t) : t =
+    (match Config.is_valid config with
+     | true -> ()
+     | false -> raise (Usage_error.Raised Usage_error.Invalid_config));
     Ptr.make
       {
         State_data.id = Running.fresh_state_id ();
@@ -77,6 +82,9 @@ module State = struct
         status = Status.Idle;
         mutated_at = 0;
         settled_from = -1;
+        committed_at = 0;
+        cancel_requested = false;
+        in_slice = false;
         next_id = 0;
         next_stamp = 1;
         heap = [||];
@@ -91,7 +99,6 @@ module State = struct
         observers = [||];
         changed = [||];
         changed_epoch = 0;
-        current = None;
         scratch = Graph.Scratch.create ();
         stats = {
           Graph.Stats.recomputes = 0;
@@ -106,15 +113,15 @@ module State = struct
   let create (_ : unit) : t = create_with_config Config.default
   let stabilize (st : t) = Scheduler.stabilize st
 
-  let stabilize_with_fuel (st : t) (fuel : int) : [`Done | `Incomplete] =
-    match Scheduler.stabilize_with_fuel st fuel with
-    | true -> `Done
-    | false -> `Incomplete
+  let stabilize_with_fuel (st : t) (fuel : int) : Outcome.t =
+    Scheduler.stabilize_with_fuel st fuel
+
+  let cancel (st : t) = Scheduler.cancel st
 
   let is_stabilizing (st : t) =
     match st.*.status with
     | Status.Stabilizing -> true
-    | Status.Idle | Status.Running_handlers -> false
+    | Status.Idle | Status.Cancelled | Status.Running_handlers -> false
 
   let stabilization_num (st : t) = st.*.stabilization
   let stats (st : t) : Stats.t = st.*.stats
@@ -198,15 +205,15 @@ module Observer = struct
   let check_active (o : t['a]) =
     match o.entry.*.active with
     | true -> ()
-    | false -> raise (Failure "Incr.Observer: used after disallow_future_use")
+    | false -> raise (Usage_error.Raised Usage_error.Observer_disallowed)
 
   (* Values are only read between stabilizations: during one, they may be
      out of date. *)
   let check_readable (o : t['a]) =
     check_active o;
     match (Handle.state o.node).*.status with
-    | Status.Stabilizing ->
-      raise (Failure "Incr.Observer: value read during stabilization")
+    | Status.Stabilizing | Status.Cancelled ->
+      raise (Usage_error.Raised Usage_error.Observer_read_during_stabilization)
     | Status.Idle | Status.Running_handlers -> ()
 
   let observing (o : t['a]) : .Sink.Incr.t['a] = o.node
@@ -214,7 +221,7 @@ module Observer = struct
   let value (o : t['a]) : Value.t['a] =
     check_readable o;
     match o.node.cell.*.cache with
-    | Node_value.Unset -> raise (Failure "Incr.Observer.value: not stabilized")
+    | Node_value.Unset -> raise (Usage_error.Raised Usage_error.Not_computed)
     | v -> Value.of_node_value v
 
   let value_exn (o : t['a]) : 'a = Value.get_exn (value o)
@@ -225,8 +232,7 @@ module Observer = struct
     | Node_value.Value v -> Value.Value (f v)
     | Node_value.Error e -> Value.Error e
     | Node_value.Cycle -> Value.Cycle
-    | Node_value.Unset ->
-      raise (Failure "Incr.Observer.with_value: not stabilized")
+    | Node_value.Unset -> raise (Usage_error.Raised Usage_error.Not_computed)
 
   (* [f] runs after each stabilization in which the node's value changed
      (the first after it was computed included), until the observer is
@@ -313,6 +319,7 @@ let read_with (n : t['a]) (f : 'a @ local read_only -> 'b) =
     Handle.with_value_exn n.cell (Shared.get shared)
 
 let checkpoint (_ : unit) = fun (_ : unit) => yield Req.Checkpoint
+let poll (_ : unit) = fun (_ : unit) => yield Req.Poll
 
 module Checkpoint_mode = Graph.Checkpoint_mode
 
@@ -418,7 +425,7 @@ module Scope = struct
   (* The scope of the computation running now: nodes it creates are needed
      only as long as it needs them. *)
   let current (st : State.t) : t =
-    match st.*.current with
+    match Running.node_of st with
     | Some m -> Within m
     | None -> Top st
 
@@ -440,7 +447,7 @@ module Clock = struct
 
   let advance (c : t) (to_ : int) =
     match Int.lt to_ (Var.value c.now) with
-    | true -> raise (Failure "Incr.Clock.advance: time can't go backwards")
+    | true -> raise (Usage_error.Raised Usage_error.Clock_backwards)
     | false -> Var.set c.now to_
 
   let same_side (a : [`Before | `After]) (b : [`Before | `After]) : bool =
@@ -517,9 +524,7 @@ module Signal = struct
     fun (_ : unit) =>
       (match Running.is_running e.owner with
        | true -> e.slot.* <- Some d
-       | false ->
-         raise
-           (Failure "Incr.Signal.emit: outside the operator it was given to"));
+       | false -> raise (Usage_error.Raised Usage_error.Emit_outside_operator));
       yield Req.Emit
 
   (* A persistent operator: [make]'s coroutine runs for the node's whole
@@ -547,24 +552,14 @@ module Signal = struct
 end
 
 module Expert = struct
-  (* A node whose body may have side effects: it restarts from its start
-     whenever it recomputes, unless [options.checkpoint] (or the body's own
-     [checkpoint ()]s) says where it is safe to resume. *)
-  let node_with_options
-      {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
-      (st : State.t)
-      (options : Node_options.t['a])
-      (body : C.t) : .Sink.Incr.t['a] =
-    .Sink.Incr.node_with_options {C} st options body
-
   let node
       {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
       (st : State.t)
       (body : C.t) : .Sink.Incr.t['a] =
-    node_with_options
+    .Sink.Incr.node_with_options
       {C}
       st
-      {(Node_options.default ()) with checkpoint = Checkpoint_mode.Off}
+      {(Node_options.default ()) with checkpoint = Checkpoint_mode.Explicit}
       body
 
   module Dependency = struct
@@ -611,9 +606,7 @@ module Expert = struct
       match running with
       | true -> ()
       | false ->
-        raise
-          (Failure
-             "Incr.Expert.Dependency: read outside the computation of the node it is a dependency of")
+        raise (Usage_error.Raised Usage_error.Dependency_read_outside_node)
 
     let value (d : t['a]) : 'a =
       check d;
@@ -695,9 +688,7 @@ module Expert = struct
       (match d.link.*.owner with
        | None -> d.link.*.owner <- Some m
        | Some _ ->
-         raise
-           (Failure
-              "Incr.Expert.Node.add_dependency: already added to a node"));
+         raise (Usage_error.Raised Usage_error.Dependency_added_twice));
       let edge = {
         Edge.link = d.link;
         meta = Handle.meta d.node;
@@ -726,10 +717,7 @@ module Expert = struct
       in
       (match mine with
        | true -> d.link.*.owner <- None
-       | false ->
-         raise
-           (Failure
-              "Incr.Expert.Node.remove_dependency: not a dependency of the node"));
+       | false -> raise (Usage_error.Raised Usage_error.Dependency_not_added));
       Scheduler.enqueue
         m.*.st
         (fun _ ->

@@ -1,4 +1,4 @@
-(* The states whose node bodies are running, innermost last (a body may
+(* The nodes whose bodies are running, innermost last (a body may
    stabilize another state), and the source of state ids: the only state
    shared by all graphs (to become per thread). *)
 
@@ -6,7 +6,7 @@ module Node_meta = Graph.Node_meta
 
 module State_data = Graph.State_data
 
-let states : array[ptr[State_data.t]] = [||]
+let nodes : array[ptr[Node_meta.t]] = [||]
 let last_state_id = Ptr.make 0
 
 let fresh_state_id (_ : unit) =
@@ -14,12 +14,10 @@ let fresh_state_id (_ : unit) =
   last_state_id.*
 
 let step (m : ptr[Node_meta.t]) (f : unit -> 'r) : 'r =
-  let st = m.*.st in
-  st.*.current <- Some m;
-  Array.push states st;
+  Array.push nodes m;
   let leave _ =
-    let _ = Array.pop states in
-    st.*.current <- None
+    let _ = Array.pop nodes in
+    ()
   in
   match f () with
   | r ->
@@ -30,9 +28,21 @@ let step (m : ptr[Node_meta.t]) (f : unit -> 'r) : 'r =
     raise e
 
 let node (_ : unit) : option[ptr[Node_meta.t]] =
-  match Array.length states with
+  match Array.length nodes with
   | 0 -> None
-  | n -> states.[Int.sub n 1].*.current
+  | n -> Some nodes.[Int.sub n 1]
+
+let node_of (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] =
+  let loop i =
+    match Int.lt i 0 with
+    | true -> None
+    | false ->
+      let m = nodes.[i] in
+      match Int.equal m.*.st.*.id st.*.id with
+      | true -> Some m
+      | false -> loop (Int.sub i 1)
+  in
+  loop (Int.sub (Array.length nodes) 1)
 
 let is_running (m : ptr[Node_meta.t]) =
   match node () with
@@ -45,11 +55,12 @@ let is_running (m : ptr[Node_meta.t]) =
 let same_state (a : ptr[State_data.t]) (b : ptr[State_data.t]) =
   match Int.equal a.*.id b.*.id with
   | true -> ()
-  | false -> raise Graph.Read_error.Foreign_state
+  | false -> raise (Graph.Usage_error.Raised Graph.Usage_error.Foreign_state)
 
 let reader (d : ptr[Node_meta.t]) : ptr[Node_meta.t] =
   match node () with
-  | None -> raise Graph.Read_error.Outside_computation
+  | None ->
+    raise (Graph.Usage_error.Raised Graph.Usage_error.Outside_computation)
   | Some m ->
     same_state m.*.st d.*.st;
     m

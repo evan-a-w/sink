@@ -1,0 +1,307 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let config (min_work : int) : I.State.Config.t = {
+  min_checkpoint_work = min_work;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+}
+
+let outcome (o : I.State.Outcome.t) =
+  match o with
+  | I.State.Outcome.Done -> "done"
+  | I.State.Outcome.Incomplete -> "incomplete"
+  | I.State.Outcome.Cancelled -> "cancelled"
+
+let slice (st : I.State.t) (fuel : int) =
+  U.log
+    (Core.String.concat
+       ""
+       [
+         "slice: ";
+         outcome (I.State.stabilize_with_fuel st fuel);
+         "; stabilizing=";
+         show (I.State.is_stabilizing st);
+       ])
+
+let try_obs (name : string) (o : I.Observer.t[int]) =
+  match U.print_obs name o with
+  | () -> ()
+  | exception exn_ ->
+    let s = U.exn_message exn_ in
+    U.log (Core.String.concat "" [name; ": raises "; s])
+
+(* Reads [x], then works for [steps] polls, logging each, then reads [y]. *)
+let worker (st : I.State.t) (x : I.t[int]) (y : I.t[int]) (steps : int) =
+  I.node
+    st
+    (fun (_ : unit) =>
+       let a = yield_from (I.read x) () in
+       U.log (Core.String.concat "" ["read x="; Int.to_string a]);
+       let loop (i : int) =
+         match Int.lt i steps with
+         | false -> ()
+         | true ->
+           yield_from (I.poll ()) ();
+           U.log (Core.String.concat "" ["work "; Int.to_string i]);
+           loop (Int.add i 1)
+       in
+       loop 0;
+       let b = yield_from (I.read y) () in
+       Int.add (Int.mul a 100) b)
+
+let%expect_test "poll pauses a long body within a fuel slice" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let n = worker st (I.Var.watch x) (I.Var.watch y) 3 in
+  let o = I.Observer.create n in
+  slice st 2;
+  try_obs "n" o;
+  slice st 2;
+  slice st 2;
+  try_obs "n" o;
+  U.check_invariants st;
+  [%expect {|
+    read x=1
+    slice: incomplete; stabilizing=true
+    n: raises Usage_error.Observer_read_during_stabilization
+    work 0
+    work 1
+    slice: incomplete; stabilizing=true
+    work 2
+    slice: done; stabilizing=false
+    n = 102
+    |}]
+
+let%expect_test "cancel abandons a paused stabilization; the next starts afresh" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let n = worker st (I.Var.watch x) (I.Var.watch y) 3 in
+  let o = I.Observer.create n in
+  I.Observer.on_update_exn
+    o
+    (fun (v : I.Value.t[int]) ->
+       U.log
+         (Core.String.concat "" ["on_update: "; U.show_value Int.to_string v]));
+  I.State.stabilize st;
+  [%expect {|
+    read x=1
+    work 0
+    work 1
+    work 2
+    on_update: 102
+    |}];
+  (* Cancelling when idle does nothing. *)
+  I.State.cancel st;
+  let num = I.State.stabilization_num st in
+  I.Var.set x 3;
+  slice st 3;
+  (* A change made while paused is taken by the next stabilization, which
+     starts afresh rather than finishing the obsolete one. *)
+  I.Var.set x 4;
+  I.State.cancel st;
+  U.log
+    (Core.String.concat
+       ""
+       ["cancelled; stabilizing="; show (I.State.is_stabilizing st)]);
+  try_obs "n" o;
+  U.check_invariants st;
+  slice st 100;
+  try_obs "n" o;
+  U.log
+    (Core.String.concat
+       ""
+       [
+         "stabilizations: ";
+         Int.to_string (Int.sub (I.State.stabilization_num st) num);
+       ]);
+  U.check_invariants st;
+  [%expect {|
+    read x=3
+    slice: incomplete; stabilizing=true
+    cancelled; stabilizing=false
+    n: raises Usage_error.Observer_read_during_stabilization
+    read x=4
+    work 0
+    work 1
+    work 2
+    on_update: 402
+    slice: done; stabilizing=false
+    n = 402
+    stabilizations: 2
+    |}]
+
+let%expect_test "handlers see changes made by a cancelled stabilization" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let fast = I.map (I.Var.watch x) (fun v -> Int.mul v 10) in
+  let y = I.Var.create st 0 in
+  let slow = worker st (I.Var.watch y) (I.Var.watch y) 3 in
+  let of_ = I.Observer.create fast in
+  let os = I.Observer.create slow in
+  I.Observer.on_update_exn
+    of_
+    (fun (v : I.Value.t[int]) ->
+       U.log (Core.String.concat "" ["fast: "; U.show_value Int.to_string v]));
+  I.State.stabilize st;
+  [%expect {|
+    read x=0
+    work 0
+    work 1
+    work 2
+    fast: 10
+    |}];
+  (* [fast] changes in the cancelled stabilization, not in the next: its
+     handler runs once that one finishes. *)
+  I.Var.set x 2;
+  I.Var.set y 1;
+  slice st 4;
+  I.State.cancel st;
+  I.State.stabilize st;
+  try_obs "slow" os;
+  [%expect {|
+    read x=1
+    work 0
+    slice: incomplete; stabilizing=true
+    read x=1
+    work 0
+    work 1
+    work 2
+    fast: 20
+    slow = 101
+    |}]
+
+let%expect_test "a cancelled computation resumes from a checkpoint before its change" =
+  let st = I.State.create_with_config (config 1) in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let z = I.Var.create st 3 in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let a = yield_from (I.read (I.Var.watch x)) () in
+         U.log "after x";
+         let b = yield_from (I.read (I.Var.watch y)) () in
+         U.log "after y";
+         yield_from (I.poll ()) ();
+         U.log "polled";
+         let c = yield_from (I.read (I.Var.watch z)) () in
+         Int.add (Int.mul a 100) (Int.add (Int.mul b 10) c))
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  U.print_stats st;
+  [%expect {|
+    after x
+    after y
+    polled
+    recomputes=1 restores=0 snapshots=2 cycles=0
+    |}];
+  (* A change to [y]: the computation restarts from the checkpoint at [y],
+     is cancelled after it, and resumes from there again. *)
+  I.Var.set y 5;
+  slice st 4;
+  I.State.cancel st;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  U.check_invariants st;
+  [%expect {|
+    after y
+    slice: incomplete; stabilizing=true
+    after y
+    polled
+    n = 153
+    recomputes=3 restores=2 snapshots=4 cycles=0
+    |}];
+  (* Cancelled after a change to [x] (its first read), the checkpoints
+     taken since are forgotten: it restarts from its start. *)
+  I.Var.set x 7;
+  slice st 4;
+  I.Var.set z 0;
+  I.State.cancel st;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.check_invariants st;
+  [%expect {|
+    after x
+    after y
+    slice: incomplete; stabilizing=true
+    after x
+    after y
+    polled
+    n = 750
+    |}]
+
+let%expect_test "cancel from within a body takes effect after its step" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let cancels = Shared.make (Ptr.make 1) in
+  let shared_st = Shared.make st in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let a = yield_from (I.read (I.Var.watch x)) () in
+         let left = Shared.get cancels in
+         (match Int.gt left.* 0 with
+          | true ->
+            left.* <- Int.sub left.* 1;
+            U.log "cancelling";
+            I.State.cancel (Shared.get shared_st)
+          | false -> ());
+         U.log "body done";
+         Int.mul a 2)
+  in
+  let m = I.map n (fun v -> Int.add v 1) in
+  let o = I.Observer.create m in
+  slice st 100;
+  try_obs "m" o;
+  U.check_invariants st;
+  (* The body's value, computed before the cancel took effect, is kept (not
+     an error); its dependents are computed by the next stabilization. *)
+  slice st 100;
+  try_obs "m" o;
+  U.check_invariants st;
+  [%expect {|
+    cancelling
+    body done
+    slice: cancelled; stabilizing=false
+    m: raises Usage_error.Observer_read_during_stabilization
+    slice: done; stabilizing=false
+    m = 3
+    |}]
+
+let%expect_test "stabilize stops at a cancel from a body; observers wait" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let shared_st = Shared.make st in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let a = yield_from (I.read (I.Var.watch x)) () in
+         (match Int.equal a 2 with
+          | true -> I.State.cancel (Shared.get shared_st)
+          | false -> ());
+         a)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  try_obs "n" o;
+  I.Var.set x 2;
+  I.State.stabilize st;
+  try_obs "n" o;
+  I.Var.set x 3;
+  I.State.stabilize st;
+  try_obs "n" o;
+  U.check_invariants st;
+  [%expect {|
+    n = 1
+    n: raises Usage_error.Observer_read_during_stabilization
+    n = 3
+    |}]

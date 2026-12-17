@@ -1,0 +1,85 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let attempt (what : string) (f : unit -> unit) =
+  match f () with
+  | () -> U.log (Core.String.concat "" [what; ": ok"])
+  | exception e -> U.log (Core.String.concat "" [what; ": "; U.exn_message e])
+
+let%expect_test "configs are validated" =
+  let make (work : int) (bytes : int) (cap : int) (_ : unit) =
+    let _ =
+      I.State.create_with_config
+        {
+          I.State.Config.min_checkpoint_work = work;
+          max_checkpoint_frame_bytes = bytes;
+          max_checkpoints_per_node = cap;
+        }
+    in
+    ()
+  in
+  attempt "default" (make 8 4096 4);
+  attempt "no checkpoints" (make 1 0 0);
+  attempt "min_checkpoint_work 0" (make 0 4096 4);
+  attempt "negative frame bytes" (make 1 (-1) 4);
+  attempt "negative cap" (make 1 4096 (-1));
+  [%expect {|
+    default: ok
+    no checkpoints: ok
+    min_checkpoint_work 0: Usage_error.Invalid_config
+    negative frame bytes: Usage_error.Invalid_config
+    negative cap: Usage_error.Invalid_config
+    |}]
+
+(* A var's cutoff runs as the stabilization takes the var's change: within
+   the stabilization, though no body is running. *)
+let%expect_test "stabilize and cancel from a var's cutoff" =
+  let st = I.State.create () in
+  let sts = Shared.make st in
+  let mode = Ptr.make 0 in
+  let modes = Shared.make mode in
+  let x =
+    I.Var.create_with_cutoff
+      st
+      (fun (a : int @ local) (b : int @ local) ->
+         (match (Shared.get modes).* with
+          | 1 -> I.State.stabilize (Shared.get sts)
+          | 2 -> I.State.cancel (Shared.get sts)
+          | _ -> ());
+         Int.equal a b)
+      0
+  in
+  let o = I.Observer.create (I.map (I.Var.watch x) (fun v -> Int.add v 1)) in
+  I.State.stabilize st;
+  U.print_obs "o" o;
+  mode.* <- 1;
+  I.Var.set x 1;
+  attempt "stabilize from a cutoff" (fun _ -> I.State.stabilize st);
+  U.check_invariants st;
+  mode.* <- 0;
+  I.State.stabilize st;
+  U.print_obs "o" o;
+  (* The cutoff compares values: the var gets one again first. *)
+  I.Var.set x 5;
+  I.State.stabilize st;
+  U.print_obs "o" o;
+  mode.* <- 2;
+  I.Var.set x 2;
+  U.log
+    (match I.State.stabilize_with_fuel st 100 with
+     | I.State.Outcome.Done -> "done"
+     | I.State.Outcome.Incomplete -> "incomplete"
+     | I.State.Outcome.Cancelled -> "cancelled");
+  U.check_invariants st;
+  mode.* <- 0;
+  I.State.stabilize st;
+  U.print_obs "o" o;
+  [%expect {|
+    o = 1
+    stabilize from a cutoff: ok
+    o = Error: Stabilize_during_stabilization
+    o = 6
+    cancelled
+    o = 3
+    |}]

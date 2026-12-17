@@ -57,7 +57,7 @@ let%expect_test "value_exn of a cycle" =
    | exception Sink.Graph.Cycle_error -> U.log "Cycle_error");
   [%expect {| Cycle_error |}]
 
-let%expect_test "an expert node opting in to checkpoints" =
+let%expect_test "node_with_options sets the checkpoint mode" =
   let st =
     I.State.create_with_config
       {
@@ -71,7 +71,7 @@ let%expect_test "an expert node opting in to checkpoints" =
   let wa = I.Var.watch a in
   let wb = I.Var.watch b in
   let n =
-    I.Expert.node_with_options
+    I.node_with_options
       st
       {(I.Node_options.default ()) with checkpoint = I.Checkpoint_mode.Adaptive}
       (fun (_ : unit) =>

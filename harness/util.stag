@@ -6,8 +6,8 @@ let show_value (show_a : 'a -> string) (v : I.Value.t['a]) : string =
   | I.Value.Error e ->
     (match e with
      | Failure s -> Core.String.concat "" ["Error: "; s]
-     | I.Read_error.Foreign_state -> "Error: Foreign_state"
-     | I.Read_error.Outside_computation -> "Error: Outside_computation"
+     | I.Usage_error.Raised u ->
+       Core.String.concat "" ["Error: "; I.Usage_error.to_string u]
      | _ -> "Error")
   | I.Value.Cycle -> "Cycle"
 
@@ -34,6 +34,13 @@ let print_stats (st : I.State.t) =
        ])
 
 let log (s : string) = print_endline s
+
+let exn_message (e : exn) : string =
+  match e with
+  | Failure s -> s
+  | I.Usage_error.Raised u ->
+    Core.String.concat "" ["Usage_error."; I.Usage_error.to_string u]
+  | _ -> "an exception"
 
 (* Prints each violation of the scheduler's invariants (nothing when they
    hold). *)

@@ -33,12 +33,12 @@ let%expect_test "stabilizing with fuel pauses and resumes" =
   let run_until_done _ =
     let loop (rounds : int) =
       match I.State.stabilize_with_fuel st 3 with
-      | `Done ->
+      | I.State.Outcome.Done ->
         U.log
           (Core.String.concat
              ""
              ["done after "; Int.to_string rounds; " rounds"])
-      | `Incomplete ->
+      | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
         U.log
           (Core.String.concat
              ""

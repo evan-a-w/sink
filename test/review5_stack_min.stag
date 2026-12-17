@@ -115,8 +115,8 @@ let%expect_test "stack_min after a split under a running member" =
   I.Var.set t 5;
   let loop (k : int) =
     match I.State.stabilize_with_fuel st 1 with
-    | `Done -> ()
-    | `Incomplete ->
+    | I.State.Outcome.Done -> ()
+    | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
       check_stack_min p k;
       loop (Int.add k 1)
   in

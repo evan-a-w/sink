@@ -58,5 +58,7 @@ let%expect_test "at and step_function" =
     |}];
   (match I.Clock.advance clock 3 with
    | _ -> ()
-   | exception Failure s -> print_endline s);
-  [%expect {| Incr.Clock.advance: time can't go backwards |}]
+   | exception exn_ ->
+     let s = U.exn_message exn_ in
+     print_endline s);
+  [%expect {| Usage_error.Clock_backwards |}]

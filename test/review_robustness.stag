@@ -5,8 +5,9 @@ module U = Incr_harness.Util
 let try_stabilize (st : I.State.t) =
   match I.State.stabilize st with
   | () -> U.log "stabilized"
-  | exception Failure s -> U.log (Core.String.concat "" ["raised: "; s])
-  | exception _ -> U.log "raised"
+  | exception exn_ ->
+    let s = U.exn_message exn_ in
+    U.log (Core.String.concat "" ["raised: "; s])
 
 (* An expert node's dependency list is mutated at once by remove_dependency,
    while the static runner reading it may be suspended part-way (fuel): it
@@ -100,7 +101,7 @@ let%expect_test "review: stabilize from inside a computation is not rejected" =
   U.print_obs "n" o;
   [%expect {|
     n
-    raised: Incr: stabilize called during stabilization
+    raised: Usage_error.Stabilize_during_stabilization
     stabilized
     n = 1
     |}]

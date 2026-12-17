@@ -39,7 +39,8 @@ let%expect_test "review3: flipping an edge's direction grows heights without bou
       I.Var.set v i;
       (match I.State.stabilize st with
        | () -> ()
-       | exception Failure m ->
+       | exception exn_ ->
+         let m = U.exn_message exn_ in
          print_endline
            (Core.String.concat "" ["flip "; Int.to_string i; ": raised "; m]);
          U.check_invariants st);

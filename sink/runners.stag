@@ -120,12 +120,13 @@ let value_runner
               | Yield (Req.Poisoned _) ->
                 Run.Done (Handle.set_cache cell Node_value.Cycle)
               | Yield Req.Checkpoint -> Run.Checkpoint
+              | Yield Req.Poll -> Run.Poll
               | Yield Req.Emit ->
                 Run.Done
                   (Handle.set_cache
                      cell
-                     (Node_value.Error (Failure
-                        "Incr: emit outside a scan node")))
+                     (Node_value.Error (Graph.Usage_error.Raised
+                        Graph.Usage_error.Emit_outside_operator)))
               | Return v ->
                 Run.Done (Handle.set_cache cell (Node_value.Value v))
               | exception Graph.Cycle_error ->
@@ -157,6 +158,9 @@ let value_runner
                   snaps
                   {Snap.index = index; pending = pending; frame = frame};
                 true
+
+            let forget_after (_ : ptr[C.t] @ local) (k : int) =
+              drop_from (Int.add (latest_at_most k) 1)
 
             let dispose (p : ptr[C.t] @ local) =
               drop_from 0;
@@ -225,6 +229,8 @@ let static_runner
                 (_ : option[ptr[Node_meta.t]])
                 (_ : int) =
               false
+
+            let forget_after (_ : ptr[Static.t] @ local) (_ : int) = ()
 
             let dispose (_ : ptr[Static.t] @ local) = ()
           end : RUNNER)
@@ -335,7 +341,8 @@ let bind_runner
                   Run.Done
                     (Handle.set_cache
                        cell
-                       (Node_value.Error (Failure "Incr.bind")))
+                       (Node_value.Error (Failure
+                          "Incr: internal error: bind without a right-hand side")))
                 | Some r ->
                   note p (Handle.meta r);
                   match p.*.cycle with
@@ -351,6 +358,8 @@ let bind_runner
                 (_ : option[ptr[Node_meta.t]])
                 (_ : int) =
               false
+
+            let forget_after (_ : ptr[k] @ local) (_ : int) = ()
 
             let dispose (p : ptr[k] @ local) = B.free p.*
           end : RUNNER)
@@ -392,6 +401,7 @@ let scan_runner
                 waiting <- Some m;
                 Run.Done (Handle.set_cache cell Node_value.Cycle)
               | Yield Req.Checkpoint -> Run.Checkpoint
+              | Yield Req.Poll -> Run.Poll
               | Yield Req.Emit ->
                 (match slot.* with
                  | Some d ->
@@ -399,8 +409,8 @@ let scan_runner
                    Run.Done (Handle.set_cache cell (Node_value.Value d))
                  | None ->
                    ended_with
-                     (Node_value.Error (Failure
-                        "Incr.Signal: emit with another node's emitter")))
+                     (Node_value.Error (Graph.Usage_error.Raised
+                        Graph.Usage_error.Emit_outside_operator)))
               | exception e -> ended_with (Node_value.Error e)
 
             (* Once ended, the operator keeps its last output (its error). *)
@@ -429,6 +439,8 @@ let scan_runner
                 (_ : Pending.t)
                 (_ : int) =
               false
+
+            let forget_after (_ : ptr[k] @ local) (_ : int) = ()
 
             let dispose (p : ptr[k] @ local) = F.free p.*
           end : RUNNER)

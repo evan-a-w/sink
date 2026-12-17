@@ -13,7 +13,7 @@ differs from that document, and why.
 | `graph.stag` | Shared types: `Node_meta` (per-node metadata), `Node_cell` (metadata and typed cache in one block), `Component` (inline per node; cycles carry `Cycle_data`), `Computed` (a computed node's runner and computation state), `Dep`/`Parent` (indexed edges), `Node_value`, `Req`, `Run`, `Start`, `Answer`, the `RUNNER` existential, `State_data`, `Config`, `Stats`, `Handler`, `Violation`, `Cycle_error`. |
 | `recompute_heap` | The recompute heap: necessary stale nodes in buckets indexed by height, each node knowing its position (`.stagi`). |
 | `scheduler` | Stabilization: the stack of suspended computations, components (cycles), reference-counted necessity, dependency diffing, the adjust-heights heap, fuel and checkpoint decisions (`.stagi`). |
-| `running` | The stack of states whose bodies are running (innermost last) and the state id counter: how a read finds its reader and checks its state (`.stagi`). |
+| `running` | The stack of nodes whose bodies are running (innermost last; the single source of "the running node") and the state id counter: how a read finds its reader and checks its state (`.stagi`). |
 | `scc` | Tarjan's strongly connected components over a component's members and edges, for splits (`.stagi`). |
 | `oracle` | The invariant oracle (`Incr.Debug.invariant_violations`), checking every invariant from scratch over every reachable node (`.stagi`). |
 | `handle` | `Incr.t['a]`, a nominal one-word handle with an aliasing `Copy`, plus the cell helpers (`.stagi`). |
@@ -116,7 +116,15 @@ They're written on `Graph.Node_meta`. In short:
   member there waits on everything above), reading one is a cycle with the
   reader. `Scheduler.classify` makes that decision, for reads and
   verification alike. A member of the reader's own cycle is up to date only
-  if found so since the cycle last became busy (`Component.busy_since`).
+  if found so since the cycle last became busy (`Cycle_data.busy_since`).
+- A cycle with a member not `Clean` is *unsettled*
+  (`Cycle_data.unsettled`, kept by `Scheduler.set_state`, the one way a
+  node's state changes, and recounted when a cycle is formed or split): its
+  members aren't up to date for nodes outside it either. A member can be
+  answered `Cycle` over the recorded edges of another member that is still
+  stale and will drop the edge closing the cycle when it recomputes; its
+  "checked since the last staleness" stamp doesn't vouch for that member
+  (`test/unsettled_cycle.stag`).
 - A necessary `Clean` member of a multi-node component (when settled) was
   computed as on a cycle (`cycle_answered`): its value is `Cycle`.
 
@@ -250,19 +258,41 @@ cutoff becomes `Error` for its node.
   callback in the queue, a raising frame copy at a checkpoint, or an
   on-update handler. The stabilization aborts and is left paused but
   consistent, so the next `stabilize` finishes it. Runners declare whether
-  they can rewind (`RUNNER.rewinds`). A rewinding computation on the stack
-  restarts from its start. A persistent operator (a stream) can't rewind:
-  the reads it made in its epoch are committed, and it is resumed where it
-  is suspended, keeping that read prefix. `force_recompute` means "must
-  run": from the start for a rewinding runner, resumed for the others. It's
-  never silently ignored.
+  they can rewind (`RUNNER.rewinds`). The computations on the stack are
+  abandoned (`abandon_stack`, shared with cancellation, below). A rewinding
+  computation drops its uncommitted reads and the snapshots taken after the
+  read it started from (`RUNNER.forget_after`), and owes a rerun from that
+  read at most (`Computed.owed`). It reruns even if no read changed, and
+  may resume from an earlier checkpoint. A persistent operator (a stream)
+  can't rewind: the reads it made in its epoch are committed, and it is
+  resumed where it is suspended, keeping that read prefix.
+  `force_recompute` means "must run": from the start for a rewinding
+  runner, resumed for the others. It's never silently ignored.
+- **Fuel, polls and cancellation.** These are scheduler control. Nothing
+  is cached as a node's `Error`, and no exception goes through bodies.
+  - `stabilize_with_fuel` returns `Outcome.Done | Incomplete | Cancelled`.
+    A unit of fuel is a verification step or a body's resume.
+  - `Incr.poll ()` yields to the scheduler. It costs a unit and lets a
+    slice pause (or be cancelled) inside a long body. It also counts as
+    work towards an adaptive checkpoint, so a long body may be snapshotted
+    at a poll.
+  - `State.cancel` abandons the stabilization in progress: at once when
+    paused, or after the running step when called from a body, cutoff or
+    queued change (`in_slice`). Obsolete computations are discarded as
+    above, keeping their earlier checkpoints, so repeated cancellations
+    don't lose progress. Values already committed are kept. The state is
+    `Cancelled`: observers can't be read, and the next stabilization
+    starts afresh with the changes queued since.
+  - Effects happen only after commit. Handlers run when a stabilization
+    finishes, for values changed since the last finished one
+    (`committed_at`), including changes made by cancelled ones.
 - **Handlers.** On-update handlers run after the stabilization ends. Each
   runs even if an earlier one raised, and the first exception is re-raised
   afterwards. `disallow_future_use` removes an observer's handlers.
-- **Re-entrancy.** `stabilize` from inside a computation or a handler
-  raises.
+- **Re-entrancy.** `stabilize` from inside a stabilization (a body, a
+  cutoff, a queued change) or a handler raises.
 - **Reading while paused.** `Observer.value` and `with_value` raise while a
-  stabilization is paused.
+  stabilization is paused or after one was cancelled, until one finishes.
 - **Changes between stabilizations.** `Var.set` and the Expert edge changes
   are queued and applied at the start of the next stabilization. Each var is
   queued at most once, and applies its latest value.
@@ -302,9 +332,9 @@ Words per node, counting block headers (`test/footprint.stag`,
 |---|---|---|
 | unobserved var | 66 | 36 |
 | var read by three nodes | 72 | 42 |
-| map | 70 | 65 |
-| map2 | 73 | 68 |
-| node reading two | 73 | 68 |
+| map | 70 | 66 |
+| map2 | 73 | 69 |
+| node reading two | 73 | 69 |
 
 A computed node still has three arrays (ordered read log, new reads,
 distinct deps) and four Tarjan fields. Moving the Tarjan fields to
@@ -355,7 +385,9 @@ A node's `Checkpoint_mode.t` says where a recomputation may resume:
 `Off` (always from the start: no snapshots, and `checkpoint ()` is a
 no-op), `Explicit` (at the body's `checkpoint ()` calls) or `Adaptive`
 (those and automatic ones). `node` defaults to `Adaptive`, `Expert.node`
-to `Off` (its body may have effects that a resume wouldn't replay).
+to `Explicit`: its body may have effects that a resume wouldn't replay, and
+its author's `checkpoint ()` asserts that resuming there is safe. Other
+modes go through `node_with_options`.
 
 A runner keeps up to `max_checkpoints_per_node` snapshots, each a copy of
 the frame; past the cap, the oldest is evicted (a ring: evictions are O(1),
@@ -477,12 +509,12 @@ without checkpointing.
     (`Scheduler.handle_need`, which every `Need` of every runner goes
     through, including a persistent operator's pending one on its next
     run): one to another state's node ends the computation with
-    `Read_error.Foreign_state`. `map2`/`both` and
+    `Usage_error.Foreign_state`. `map2`/`both` and
     `Expert.Node.add_dependency` raise it at once. Reads find their reader
-    through `Running`, the stack of states whose bodies are running,
+    through `Running`, the stack of nodes whose bodies are running,
     innermost last (a body may stabilize another state): a read of a node
     of a state other than the innermost raises `Foreign_state`, and one
-    with nothing running `Read_error.Outside_computation`, also for a
+    with nothing running `Usage_error.Outside_computation`, also for a
     read frame resumed by hand (`test/ownership.stag`,
     `test/review5_ownership.stag`). `Running` and the id counter are the
     only state shared by all graphs (to become per thread). Branding with a
@@ -491,6 +523,17 @@ without checkpointing.
 17. **`Req`'s constructors are visible** in `incr.stagi`: making `req`
     abstract needs `compiler-gaps.md` G2 fixed. Nothing outside the library
     can usefully yield one: the scheduler checks what it is asked for.
+18. **Misuses raise `Usage_error.Raised` with a `Usage_error.t`**, not
+    `Failure` strings: reads across states or outside a body, stabilizing
+    during a stabilization, observer misuse, `Clock` going backwards,
+    emitting outside the operator, Expert dependency misuse. A read misuse
+    ends the reading computation with that error as its value. `Failure`
+    remains only for internal errors.
+19. **`stabilize_with_fuel` returns `State.Outcome.t`** (`Done |
+    Incomplete | Cancelled`) instead of `` [`Done | `Incomplete] ``: a
+    third case, and the project's convention of a type `t` in a module.
+    Cancellation (`State.cancel`) and `Incr.poll` are additions, not in
+    incr.md (see Robustness).
 
 ## Out of scope (future)
 

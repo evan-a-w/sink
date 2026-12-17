@@ -417,8 +417,8 @@ let run
     let slices (_ : unit) =
       let loop _ =
         match I.State.stabilize_with_fuel st (Int.add 1 (Rng.next r 8)) with
-        | `Done -> ()
-        | `Incomplete ->
+        | I.State.Outcome.Done -> ()
+        | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
           check_invariants "paused";
           (match Rng.next r 4 with
            | 0 -> set_some 1

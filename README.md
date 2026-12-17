@@ -33,7 +33,7 @@ nix develop ~/dev/stag -c stag-build test -compiled   # LLVM backend: everything
 
 `test/` (`incr_test`) holds the unit, regression and scaling tests, with
 the randomised differential tests at a few seeds each, so that it runs
-interpreted in about a quarter of an hour. `sweeps/` (`incr_sweeps`) runs
+interpreted in under half an hour. `sweeps/` (`incr_sweeps`) runs
 the same differential tests over all their seeds and sizes; it's meant for
 the compiled backend (interpreted, it takes hours). Their generators,
 reference evaluators and oracles are in the library `harness/`

@@ -76,7 +76,8 @@ let%expect_test "review2: an abort forgets a stream's reads from before its Need
   I.Var.set v 20;
   (match I.State.stabilize st with
    | () -> print_endline "no exception"
-   | exception Failure m ->
+   | exception exn_ ->
+     let m = U.exn_message exn_ in
      print_endline (Core.String.concat "" ["raised "; m]));
   U.check_invariants st;
   I.State.stabilize st;
@@ -138,7 +139,8 @@ let%expect_test "review2: an abort restarts a body node from its start" =
   I.Var.set v 20;
   (match I.State.stabilize st with
    | () -> print_endline "no exception"
-   | exception Failure m ->
+   | exception exn_ ->
+     let m = U.exn_message exn_ in
      print_endline (Core.String.concat "" ["raised "; m]));
   U.check_invariants st;
   I.State.stabilize st;

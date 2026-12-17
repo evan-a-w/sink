@@ -2,12 +2,46 @@
    Types are mutually recursive: a node's metadata holds its runner, whose
    steps name the metadata of the nodes it needs. *)
 
-module Read_error = struct
-  (* A node read by, or made to depend on, a node of another state. *)
-  exception Foreign_state
+(* Misuses of the API: raised (or a node's error) as [Raised]. *)
+module Usage_error = struct
+  type t =
+    (* A node read by, or made to depend on, a node of another state. *)
+    | Foreign_state
+    (* A read not from a node's body. *)
+    | Outside_computation
+    | Stabilize_during_stabilization
+    | Observer_disallowed
+    (* An observer's value read while a stabilization is paused or after
+       one was cancelled. *)
+    | Observer_read_during_stabilization
+    (* The value of a node never computed (not yet observed and
+       stabilized). *)
+    | Not_computed
+    | Clock_backwards
+    (* [Signal.emit] not from the operator its emitter was given to. *)
+    | Emit_outside_operator
+    | Dependency_read_outside_node
+    | Dependency_added_twice
+    | Dependency_not_added
+    (* A [Config.t] with [min_checkpoint_work < 1] or a negative bound. *)
+    | Invalid_config
 
-  (* A read not from a node's body. *)
-  exception Outside_computation
+  exception Raised of t
+
+  let to_string (u : t) : string =
+    match u with
+    | Foreign_state -> "Foreign_state"
+    | Outside_computation -> "Outside_computation"
+    | Stabilize_during_stabilization -> "Stabilize_during_stabilization"
+    | Observer_disallowed -> "Observer_disallowed"
+    | Observer_read_during_stabilization -> "Observer_read_during_stabilization"
+    | Not_computed -> "Not_computed"
+    | Clock_backwards -> "Clock_backwards"
+    | Emit_outside_operator -> "Emit_outside_operator"
+    | Dependency_read_outside_node -> "Dependency_read_outside_node"
+    | Dependency_added_twice -> "Dependency_added_twice"
+    | Dependency_not_added -> "Dependency_not_added"
+    | Invalid_config -> "Invalid_config"
 end
 
 exception Cycle_error
@@ -30,12 +64,13 @@ module Req = struct
     | Need of ptr[Node_meta.t]
     | Poisoned of ptr[Node_meta.t]
     | Checkpoint
+    | Poll
     | Emit
 end
 
 (* What a runner's step reports to the scheduler. *)
 module Run = struct
-  type t = Need of ptr[Node_meta.t] | Checkpoint | Done of bool
+  type t = Need of ptr[Node_meta.t] | Checkpoint | Poll | Done of bool
 end
 
 (* How a [Need] was answered: [Cycle] when the needed node is on the stack,
@@ -60,10 +95,6 @@ module Pending = struct
   type t = option[ptr[Node_meta.t]]
 end
 
-(* A node's computation, type-erased. The frame [co] is held inline; its
-   checkpoints are kept by the runner itself, as their type is [k].
-   [rewinds]: whether a computation can restart from its start (or a
-   checkpoint); a persistent operator can't, and is only ever resumed. *)
 (* Where a node's computation may be resumed from instead of its start:
    nowhere, at its body's explicit [checkpoint ()]s, or also where the
    scheduler finds it worth it. *)
@@ -71,6 +102,10 @@ module Checkpoint_mode = struct
   type t = Off | Explicit | Adaptive
 end
 
+(* A node's computation, type-erased. The frame [co] is held inline; its
+   checkpoints are kept by the runner itself, as their type is [k].
+   [rewinds]: whether a computation can restart from its start (or a
+   checkpoint); a persistent operator can't, and is only ever resumed. *)
 module type RUNNER = sig
   type k : unsized
   val mut co : k
@@ -84,6 +119,10 @@ module type RUNNER = sig
   val fail : ptr[k] @ local -> exn -> bool
   (* Whether the snapshot was kept. *)
   val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> bool
+
+  (* Drops the snapshots taken after the [k]th read: the computation that
+     took them was abandoned, its reads from the [k]th on uncommitted. *)
+  val forget_after : ptr[k] @ local -> int -> unit
 
   (* Frees the frame and snapshots of a runner being replaced: it is not used
      again. *)
@@ -106,10 +145,6 @@ module Parent = struct
   type t = {node : ptr[Node_meta.t]; dep_index : int}
 end
 
-(* A strongly connected component of the dependency graph: a single node, or
-   the nodes of a cycle. Its members share its height, and it is necessary
-   when [support], the number of observers of its members plus the linked
-   edges into its members from other components, is positive. *)
 (* What only a cycle needs (a single node's component has none). *)
 module Cycle_data = struct
   type t = {
@@ -117,6 +152,11 @@ module Cycle_data = struct
        formed: a member is up to date for the others only if found so
        since. *)
     busy_since : int;
+    (* Its members not [Clean]. A member's value holds for readers outside
+       the cycle only once it is 0: a member may be computed (answered
+       [Cycle]) over another's edges before that one is brought up to
+       date and drops them. *)
+    unsettled : int;
     (* An edge between members was dropped while one was on the stack: it
        is split into its strongly connected components once none is, or
        before a read relies on it being one. *)
@@ -134,6 +174,10 @@ module Cycle_data = struct
   }
 end
 
+(* A strongly connected component of the dependency graph: a single node, or
+   the nodes of a cycle. Its members share its height, and it is necessary
+   when [support], the number of observers of its members plus the linked
+   edges into its members from other components, is positive. *)
 module Component = struct
   type t = {
     id : int;
@@ -168,6 +212,12 @@ module Computed = struct
        assumed it is on a cycle. *)
     cycle_answered : bool;
     force_recompute : bool;
+    (* A computation from its [owed]th read was abandoned: it runs again
+       from there at most, even if no read changed (none owed: max). *)
+    owed : int;
+    (* The read the current (or last) computation started from (-1: its
+       start). *)
+    started_from : int;
     verify_index : int;
     work : int;
     (* The last stabilization in which a node outside its cycle read it. *)
@@ -181,8 +231,6 @@ module Computed = struct
     new_reads : array[ptr[Node_meta.t]];
     deps : array[Dep.t];
     runner : (module RUNNER);
-    (* Of the runner: its initial frame's size. *)
-    frame_bytes : int;
     checkpoint : Checkpoint_mode.t;
   }
 end
@@ -228,7 +276,8 @@ end
 
 module Config = struct
   type t = {
-    (* Work (reads) a body does between automatic checkpoints. *)
+    (* Work (reads and polls) a body does between automatic checkpoints: at
+       least 1. *)
     min_checkpoint_work : int;
     (* Larger frames aren't snapshotted. *)
     max_checkpoint_frame_bytes : int;
@@ -241,6 +290,20 @@ module Config = struct
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
   }
+
+  let is_valid (c : t) =
+    match Int.ge c.min_checkpoint_work 1 with
+    | false -> false
+    | true ->
+      match Int.ge c.max_checkpoint_frame_bytes 0 with
+      | false -> false
+      | true -> Int.ge c.max_checkpoints_per_node 0
+end
+
+(* How a slice of a stabilization ended: finished, out of fuel (paused), or
+   abandoned by [Incr.State.cancel]. *)
+module Outcome = struct
+  type t = Done | Incomplete | Cancelled
 end
 
 module Stats = struct
@@ -258,7 +321,9 @@ module Stats = struct
 end
 
 module Status = struct
-  type t = Idle | Stabilizing | Running_handlers
+  (* [Cancelled]: a stabilization was abandoned; the next one starts
+     afresh. *)
+  type t = Idle | Stabilizing | Cancelled | Running_handlers
 end
 
 module Handler = struct
@@ -322,6 +387,14 @@ module State_data = struct
     (* When the last finished stabilization took the changes queued: the
        state is settled if none was made since. *)
     settled_from : int;
+    (* When the last finished stabilization committed: handlers run for the
+       values changed since the one before. *)
+    committed_at : int;
+    (* [Incr.State.cancel] was called while a body ran: the stabilization is
+       abandoned once its step is done. *)
+    cancel_requested : bool;
+    (* A [stabilize_with_fuel] call is running. *)
+    in_slice : bool;
     next_id : int;
     next_stamp : int;
     (* The recompute heap: necessary stale nodes, bucketed by height. *)
@@ -346,7 +419,6 @@ module State_data = struct
        for the handlers to run at the end of the stabilization. *)
     changed : array[ptr[Node_meta.t]];
     changed_epoch : int;
-    current : option[ptr[Node_meta.t]];
     scratch : Scratch.t;
     stats : Stats.t;
   }
@@ -495,6 +567,7 @@ let new_cycle_data (st : ptr[State_data.t]) : ptr[Cycle_data.t] =
   Ptr.make
     {
       Cycle_data.busy_since = fresh_stamp st;
+      unsettled = 0;
       needs_split = false;
       out = [||];
       out_valid = false;
@@ -508,6 +581,7 @@ module Violation = struct
     | Not_necessary of int
     | Wrongly_necessary of int
     | Support of int
+    | Unsettled of int
     | Component_not_scc of int
     | Height of int * int
     | Unlinked of int * int
@@ -534,6 +608,7 @@ module Violation = struct
     | Not_necessary i -> node "observed (transitively) but not necessary" i
     | Wrongly_necessary i -> node "necessary but not observed (transitively)" i
     | Support i -> node "its component's support is miscounted" i
+    | Unsettled i -> node "its cycle's unsettled members are miscounted" i
     | Component_not_scc i ->
       node "its component is not its strongly connected component" i
     | Height (i, j) -> edge "not above its dependency" i j
@@ -557,11 +632,8 @@ end
 
 (* The one way a node gets a runner. *)
 let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
-  let module R = (val r : RUNNER) in
   match m.*.computed with
-  | Some c ->
-    c.*.runner <- r;
-    c.*.frame_bytes <- R.frame_bytes
+  | Some c -> c.*.runner <- r
   | None ->
     m.*.computed <-
       Some
@@ -572,6 +644,8 @@ let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
              rerun = false;
              cycle_answered = false;
              force_recompute = false;
+             owed = Core.Int.max_value;
+             started_from = -1;
              verify_index = 0;
              work = 0;
              read_out_at = -1;
@@ -583,6 +657,5 @@ let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
              new_reads = [||];
              deps = [||];
              runner = r;
-             frame_bytes = R.frame_bytes;
              checkpoint = Checkpoint_mode.Off;
            })

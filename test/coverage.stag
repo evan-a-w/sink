@@ -5,8 +5,8 @@ module U = Incr_harness.Util
 let fuel_until_done (st : I.State.t) (fuel : int) =
   let loop (slices : int) =
     match I.State.stabilize_with_fuel st fuel with
-    | `Done -> slices
-    | `Incomplete ->
+    | I.State.Outcome.Done -> slices
+    | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
       U.check_invariants st;
       loop (Int.add slices 1)
   in
@@ -29,12 +29,14 @@ let%expect_test "observer changes while paused" =
   let other = I.map (I.Var.watch a) (fun x -> U.log "other"; Int.mul x 2) in
   let o = I.Observer.create long in
   (match I.State.stabilize_with_fuel st 3 with
-   | `Done -> U.log "done"
-   | `Incomplete -> U.log "paused");
+   | I.State.Outcome.Done -> U.log "done"
+   | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled -> U.log "paused");
   (* Reading an observer while paused raises. *)
   (match I.Observer.value o with
    | _ -> U.log "read"
-   | exception Failure s -> U.log s);
+   | exception exn_ ->
+     let s = U.exn_message exn_ in
+     U.log s);
   let o2 = I.Observer.create other in
   I.Observer.disallow_future_use o;
   U.check_invariants st;
@@ -43,7 +45,7 @@ let%expect_test "observer changes while paused" =
   U.check_invariants st;
   [%expect {|
     paused
-    Incr.Observer: value read during stabilization
+    Usage_error.Observer_read_during_stabilization
     other
     slices: 10
     other = 0
@@ -244,7 +246,9 @@ let%expect_test "raising on_update callbacks don't skip the others" =
   I.Observer.on_update_exn o (fun _ -> U.log "third");
   (match I.State.stabilize st with
    | () -> U.log "stabilized"
-   | exception Failure s -> U.log (Core.String.concat "" ["raised: "; s]));
+   | exception exn_ ->
+     let s = U.exn_message exn_ in
+     U.log (Core.String.concat "" ["raised: "; s]));
   print_endline (show (I.State.is_stabilizing st));
   (* After disallow_future_use, no callback runs. *)
   I.Observer.disallow_future_use o;

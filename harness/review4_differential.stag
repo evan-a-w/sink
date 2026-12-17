@@ -17,6 +17,7 @@ module U = Incr_harness.Util
 
 let mut slice_limit = Ptr.make 200
 let total_slices = Ptr.make 0
+let cancels = Ptr.make 0
 let no_expert = Ptr.make false
 
 module Rng = struct
@@ -722,8 +723,8 @@ let run
      taken to livelock. *)
   let full (_ : unit) : bool =
     match I.State.stabilize_with_fuel st 20000 with
-    | `Done -> true
-    | `Incomplete ->
+    | I.State.Outcome.Done -> true
+    | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
       report ["stabilization not finished after 20000 steps"];
       raise (Failure "livelock")
   in
@@ -807,8 +808,9 @@ let run
                  match
                    I.State.stabilize_with_fuel st (Int.add 1 (Rng.next r 6))
                  with
-                 | `Done -> true
-                 | `Incomplete -> false)
+                 | I.State.Outcome.Done -> true
+                 | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
+                   false)
               false
           in
           match done_ with
@@ -824,6 +826,13 @@ let run
                (match sheet.experts.[Rng.next r ps.cells] with
                 | Some e -> I.Expert.Node.make_stale e
                 | None -> ())
+             | 5 ->
+               (match Int.rem k 4 with
+                | 1 ->
+                  cancels.* <- Int.add cancels.* 1;
+                  I.State.cancel st;
+                  check_invariants "cancelled"
+                | _ -> ())
              | _ -> ());
             loop (Int.add k 1)
       in
