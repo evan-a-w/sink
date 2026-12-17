@@ -11,8 +11,7 @@ val cancel : ptr[Graph.State_data.t] -> unit
 val enqueue : ptr[Graph.State_data.t] -> (unit -> unit) -> unit
 val leaf_changed : ptr[Graph.Node_meta.t] -> unit
 
-(* Makes a node run at its next stabilization: from its start if its runner
-   rewinds, else resumed. *)
+(* Makes a node run from its start at its next stabilization. *)
 val force_stale : ptr[Graph.Node_meta.t] -> unit
 (* Replaces a computed node's runner (disposing of the old one), from its
    next run. Not while it is on the stack. *)

@@ -528,27 +528,28 @@ module Signal = struct
       yield Req.Emit
 
   (* A persistent operator: [make]'s coroutine runs for the node's whole
-     life, keeping its state in its frame. Each epoch resumes it (when
-     something it read in the last one changed) until it [emit]s; it is
-     never restarted. An exception ends it, leaving the node in error. *)
+     life, keeping its state in its frame. Each epoch runs it (when
+     something it read in the last one changed) until it [emit]s; an
+     interrupted epoch restarts from a copy of the frame taken when the
+     last one ended. An exception ends it, leaving the node in error. *)
   let scan_with_cutoff
-      {F : Free with type t = (unit =[Req.t]=> never)['k]}
+      {C : Copy with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
-      (make : emitter['d] -> F.t) : .Sink.Incr.t['d] =
+      (make : emitter['d] -> C.t) : .Sink.Incr.t['d] =
     let cell = Handle.computed_cell st cutoff in
     let slot : ptr[option['d]] = Ptr.make None in
     let e = {owner = Ptr.at cell (.meta); slot = slot} in
     Handle.install_with_mode
       Checkpoint_mode.Off
       cell
-      (Runners.scan_runner {F} cell slot (make e))
+      (Runners.scan_runner {C} cell slot (make e))
 
   let scan
-      {F : Free with type t = (unit =[Req.t]=> never)['k]}
+      {C : Copy with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
-      (make : emitter['d] -> F.t) : .Sink.Incr.t['d] =
-    scan_with_cutoff {F} st Cutoff.never make
+      (make : emitter['d] -> C.t) : .Sink.Incr.t['d] =
+    scan_with_cutoff {C} st Cutoff.never make
 end
 
 module Expert = struct

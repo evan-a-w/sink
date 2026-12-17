@@ -44,6 +44,15 @@ let exn_message (e : exn) : string =
 
 (* Prints each violation of the scheduler's invariants (nothing when they
    hold). *)
+(* A stabilization bounded in steps, so that a livelock fails a test rather
+   than hanging it. *)
+let stabilize (st : I.State.t) =
+  match I.State.stabilize_with_fuel st 1000000 with
+  | I.State.Outcome.Done | I.State.Outcome.Cancelled -> ()
+  | I.State.Outcome.Incomplete ->
+    log "stabilization not finished after 1000000 steps";
+    I.State.cancel st
+
 let check_invariants (st : I.State.t) =
   Array.iter
     (fun (v : I.Debug.Violation.t) ->

@@ -38,4 +38,4 @@ let%expect_test "review2: random sheets with cycles, binds, experts, fuel and ch
          " restores=";
          Int.to_string totals.*.restores;
        ]);
-  [%expect {| checks=34188 non-values=9852 cycles=2051 restores=3877 |}]
+  [%expect {| checks=34269 non-values=9943 cycles=2029 restores=3876 |}]

@@ -90,6 +90,11 @@ operators in SQL pipelines, parallel queries in an LSP). Until then, avoid
 designs that would block it: no hidden global mutable state outside
 `State.t`, per-node state reachable only through the scheduler, and
 height-level / component structure that a parallel scheduler could exploit.
+Decided: the reader is an explicit token, not ambient state. Node bodies
+become `(Reader.t =[req]=> 'a)` and reads `yield_from (read n) r`; the token
+carries the state and running node, ownership is checked as
+`r.state == n.state`, and the `Running` global stack goes away (the
+`[%body]` macro hides the token).
 Planned shape: replace `State.current` / shared scratch with task-local logs,
 immutable revisions and deterministic single-writer publication; serialise
 topology / SCC / effects; parallelise pure regions and partitioned batches

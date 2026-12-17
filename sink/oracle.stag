@@ -510,7 +510,9 @@ let words_besides_cell (m : ptr[Node_meta.t]) : int =
         (block computed_bytes)
         [|
           array_words (Array.length x.*.reads) ptr_bytes;
-          array_words (Array.length x.*.new_reads) ptr_bytes;
+          (match x.*.new_reads with
+           | Some a -> array_words (Array.length a) ptr_bytes
+           | None -> 0);
           array_words (Array.length x.*.deps) dep_bytes;
         |]
   in

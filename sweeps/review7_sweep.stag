@@ -1,0 +1,41 @@
+module H = Incr_harness.Review7_differential
+
+(* Review 7 (compiled): cancels at random points (between slices and from
+   bodies), polls, promotion-heavy cycle churn. Without persistent
+   operators these pass; with them (scans that poll between reads) they
+   fail on 58ff846: see test/review7_scan_*.stag. *)
+let go
+    (e : bool)
+    (scan : bool)
+    (ps : H.Params.t)
+    (a : int)
+    (b : int)
+    (rounds : int) =
+  H.no_expert.* <- Bool.not e;
+  H.no_scan.* <- Bool.not scan;
+  H.no_cancel.* <- false;
+  H.slice_limit.* <- 100000;
+  H.sweep ps a b rounds
+
+let%expect_test "cancels, churn, no scans" =
+  go true false {H.Params.inputs = 2; cells = 14; forward = 85} 400 600 10;
+  go false false {H.Params.inputs = 4; cells = 16; forward = 60} 600 750 10;
+  go true false {H.Params.inputs = 2; cells = 24; forward = 90} 750 850 12;
+  [%expect {|
+    checks=31025 non-values=22396 cycles=9849 aborts=3707 paused clean checks=185820 pokes=6819 refused=223 cancels=14900 body cancels=509 failing seeds=0
+    checks=25858 non-values=12963 cycles=5152 aborts=3904 paused clean checks=215435 pokes=6250 refused=272 cancels=14400 body cancels=584 failing seeds=0
+    checks=33743 non-values=27300 cycles=22072 aborts=13067 paused clean checks=490940 pokes=13654 refused=81 cancels=48983 body cancels=497 failing seeds=0
+    |}]
+
+(* Fails on 58ff846 (11/10/18/11 failing seeds); expected: none. *)
+let%expect_test "cancels, churn, scans" =
+  go true true {H.Params.inputs = 3; cells = 10; forward = 40} 200 400 8;
+  go true true {H.Params.inputs = 2; cells = 14; forward = 85} 400 600 10;
+  go false true {H.Params.inputs = 4; cells = 16; forward = 60} 600 750 10;
+  go true true {H.Params.inputs = 2; cells = 24; forward = 90} 750 850 12;
+  [%expect {|
+    checks=16529 non-values=5764 cycles=2754 aborts=1514 paused clean checks=75657 pokes=3805 refused=196 cancels=6275 body cancels=461 failing seeds=0
+    checks=30959 non-values=22556 cycles=10662 aborts=4913 paused clean checks=207640 pokes=7372 refused=233 cancels=18380 body cancels=527 failing seeds=0
+    checks=25834 non-values=13284 cycles=5388 aborts=4371 paused clean checks=241516 pokes=7452 refused=232 cancels=18228 body cancels=590 failing seeds=0
+    checks=34438 non-values=27747 cycles=19601 aborts=14466 paused clean checks=561053 pokes=12077 refused=89 cancels=52969 body cancels=485 failing seeds=0
+    |}]

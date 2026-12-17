@@ -1,0 +1,57 @@
+module I = Sink.Incr
+
+module H = Incr_harness.Review7_differential
+
+(* Review 7: review 6's two-world differential, with cells that poll
+   between reads, persistent operators (scans) polling between reads,
+   cells cancelling their own state's stabilization from their body, and a
+   cancel at every paused slice that draws it. *)
+let%expect_test "review7 no scans, no cancels (polls only)" =
+  H.no_expert.* <- true;
+  H.no_scan.* <- true;
+  H.no_cancel.* <- true;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  [%expect {| checks=597 non-values=320 cycles=78 aborts=21 paused clean checks=1762 pokes=62 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
+
+let%expect_test "review7 cancels, no scans" =
+  H.no_expert.* <- true;
+  H.no_scan.* <- true;
+  H.no_cancel.* <- false;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  [%expect {| checks=652 non-values=325 cycles=106 aborts=66 paused clean checks=1800 pokes=64 refused=1 cancels=171 body cancels=17 failing seeds=0 |}]
+
+let%expect_test "review7 scans, no cancels" =
+  H.no_expert.* <- true;
+  H.no_scan.* <- false;
+  H.no_cancel.* <- true;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  [%expect {| checks=646 non-values=312 cycles=83 aborts=21 paused clean checks=2143 pokes=67 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
+
+let%expect_test "review7 everything" =
+  H.no_expert.* <- true;
+  H.no_scan.* <- false;
+  H.no_cancel.* <- false;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  [%expect {| checks=664 non-values=337 cycles=107 aborts=63 paused clean checks=1717 pokes=71 refused=1 cancels=201 body cancels=12 failing seeds=0 |}]
+
+let%expect_test "review7 experts, everything" =
+  H.no_expert.* <- false;
+  H.no_scan.* <- false;
+  H.no_cancel.* <- false;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 3; cells = 10; forward = 40} 1 8 8;
+  [%expect {| checks=682 non-values=365 cycles=164 aborts=80 paused clean checks=3270 pokes=72 refused=4 cancels=359 body cancels=29 failing seeds=0 |}]
+
+(* Cycle churn: few inputs, many cells, mostly forward references, so
+   components are promoted to cycles, merged and split often. *)
+let%expect_test "review7 promotion churn" =
+  H.no_expert.* <- false;
+  H.no_scan.* <- false;
+  H.no_cancel.* <- false;
+  H.slice_limit.* <- 100000;
+  H.sweep {H.Params.inputs = 2; cells = 14; forward = 85} 100 109 10;
+  [%expect {| checks=1568 non-values=1079 cycles=488 aborts=72 paused clean checks=11272 pokes=380 refused=9 cancels=713 body cancels=12 failing seeds=0 |}]

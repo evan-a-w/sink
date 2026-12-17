@@ -79,15 +79,12 @@ module Answer = struct
   type t = Ready | Cycle
 end
 
-(* Where a (re)computation starts: from the body's start; from a checkpoint
-   taken when [prefix] reads had been made, its body suspended on
-   [Need pending] (or on an explicit checkpoint, [None]); or, for a
-   persistent operator, suspended on a [Need] still to be answered. *)
+(* Where a (re)computation starts: from the body's start (a persistent
+   operator's: its current epoch's start), or from a checkpoint taken when
+   [prefix] reads had been made, its body suspended on [Need pending] (or
+   on an explicit checkpoint, [None]). *)
 module Start = struct
-  type t =
-    | Fresh
-    | Restored of int * option[ptr[Node_meta.t]]
-    | Waiting of ptr[Node_meta.t]
+  type t = Fresh | Restored of int * option[ptr[Node_meta.t]]
 end
 
 (* The [Need] a checkpointed body is suspended on, if any. *)
@@ -103,14 +100,13 @@ module Checkpoint_mode = struct
 end
 
 (* A node's computation, type-erased. The frame [co] is held inline; its
-   checkpoints are kept by the runner itself, as their type is [k].
-   [rewinds]: whether a computation can restart from its start (or a
-   checkpoint); a persistent operator can't, and is only ever resumed. *)
+   checkpoints are kept by the runner itself, as their type is [k]. Every
+   computation can restart from its start (or a checkpoint): a persistent
+   operator's start is its current epoch's. *)
 module type RUNNER = sig
   type k : unsized
   val mut co : k
   val frame_bytes : int
-  val rewinds : bool
   val start : ptr[k] @ local -> int -> Start.t
   val step : ptr[k] @ local -> Run.t
 
@@ -211,9 +207,12 @@ module Computed = struct
     (* Its current or last computation was answered [Cycle]: its value
        assumed it is on a cycle. *)
     cycle_answered : bool;
-    force_recompute : bool;
-    (* A computation from its [owed]th read was abandoned: it runs again
-       from there at most, even if no read changed (none owed: max). *)
+    (* It runs at its next step, without verifying its reads, from
+       [owed]. *)
+    must_run : bool;
+    (* It runs again from its [owed]th read at the latest, even if no read
+       changed (-1: its start; none owed: max): a computation from there was
+       abandoned, or it was forced. *)
     owed : int;
     (* The read the current (or last) computation started from (-1: its
        start). *)
@@ -228,7 +227,9 @@ module Computed = struct
     scc_low : int;
     scc_on_stack : bool;
     reads : array[ptr[Node_meta.t]];
-    new_reads : array[ptr[Node_meta.t]];
+    (* The reads of its computation in progress, not yet committed: only a
+       running node has them (from [Scratch.logs]). *)
+    new_reads : option[array[ptr[Node_meta.t]]];
     deps : array[Dep.t];
     runner : (module RUNNER);
     checkpoint : Checkpoint_mode.t;
@@ -355,6 +356,8 @@ module Scratch = struct
     scc_stack : array[ptr[Node_meta.t]];
     scc_work : array[ptr[Node_meta.t]];
     scc_pos : array[int];
+    (* Empty read logs, for running nodes' [new_reads]. *)
+    logs : array[array[ptr[Node_meta.t]]];
   }
 
   let create (_ : unit) : t = {
@@ -364,6 +367,7 @@ module Scratch = struct
     scc_stack = [||];
     scc_work = [||];
     scc_pos = [||];
+    logs = [||];
   }
 end
 
@@ -520,7 +524,8 @@ let no_deps : array[Dep.t] = [||]
 let no_reads : array[ptr[Node_meta.t]] = [||]
 let no_entries : array[ptr[Observer_entry.t]] = [||]
 
-(* A node's dependencies (none for a leaf); not to be changed. *)
+(* A node's dependencies, for reading: a leaf's is a shared empty array, so
+   these arrays are changed only through [computed_exn]. *)
 let deps (m : ptr[Node_meta.t]) : array[Dep.t] =
   match m.*.computed with
   | Some c -> c.*.deps
@@ -533,7 +538,10 @@ let reads (m : ptr[Node_meta.t]) : array[ptr[Node_meta.t]] =
 
 let new_reads (m : ptr[Node_meta.t]) : array[ptr[Node_meta.t]] =
   match m.*.computed with
-  | Some c -> c.*.new_reads
+  | Some c ->
+    (match c.*.new_reads with
+     | Some a -> a
+     | None -> no_reads)
   | None -> no_reads
 
 let observer_entries (m : ptr[Node_meta.t]) : array[ptr[Observer_entry.t]] =
@@ -643,7 +651,7 @@ let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
              verified_at = -1;
              rerun = false;
              cycle_answered = false;
-             force_recompute = false;
+             must_run = false;
              owed = Core.Int.max_value;
              started_from = -1;
              verify_index = 0;
@@ -654,7 +662,7 @@ let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
              scc_low = 0;
              scc_on_stack = false;
              reads = [||];
-             new_reads = [||];
+             new_reads = None;
              deps = [||];
              runner = r;
              checkpoint = Checkpoint_mode.Off;

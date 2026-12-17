@@ -257,17 +257,28 @@ cutoff becomes `Error` for its node.
 - **Exceptions escaping a stabilization.** These are a raising `Var.set`
   callback in the queue, a raising frame copy at a checkpoint, or an
   on-update handler. The stabilization aborts and is left paused but
-  consistent, so the next `stabilize` finishes it. Runners declare whether
-  they can rewind (`RUNNER.rewinds`). The computations on the stack are
-  abandoned (`abandon_stack`, shared with cancellation, below). A rewinding
-  computation drops its uncommitted reads and the snapshots taken after the
-  read it started from (`RUNNER.forget_after`), and owes a rerun from that
-  read at most (`Computed.owed`). It reruns even if no read changed, and
-  may resume from an earlier checkpoint. A persistent operator (a stream)
-  can't rewind: the reads it made in its epoch are committed, and it is
-  resumed where it is suspended, keeping that read prefix.
-  `force_recompute` means "must run": from the start for a rewinding
-  runner, resumed for the others. It's never silently ignored.
+  consistent, so the next `stabilize` finishes it. The computations on the
+  stack are abandoned (`abandon_stack`, shared with cancellation, below).
+  Each drops its uncommitted reads and the snapshots taken after the read
+  it started from (`RUNNER.forget_after`), and owes a rerun from that read
+  at most (`Computed.owed`). It reruns even if no read changed, and may
+  resume from an earlier checkpoint. Forcing a node sets
+  `Computed.must_run` (run without verifying) and `owed = -1` (from the
+  start): whether to run and where from are separate fields.
+- **Persistent operators rewind to their epoch's start.** Every runner
+  can restart, so the scheduler has one protocol for all of them. A
+  scan's start is its current epoch's: a copy of its frame taken when its
+  last epoch emitted (`scan_runner`'s `base`; scans need `Copy` frames).
+  An epoch that is abandoned (cancelled, or an exception), waits on a
+  cycle, or must run again (forced, or a read changed) restarts from
+  there. Its partial reads are dropped like any computation's, never
+  committed or replayed, and every emission is computed from one
+  consistent set of inputs. The cost is one frame copy per epoch.
+  An earlier design resumed a cut-off epoch in place, keeping its
+  partial reads as a resume log and forcing a new epoch if one of them
+  changed. It needed the runner to report its position and a second
+  start protocol, and its output could briefly mix old and new inputs.
+  Review 7 found four bugs in that protocol (`test/review7_scan_*.stag`).
 - **Fuel, polls and cancellation.** These are scheduler control. Nothing
   is cached as a node's `Error`, and no exception goes through bodies.
   - `stabilize_with_fuel` returns `Outcome.Done | Incomplete | Cancelled`.
@@ -319,8 +330,11 @@ A node pays only for what it uses:
 - Computation state (runner, read log, deps, verification stamps, Tarjan
   fields, checkpoints) lives in `Computed.t`, allocated by
   `Graph.set_runner`. Leaves have none: `Graph.deps`, `Graph.reads` and
-  `Graph.new_reads` return shared empty arrays for them, which must never
-  be written to.
+  `Graph.new_reads` return shared empty arrays for them (and for a node not
+  running, `new_reads`). These accessors are only for reading: every
+  write, and anything that grows an array, goes through
+  `Graph.computed_exn` (Stag's `read_only` is deep, so it can't mark just
+  the array).
 - Observer entries are allocated with the first observer.
 - Until it is registered, a node's component is the state's `unregistered`
   placeholder (members: none).
@@ -332,16 +346,29 @@ Words per node, counting block headers (`test/footprint.stag`,
 |---|---|---|
 | unobserved var | 66 | 36 |
 | var read by three nodes | 72 | 42 |
-| map | 70 | 66 |
-| map2 | 73 | 69 |
-| node reading two | 73 | 69 |
+| map | 70 | 67 |
+| map2 | 73 | 70 |
+| node reading two | 73 | 70 |
 
-A computed node still has three arrays (ordered read log, new reads,
-distinct deps) and four Tarjan fields. Moving the Tarjan fields to
-scratch arrays, and storing a static node's single dependency inline,
+A computed node's `new_reads` exists only while it runs: it is taken from
+the state's pool of read logs (`Scratch.logs`) by its first read and given
+back at commit or abandonment. `Debug.words` counts arrays by length, as
+Stag doesn't expose their capacity (`compiler-gaps.md`).
+
+A computed node still has two arrays (ordered read log, distinct deps)
+and four Tarjan fields. Moving the Tarjan fields to scratch arrays, and storing a static node's single dependency inline,
 would save more.
 
 ### Pure nodes and captured data
+
+A coroutine frame owns its captures. A body must not free, return, yield
+or store elsewhere a capture whose type has a non-trivial `Free`: it hands
+out a `copy` instead. This is a convention; the compiler doesn't check
+ownership statically. The runners free a frame exactly once: replacing it
+(`replace`: copy first, then free the old frame, and the new one is in
+place even if freeing raises), evicting a snapshot (unreachable before it
+is freed), or disposing of the runner (its frame, its snapshots and its
+template body).
 
 A body's captured data is part of its frame, and Stag's ownership semantics
 copy it with the frame: a captured array is owned by the closure, and
@@ -358,7 +385,15 @@ opaque to the library.
 
 ### Known gaps
 
-None open (`compiler-gaps.md` lists the compiler's).
+- **Abandonment invalidates globally.** `abandon_stack` bumps `stale_at`
+  and `verify_epoch`, so nodes checked earlier in the abandoned
+  stabilization are verified again: a cancel costs more than the work it
+  abandons. Dropping the bump looked sound, since no committed value
+  changes, but the two-state review6 sweep then found a paused clean node
+  with a wrong value (seed 8075). Some check during abandoned work
+  evidently relies on it. Narrowing it needs that dependency found first.
+
+`compiler-gaps.md` lists the compiler's.
 
 ### Differences from Jane Street Incremental
 

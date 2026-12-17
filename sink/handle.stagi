@@ -9,7 +9,6 @@ val size_behind : ptr['a] @ local -> int
 (* Stores a node's new value, returning whether it changed. *)
 val set_cache : ptr[Graph.Node_cell.t['a]] -> Graph.Node_value.t['a] -> bool
 
-(* A read node's value; an error or cycle is raised to the reader. *)
 (* Lends a read node's value; an error or cycle is raised to the reader. *)
 val with_value_exn : ptr[Graph.Node_cell.t['a]] -> ('a @ local read_only -> 'b) -> 'b
 

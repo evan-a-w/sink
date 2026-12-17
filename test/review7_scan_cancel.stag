@@ -1,0 +1,152 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Reproducers for bugs in 58ff846's resume-in-place protocol for
+   persistent operators. Fixed by restarting an interrupted epoch from a
+   copy of the frame taken at its start (DESIGN.md, Robustness). *)
+
+(* A persistent operator paused at a poll (or explicit checkpoint) has
+   reads of its current epoch in [new_reads]. Cancelling commits them and
+   forces it; but [start] gives [Start.Fresh] (it isn't [waiting] on a
+   Need), so [start_running] copies none of the committed reads back, and
+   the epoch's reads made before the poll are lost from its read log: its
+   dependency on [x] disappears. *)
+let%expect_test "scan cancelled at a poll keeps its dependency on what it read before" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let s =
+    I.Signal.scan
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (_ : unit) =
+             let a = yield_from (I.read wx) () in
+             yield_from (I.poll ()) ();
+             let b = yield_from (I.read wy) () in
+             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) ();
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set x 3;
+  (* Pauses at the poll, after reading x = 3. *)
+  let _ = I.State.stabilize_with_fuel st 3 in
+  I.State.cancel st;
+  U.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  (* x changes: the operator must run again. *)
+  I.Var.set x 5;
+  U.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  [%expect {|
+    s = 12
+    s = 32
+    s = 52
+    |}]
+
+(* The same through an explicit checkpoint, with the body cancelling its own
+   stabilization (once: the cancelled epoch is rerun from its start, and
+   would cancel again). *)
+let cancelled_once = Ptr.make false
+
+let%expect_test "scan cancelling itself at a checkpoint keeps its earlier reads" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let sts = Shared.make st in
+  let s =
+    I.Signal.scan
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (_ : unit) =
+             let a = yield_from (I.read wx) () in
+             (match (Int.equal a 3, cancelled_once.*) with
+              | true, false ->
+                cancelled_once.* <- true;
+                I.State.cancel (Shared.get sts)
+              | _ -> ());
+             yield_from (I.checkpoint ()) ();
+             let b = yield_from (I.read wy) () in
+             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) ();
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set x 3;
+  U.stabilize st;
+  print_endline
+    (match I.State.is_stabilizing st with
+     | true -> "true"
+     | false -> "false");
+  U.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  I.Var.set x 5;
+  U.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  [%expect {|
+    s = 12
+    false
+    s = 32
+    s = 52
+    |}]
+
+(* A scan cancelled mid-epoch is resumed (not restarted) by the next
+   stabilization, with the values it read before the cancel in its frame.
+   If one of those inputs is set in between, the resumed epoch emits a value
+   computed from the old one, and its commit (recomputed_at = now) makes the
+   change look seen: the node is clean with a value no from-scratch run
+   gives, and stays so. *)
+let%expect_test "scan resumed after a cancel sees an input set in between" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let s =
+    I.Signal.scan
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (_ : unit) =
+             let a = yield_from (I.read wx) () in
+             yield_from (I.poll ()) ();
+             let b = yield_from (I.read wy) () in
+             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) ();
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set x 3;
+  let _ = I.State.stabilize_with_fuel st 3 in
+  I.State.cancel st;
+  I.Var.set x 4;
+  U.stabilize st;
+  U.print_obs "s" o;
+  U.stabilize st;
+  U.print_obs "s" o;
+  U.check_invariants st;
+  [%expect {|
+    s = 12
+    s = 42
+    s = 42
+    |}]

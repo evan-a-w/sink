@@ -181,16 +181,16 @@ module Signal : sig
   val emit : emitter['a] -> 'a -> (unit =[req]=> unit)[_ : Copy]
 
   val scan_with_cutoff
-    :  {F : Free with type t = (unit =[req]=> never)['k]}
+    :  {C : Copy with type t = (unit =[req]=> never)['k]}
     -> State.t
     -> Cutoff.t['d]
-    -> (emitter['d] -> F.t)
+    -> (emitter['d] -> C.t)
     -> Handle.t['d]
 
   val scan
-    :  {F : Free with type t = (unit =[req]=> never)['k]}
+    :  {C : Copy with type t = (unit =[req]=> never)['k]}
     -> State.t
-    -> (emitter['d] -> F.t)
+    -> (emitter['d] -> C.t)
     -> Handle.t['d]
 end
 

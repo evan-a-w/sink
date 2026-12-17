@@ -36,7 +36,6 @@ let value_runner
 
             let mut co = C.copy body
             let frame_bytes = Handle.size_behind &co
-            let rewinds = true
             (* The snapshots, oldest first, from [snaps.[first.*]] (those
                before were evicted, and are compacted away once they're
                half). *)
@@ -61,9 +60,11 @@ let value_runner
                 first.* <- 0
               | false -> ()
 
+            (* Unreachable before it is freed, even if freeing raises. *)
             let evict_oldest (_ : unit) =
-              C.free snaps.[first.*].frame.*;
+              let oldest = snaps.[first.*] in
               first.* <- Int.add first.* 1;
+              C.free oldest.frame.*;
               let n = Array.length snaps in
               match Int.ge (Int.mul first.* 2) n with
               | false -> ()
@@ -98,20 +99,26 @@ let value_runner
               in
               loop (Int.sub (Array.length snaps) 1)
 
+            (* Replaces the frame with [next] (already a copy, so a raising
+               copy changes nothing): the old one is freed, and [next] in
+               place, even if freeing raises. *)
+            let replace (p : ptr[C.t] @ local) (next : C.t) =
+              match C.free p.* with
+              | () -> p.* <- next
+              | exception e ->
+                p.* <- next;
+                raise e
+
             let start (p : ptr[C.t] @ local) (k : int) : Start.t =
               match latest_at_most k with
               | -1 ->
-                let fresh = C.copy body in
+                replace p (C.copy body);
                 drop_from 0;
-                C.free p.*;
-                p.* <- fresh;
                 Start.Fresh
               | i ->
                 let s = snaps.[i] in
-                let restored = C.copy s.frame.* in
+                replace p (C.copy s.frame.*);
                 drop_from (Int.add i 1);
-                C.free p.*;
-                p.* <- restored;
                 Start.Restored (s.index, s.pending)
 
             let step (p : ptr[C.t] @ local) : Run.t =
@@ -145,7 +152,6 @@ let value_runner
               match Int.le max 0 with
               | true -> false
               | false ->
-                let frame = Box.make (C.copy p.*) in
                 let evict _ =
                   match Int.ge (Int.sub (Array.length snaps) first.*) max with
                   | true ->
@@ -154,6 +160,7 @@ let value_runner
                   | false -> ()
                 in
                 evict ();
+                let frame = Box.make (C.copy p.*) in
                 Array.push
                   snaps
                   {Snap.index = index; pending = pending; frame = frame};
@@ -164,7 +171,8 @@ let value_runner
 
             let dispose (p : ptr[C.t] @ local) =
               drop_from 0;
-              C.free p.*
+              C.free p.*;
+              C.free body
           end : RUNNER)
 
 (* The Handle.state of a runner with a fixed sequence of dependencies: how many it
@@ -208,7 +216,6 @@ let static_runner
 
             let mut co = Static.initial
             let frame_bytes = 0
-            let rewinds = true
 
             let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
               p.* <- Static.initial;
@@ -277,7 +284,6 @@ let bind_runner
             let mut co =
               {Bind_frame.stage = 0; cycle = false; rhs = None; lhs_at = -1}
             let frame_bytes = 0
-            let rewinds = true
 
             (* Unless its left-hand side changed since [f] made the
                right-hand side, that is kept, and only re-read: a forced
@@ -364,72 +370,74 @@ let bind_runner
             let dispose (p : ptr[k] @ local) = B.free p.*
           end : RUNNER)
 
-(* A persistent operator, resumed each epoch until it emits: [emit] puts
-   the epoch's output in [slot] and yields [Req.Emit], and the runner takes
-   it from there. A [Need] answered by a cycle leaves it suspended on that
-   [Need], with the node's value [Cycle], to be asked again when the needed
-   node changes. *)
+(* A persistent operator: its frame runs for the node's whole life, each
+   epoch until it [emit]s ([emit] puts the output in [slot] and yields
+   [Req.Emit]). Its start is its current epoch's: [base], a copy of its
+   frame when its last epoch ended, so an epoch that is interrupted, or must
+   run again, is restarted from there like any computation. An exception
+   ends it, leaving the node in error. *)
 let scan_runner
-    {F : Free with type t = (unit =[Req.t]=> never)['k]}
+    {C : Copy with type t = (unit =[Req.t]=> never)['k]}
     (cell : ptr[Node_cell.t['d]])
     (slot : ptr[option['d]])
-    (body : F.t) : (module RUNNER) =
+    (body : C.t) : (module RUNNER) =
   (module struct
-            type k = F.t
+            type k = C.t
 
-            let mut co = body
+            let mut co = C.copy body
             let frame_bytes = Handle.size_behind &co
-            let rewinds = false
+            let base : ptr[C.t] = Ptr.make body
             let mut ended = false
-            let mut waiting : option[ptr[Node_meta.t]] = None
 
-            let start (_ : ptr[k] @ local) (_ : int) : Start.t =
-              match waiting with
-              | Some d -> Start.Waiting d
-              | None -> Start.Fresh
+            (* Replaces the frame [p] with [next], a copy already, freeing the
+               old one: [next] is in place even if freeing raises. *)
+            let replace (p : ptr[C.t] @ local) (next : C.t) =
+              match C.free p.* with
+              | () -> p.* <- next
+              | exception e ->
+                p.* <- next;
+                raise e
+
+            let start (p : ptr[k] @ local) (_ : int) : Start.t =
+              (match ended with
+               | true -> ()
+               | false -> replace p (C.copy base.*));
+              Start.Fresh
 
             let ended_with (v : Node_value.t['d]) : Run.t =
               ended <- true;
               Run.Done (Handle.set_cache cell v)
 
-            let resume_body (p : ptr[k] @ local) : Run.t =
-              match resume p () with
-              | Yield (Req.Need m) ->
-                waiting <- Some m;
-                Run.Need m
-              | Yield (Req.Poisoned m) ->
-                waiting <- Some m;
-                Run.Done (Handle.set_cache cell Node_value.Cycle)
-              | Yield Req.Checkpoint -> Run.Checkpoint
-              | Yield Req.Poll -> Run.Poll
-              | Yield Req.Emit ->
-                (match slot.* with
-                 | Some d ->
-                   slot.* <- None;
-                   Run.Done (Handle.set_cache cell (Node_value.Value d))
-                 | None ->
-                   ended_with
-                     (Node_value.Error (Graph.Usage_error.Raised
-                        Graph.Usage_error.Emit_outside_operator)))
-              | exception e -> ended_with (Node_value.Error e)
+            (* The epoch ended: the next starts from here. *)
+            let advance_base (p : ptr[k] @ local) =
+              let next = C.copy p.* in
+              let old = base.* in
+              base.* <- next;
+              C.free old
 
-            (* Once ended, the operator keeps its last output (its error). *)
             let step (p : ptr[k] @ local) : Run.t =
               match ended with
               | true -> Run.Done false
               | false ->
-                match waiting with
-                | None -> resume_body p
-                | Some d ->
-                  match Scheduler.answer d with
-                  | Answer.Cycle ->
-                    Run.Done (Handle.set_cache cell Node_value.Cycle)
-                  | Answer.Ready ->
-                    waiting <- None;
-                    resume_body p
+                match resume p () with
+                | Yield (Req.Need m) -> Run.Need m
+                | Yield (Req.Poisoned _) ->
+                  Run.Done (Handle.set_cache cell Node_value.Cycle)
+                | Yield Req.Checkpoint -> Run.Checkpoint
+                | Yield Req.Poll -> Run.Poll
+                | Yield Req.Emit ->
+                  (match slot.* with
+                   | Some d ->
+                     slot.* <- None;
+                     advance_base p;
+                     Run.Done (Handle.set_cache cell (Node_value.Value d))
+                   | None ->
+                     ended_with
+                       (Node_value.Error (Graph.Usage_error.Raised
+                          Graph.Usage_error.Emit_outside_operator)))
+                | exception e -> ended_with (Node_value.Error e)
 
             let fail (_ : ptr[k] @ local) (e : exn) : bool =
-              waiting <- None;
               ended <- true;
               Handle.set_cache cell (Node_value.Error e)
 
@@ -442,5 +450,7 @@ let scan_runner
 
             let forget_after (_ : ptr[k] @ local) (_ : int) = ()
 
-            let dispose (p : ptr[k] @ local) = F.free p.*
+            let dispose (p : ptr[k] @ local) =
+              C.free p.*;
+              C.free base.*
           end : RUNNER)

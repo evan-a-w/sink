@@ -383,3 +383,18 @@ Without `bdrv.stagi` it compiles. Repro: `/tmp/gapG2` (`areq.stag` defines
 `Req`; `bdrv.stag(i)` resumes the frame; `eng.stag(i)` seals `req` and
 calls `Bdrv.run`). This is what keeps `Incr.req` from being abstract
 (`Incr.node` passes its body to `Runners.value_runner`).
+
+## L. No array capacity (open, minor)
+
+`Array` exposes `length` but not capacity, so `Incr.Debug.words`
+(`test/footprint.stag`) counts arrays by length: a lower bound for arrays
+that grew and then shrank (read logs, parents). An `Array.capacity` would
+make the measurement exact.
+
+## M. `read_only` is only deep (open, design note)
+
+There is no shallow read-only mode for an array of pointers. sink's
+`Graph.deps`/`reads`/`new_reads` return a shared empty array for leaves,
+and would mark the array read-only while keeping the nodes it points to
+writable. The library keeps that a convention instead: all writes go
+through `Graph.computed_exn`.
