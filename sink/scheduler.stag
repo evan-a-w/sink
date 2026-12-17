@@ -1821,8 +1821,10 @@ let verify_step (m : ptr[Node_meta.t]) =
          let changed =
            match x.*.tentative with
            | Some _ ->
-             (* Read by the abandoned computation (its prefix verified
-                unchanged before it started). *)
+             (* Read by the abandoned computation, or before it started
+                (verified unchanged by the walk that started it: one
+                changed again since in this stabilization is on a cycle
+                with it, so redoes). *)
              (match Int.gt c.*.changed_at x.*.started_at with
               | true -> Some Restart.Continue
               | false ->
@@ -1845,8 +1847,14 @@ let verify_step (m : ptr[Node_meta.t]) =
          | None -> (Graph.computed_exn m).*.verify_index <- Int.add i 1)
       | Read.Cycle -> start_running_for m i Restart.Redo
       | Read.Pending ->
-        set_stale c;
-        push st c
+        match x.*.tentative with
+        | Some _ ->
+          (* A tentative read is no edge, so [m] can't wait on it: it
+             resumes before it, and reads it as it runs. *)
+          start_running m i
+        | None ->
+          set_stale c;
+          push st c
 
 let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   match is_clean m with
@@ -1855,9 +1863,12 @@ let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
     match m.*.state with
     | Node_state.Clean | Node_state.Stale ->
       (st.*.stats.verifications <- Int.add st.*.stats.verifications 1;
-       match Int.lt (Graph.computed_exn m).*.recomputed_at 0 with
-       | true -> start_running m (-1)
-       | false ->
+       let x = Graph.computed_exn m in
+       (* A first computation verifies only the reads it may resume
+          after. *)
+       match (Int.lt x.*.recomputed_at 0, x.*.tentative) with
+       | true, None -> start_running m (-1)
+       | _ ->
          match (Graph.computed_exn m).*.forced with
          | true -> start_running m (-1)
          | false ->
@@ -1912,27 +1923,61 @@ let fire_one (first : ptr[option[exn]]) (hs : array[Handler.t]) (i : int) =
     | None -> first.* <- Some e
     | Some _ -> ()
 
-(* Frees the snapshots of the nodes made unnecessary that still are (a
-   raising free is reported like a handler's exception). *)
+let note_exn (first : ptr[option[exn]]) (e : exn) =
+  match first.* with
+  | None -> first.* <- Some e
+  | Some _ -> ()
+
+(* Frees the snapshots of the nodes made unnecessary that still are, and
+   runs their [on_release]s, then [after_release] (a raising one is
+   reported like a handler's exception). *)
 let release_unneeded (st : ptr[State_data.t]) (first : ptr[option[exn]]) =
-  let released = Array.copy st.*.released in
-  Array.clear st.*.released;
-  Array.iter
-    (fun (x : ptr[Node_meta.t]) ->
-       let cx = Graph.computed_exn x in
-       cx.*.release_queued <- false;
-       match (is_necessary x, x.*.on_stack) with
-       | false, false ->
-         (drop_tentative x;
-          let module R = (val cx.*.runner : RUNNER) in
-          match R.release &R.co with
-          | () -> ()
-          | exception e ->
-            match first.* with
-            | None -> first.* <- Some e
-            | Some _ -> ())
-       | _ -> ())
-    released
+  (match Int.equal (Array.length st.*.released) 0 with
+   | true -> ()
+   | false ->
+     let released = Array.copy st.*.released in
+     Array.clear st.*.released;
+     Array.iter
+       (fun (x : ptr[Node_meta.t]) ->
+          let cx = Graph.computed_exn x in
+          cx.*.release_queued <- false;
+          match (is_necessary x, x.*.on_stack) with
+          | false, false ->
+            (drop_tentative x;
+             let module R = (val cx.*.runner : RUNNER) in
+             (match R.release &R.co with
+              | () -> ()
+              | exception e -> note_exn first e);
+             match cx.*.on_release with
+             | Some f ->
+               (match f.* () with
+                | () -> ()
+                | exception e -> note_exn first e)
+             | None -> ())
+          | _ -> ())
+       released);
+  match Int.equal (Array.length st.*.after_release) 0 with
+  | true -> ()
+  | false ->
+    let after = Array.copy st.*.after_release in
+    Array.clear st.*.after_release;
+    Array.iter
+      (fun (f : unit -> unit) ->
+         match f () with
+         | () -> ()
+         | exception e -> note_exn first e)
+      after
+
+let set_on_release (m : ptr[Node_meta.t]) (f : option[unit -> unit]) =
+  (Graph.computed_exn m).*.on_release <-
+    match f with
+    | Some g -> Some (Ptr.make g)
+    | None -> None
+
+let after_release (st : ptr[State_data.t]) (f : unit -> unit) =
+  Array.push st.*.after_release f
+
+let completed (st : ptr[State_data.t]) = st.*.completed
 
 (* The handlers of the nodes in [changed]: those of a node whose value
    changed in this stabilization, and those that never ran. Each runs
@@ -1974,6 +2019,7 @@ let end_stabilization (st : ptr[State_data.t]) =
          entries)
     changed;
   release_unneeded st first;
+  st.*.completed <- Int.add st.*.completed 1;
   st.*.status <- Status.Idle;
   match first.* with
   | None -> ()
@@ -1998,8 +2044,8 @@ let abandon_stack (st : ptr[State_data.t]) =
          let x = Graph.computed_exn m in
          (* Its progress since its last snapshot is kept for the next
             stabilization, if it is suspended where it may be taken. *)
-         (match (x.*.at_poll, x.*.rerun, Int.gt x.*.work 0) with
-          | true, false, true -> snapshot m None
+         (match (x.*.checkpoint, x.*.at_poll, x.*.rerun, Int.gt x.*.work 0) with
+          | Checkpoint_mode.Adaptive, true, false, true -> snapshot m None
           | _ -> ());
          let log = retract_new_reads m in
          let module R = (val x.*.runner : RUNNER) in

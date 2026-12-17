@@ -100,33 +100,6 @@ let%expect_test "a bind whose right-hand side is of another state" =
     back = 1
     |}]
 
-(* A reader is only valid while its node runs a step: one kept (or, while
-   [Reader]'s field is visible, made) and used outside raises. *)
-let%expect_test "a read outside any computation" =
-  let st = I.State.create () in
-  let x = I.Var.watch (I.Var.create st 1) in
-  let _ = I.Observer.create x in
-  I.State.stabilize st;
-  let r = {I.Reader.node = Sink.Handle.meta x} in
-  let p = Ptr.make (I.read x) in
-  attempt
-    "resuming a read by hand"
-    (fun _ ->
-       match resume p r with
-       | Yield _ -> U.log "suspended"
-       | Return v -> U.log (Int.to_string v));
-  let q = Ptr.make (I.read_result x) in
-  attempt
-    "read_result by hand"
-    (fun _ ->
-       match resume q r with
-       | Yield _ -> U.log "suspended"
-       | Return _ -> U.log "returned");
-  [%expect {|
-    resuming a read by hand: Usage_error.Outside_computation
-    read_result by hand: Usage_error.Outside_computation
-    |}]
-
 let%expect_test "a reader smuggled out of its node's body" =
   let st = I.State.create () in
   let x = I.Var.watch (I.Var.create st 1) in

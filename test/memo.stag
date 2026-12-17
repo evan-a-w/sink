@@ -4,6 +4,20 @@ module M = Sink.Memo
 
 module U = Incr_harness.Util
 
+(* Keys counting their comparisons. *)
+module Counted = struct
+  type t = int
+
+  let compares = Ptr.make 0
+
+  let compare (a : t @ local read_only) (b : t @ local read_only) =
+    compares.* <- Int.add compares.* 1;
+    Int.compare a b
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) =
+    Int.equal (compare a b) 0
+end
+
 (* Keyed queries: [fib k] reads the queries for [k - 1] and [k - 2]
    through the memo, so each key's node is made once and shared. *)
 let%expect_test "a memo shares a key's node" =
@@ -22,7 +36,7 @@ let%expect_test "a memo shares a key's node" =
     Some
       (M.create
          st
-         4
+         {M.Config.warm = 4}
          (fun (k : int) ->
             Shared.set made (Int.add (Shared.get made) 1);
             fun (r : I.Reader.t) =>
@@ -68,3 +82,159 @@ let%expect_test "a memo shares a key's node" =
     same node: yes
     kept after unobserving: 5
     |}]
+
+(* Review 9. A handle got between stabilizations, then read (for the
+   first time) by a node in the next stabilization after other gets: the
+   memo drops nothing got since the last completed stabilization, so the
+   key keeps its node. *)
+let%expect_test "a memo gives one node per key across a stabilization boundary" =
+  let st = I.State.create () in
+  let m =
+    M.create
+      st
+      {M.Config.warm = 0}
+      (fun (k : int) -> fun (_ : I.Reader.t) => Int.mul k 10)
+  in
+  I.State.stabilize st;
+  let h = M.get m 5 in
+  let seen = Shared.make (-1) in
+  let sm = Shared.make m in
+  let other =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let m = Shared.get sm in
+         let _ = M.get m 100 in
+         let _ = M.get m 101 in
+         let _ = M.get m 102 in
+         let h2 = M.get m 5 in
+         Shared.set seen (I.Debug.id h2);
+         yield_from (I.read h2) r)
+  in
+  let first =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read other) r in
+         let b = yield_from (I.read h) r in
+         Int.add a b)
+  in
+  let o = I.Observer.create first in
+  I.State.stabilize st;
+  U.print_obs "first" o;
+  print_endline
+    (String.concat
+       ""
+       [
+         "same node for key 5: ";
+         (match Int.equal (Shared.get seen) (I.Debug.id h) with
+          | true -> "yes"
+          | false -> "no");
+       ]);
+  U.check_invariants st;
+  [%expect {|
+    first = 100
+    same node for key 5: yes
+    |}]
+
+let show (name : string) (n : int) =
+  print_endline (String.concat "" [name; " "; Int.to_string n])
+
+(* Unnecessary entries beyond [warm] are dropped at the end of completed
+   stabilizations, least recently idle first; an entry got since the last
+   completed one is kept. *)
+let%expect_test "a memo drops idle entries at completed stabilizations" =
+  let st = I.State.create () in
+  let m =
+    M.create st {M.Config.warm = 2} (fun (k : int) -> fun (_ : I.Reader.t) => k)
+  in
+  let os = Array.init 6 (fun (k : int) -> I.Observer.create (M.get m k)) in
+  I.State.stabilize st;
+  show "observed" (M.length m);
+  Array.iter
+    (fun (o : I.Observer.t[int]) -> I.Observer.disallow_future_use o)
+    os;
+  let _ = M.get m 1 in
+  I.State.stabilize st;
+  show "unobserved, 1 got" (M.length m);
+  let id1 = I.Debug.id (M.get m 1) in
+  I.State.stabilize st;
+  I.State.stabilize st;
+  show "after two more" (M.length m);
+  let _ = M.get m 10 in
+  let _ = M.get m 11 in
+  let _ = M.get m 12 in
+  show "3 gets between stabilizations" (M.length m);
+  I.State.stabilize st;
+  show "then a stabilization" (M.length m);
+  I.State.stabilize st;
+  show "and another" (M.length m);
+  print_endline
+    (String.concat
+       ""
+       [
+         "key 1 kept its node: ";
+         (match Int.equal id1 (I.Debug.id (M.get m 1)) with
+          | true -> "yes"
+          | false -> "no");
+       ]);
+  U.check_invariants st;
+  [%expect {|
+    observed 6
+    unobserved, 1 got 2
+    after two more 2
+    3 gets between stabilizations 5
+    then a stabilization 3
+    and another 2
+    key 1 kept its node: no
+    |}]
+
+(* [get]s cost O(log n) compares, however many entries are necessary or
+   idle. *)
+let%expect_test "memo gets scale" =
+  let run (n : int) =
+    Counted.compares.* <- 0;
+    let st = I.State.create () in
+    let m =
+      M.create
+        {Counted}
+        st
+        {M.Config.warm = 4}
+        (fun (k : Counted.t) -> fun (_ : I.Reader.t) => k)
+    in
+    let key (i : int) : Counted.t = i in
+    let os =
+      Array.init n (fun (i : int) -> I.Observer.create (M.get m (key i)))
+    in
+    I.State.stabilize st;
+    let loop (i : int) =
+      match Int.lt i n with
+      | false -> ()
+      | true ->
+        let _ = M.get m (key (Int.add n i)) in
+        let _ = M.get m (key i) in
+        (match Int.equal (Int.rem i 16) 0 with
+         | true -> I.State.stabilize st
+         | false -> ());
+        loop (Int.add i 1)
+    in
+    loop 0;
+    Array.iter
+      (fun (o : I.Observer.t[int]) -> I.Observer.disallow_future_use o)
+      os;
+    I.State.stabilize st;
+    loop 0;
+    I.State.stabilize st;
+    Counted.compares.*
+  in
+  let a = run 2000 in
+  let b = run 4000 in
+  let tenths = Int.div (Int.mul b 10) (Core.Int.max a 1) in
+  print_endline
+    (match Int.le tenths 25 with
+     | true -> "n log n"
+     | false ->
+       String.concat
+         ""
+         ["SUPERLINEAR: "; Int.to_string a; " -> "; Int.to_string b]);
+  [%expect {| n log n |}]

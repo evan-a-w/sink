@@ -35,11 +35,14 @@ val bind_runner
   -> (module Graph.RUNNER)
 
 (* A scan whose state is its frame, run each epoch until it emits: its
-   output is put in the slot, then [Req.Emit] yielded. *)
+   output is put in the slot, then [Req.Emit] yielded. Restarting from a
+   restart point (the frame after an epoch, the one before it, a snapshot)
+   rewinds [trail] to its mark then. *)
 val scan_runner
   :  {C : Copy with type t = (Graph.Reader.t =[Graph.Req.t]=> never)['a]}
   -> ptr[Graph.Node_cell.t['b]]
   -> ptr[option['b]]
+  -> Trail.t['u]
   -> C.t
   -> (module Graph.RUNNER)
 
@@ -49,6 +52,7 @@ val fold_runner
   :  {S : Copy with type t = 's}
   -> {C : Copy with type t = (Graph.Reader.t =[Graph.Req.t]=> 's * 'd)['k]}
   -> ptr[Graph.Node_cell.t['d]]
+  -> Trail.t['u]
   -> 's
   -> ('s -> C.t)
   -> (module Graph.RUNNER)

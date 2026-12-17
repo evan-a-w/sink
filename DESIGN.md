@@ -13,7 +13,7 @@ differs from that document, and why.
 | `graph.stag` | Shared types: `Node_meta` (per-node metadata), `Node_cell` (metadata and typed cache in one block), `Component` (inline per node; cycles carry `Cycle_data`), `Computed` (a computed node's runner and computation state), `Dep`/`Parent` (indexed edges), `Node_value`, `Req`, `Run`, `Start`, `Answer`, the `RUNNER` existential, `State_data`, `Config`, `Stats`, `Handler`, `Violation`, `Cycle_error`. |
 | `recompute_heap` | The recompute heap: necessary stale nodes in buckets indexed by height, each node knowing its position (`.stagi`). |
 | `scheduler` | Stabilization: the stack of suspended computations, components (cycles), reference-counted necessity, dependency diffing, the adjust-heights heap, fuel and checkpoint decisions (`.stagi`). |
-| `running` | Each state's running node (`State_data.current`), the check of a body's `Reader.t` against it, and the state id counter (`.stagi`). |
+| `running` | Each state's running node (`State_data.current`), the innermost running step (of any state), the check of a body's `Reader.t` against it, and the state id counter (`.stagi`). |
 | `scc` | Tarjan's strongly connected components over a component's members and edges, for splits (`.stagi`). |
 | `oracle` | The invariant oracle (`Incr.Debug.invariant_violations`), checking every invariant from scratch over every reachable node (`.stagi`). |
 | `handle` | `Incr.t['a]`, a nominal one-word handle with an aliasing `Copy`, plus the cell helpers (`.stagi`). |
@@ -21,6 +21,7 @@ differs from that document, and why.
 | `view` | `View.t`, a read-only view of the arrays `Graph`'s accessors return (`.stagi`). |
 | `incr` | The public API. |
 | `memo` | `Memo.t`, keyed queries sharing a node per key (`.stagi`). |
+| `trail` | `Trail.t`, a scan's undo log, owned by its runner (`.stagi`). |
 
 ## The model
 
@@ -272,13 +273,25 @@ cutoff becomes `Error` for its node.
   it resumes from the snapshot. So repeated cancellations (a time budget of
   fuel slices) don't lose progress (`test/review8_starve.stag`). The
   tentative reads are never edges: nothing links them until the resumed
-  computation commits.
+  computation commits. So the verification accepts only tentative reads
+  already up to date: one that is pending (to be brought up to date) or on
+  the stack resumes the computation before it, which reads it again as it
+  runs, recording the edge before waiting on it. Waiting on a non-edge
+  would let a cycle found through it merge components the edges don't
+  join (sweep seeds 764 of review5 and B 8176 of review6). Reads before the one the abandoned computation
+  started from are checked against its start stamp too, not against
+  `recomputed_at`: the walk that started it verified them unchanged up to
+  then, and checking against `recomputed_at` would refuse every resume
+  after the input that triggered the recomputation changed (so a chain of
+  budgeted slices never finished). This applies to first computations as
+  well (only adaptive nodes snapshot when abandoned: an expert node
+  resumes from its own checkpoints only).
 - **Body contract: bodies may run again.** Any body can be restarted from
   its start or a checkpoint (a cancel, an exception, a cycle forming or
   breaking around it, a forced rerun), so it must be deterministic in what
   it reads and must not have effects that a restart doesn't undo: no
-  global counters, logging or writes to shared state except through an
-  undo log it rewinds (`Incr.Trail`). Effects go in observers' handlers,
+  global counters, logging or writes to shared state except through a
+  scan's undo log (`Incr.Trail`). Effects go in observers' handlers,
   which run once per finished stabilization.
 - **Scans restart like any body.** A scan's start is its epoch's: its
   state after the last epoch that emitted. For `Signal.scan` that is the
@@ -431,8 +444,19 @@ only through `replace_body` and release: a node that becomes garbage with
 a frame owning a resource leaks it, as Stag has no finalizers.
 
 `Memo.t` (`sink/memo.stagi`) is the keyed-query layer: one node per key
-(by `Ord`), kept while necessary or among the `warm` most recently got,
-so bodies get stable identities by key rather than from global counters.
+(by `Ord`), so bodies get stable identities by key rather than from
+global counters. An entry is kept while necessary, or while among the
+`Config.warm` most recently idle: unnecessary entries are in a recency
+list fed by `get` (a made or got entry that is unnecessary) and by the
+scheduler's release step (`Computed.on_release`, run by
+`Scheduler.release_unneeded` for a node still unnecessary at the end of a
+completed stabilization). Entries are dropped only then
+(`Scheduler.after_release`), from the list's head, so trimming never
+looks at necessary entries (one that became necessary again leaves the
+list when reached) and costs O(log n) per dropped entry. An entry got
+since the last completed stabilization isn't dropped (it goes to the
+list's end): a handle got between stabilizations, or in one that was
+cancelled, keeps its node into the next (`test/memo.stag`).
 
 ### Testing bodies
 
@@ -579,9 +603,18 @@ without checkpointing.
     operator the emitter was given to (raising otherwise), puts `d` in the
     emitter's slot and yields `Req.Emit`. incr.md's `emit_type :
     Stag.Type.t` argument isn't needed: the cell is typed by `'d`.
-    `Incr.Trail` is an undo log for scans keeping large mutable state in
-    `Shared.t`: each epoch starts by rewinding to the mark kept in its
-    state, undoing an interrupted or redone epoch's changes.
+    `Signal.scan_with_trail`/`scan_frame_with_trail` are the same for a
+    scan keeping large mutable state in `Shared.t` (which copies in O(1)):
+    its epochs `Trail.push` how to undo each change. The trail is the
+    runner's: every restart point (the state or frame after the last
+    epoch, the one before it, each snapshot) records the trail's mark when
+    it was taken, every restart rewinds to its restart point's mark, and
+    entries older than the state before the last epoch (the oldest restart
+    point) are forgotten. A failed epoch's snapshots are dropped: it
+    restarts from the epoch's start.
+    The deviations from incr.md, so: a frame scan's frame needs `Copy`
+    (not only `Free`), as its restart point is a copy of it; and the
+    explicit-state scan is new, for state too big to copy per epoch.
 11. **Clock** times are `int`s. `Clock.at` and `step_function` are maps of
     the clock's variable with a cutoff, so only nodes whose side of the
     deadline (or whose step) changes propagate. There is no timer wheel.
@@ -594,9 +627,8 @@ without checkpointing.
     `Expert.Replaceable`: `replace_body r body` replaces the body of a node
     created replaceable, building the runner for that node internally (so
     it can't write another node's cache or replace a variable), and
-    disposes of the old runner's frame and checkpoints. Runner and request
-    constructors are still visible through `Req`/`Graph`, because making
-    `req` abstract hits `compiler-gaps.md` G.
+    disposes of the old runner's frame and checkpoints. `req` and
+    `Reader.t` are abstract.
 13. **Interfaces.** `incr.stagi` seals the public API. Its frames are
     `(a =[Req.t]=> r)[_ : Copy]`, so bodies holding them stay checkpointable
     (`test/interface.stag`). Internals are hidden: the state, var, observer,
@@ -622,18 +654,21 @@ without checkpointing.
     `Usage_error.Foreign_state`. `map2`/`both` and
     `Expert.Node.add_dependency` raise it at once. Reads name their reader:
     a body is resumed with its node's `Reader.t` and reads as
-    `yield_from (read n) r`. A read checks that the reader's node is its
-    state's running node (`State_data.current`; else
-    `Usage_error.Outside_computation`, also for a reader smuggled out of
-    its body or a read frame resumed by hand) and that `n` is of its
+    `yield_from (read n) r`. A read (and a poll, checkpoint or emit)
+    checks that the reader's node runs the innermost step
+    (`Running.innermost`, saved and restored by `Running.step`, and to be
+    per thread; else `Usage_error.Outside_computation`, also for a reader
+    smuggled out of its body, or into the body of a node of another state
+    that its body stabilizes) and that `n` is of its
     state (else `Foreign_state`): `test/ownership.stag`,
     `test/review5_ownership.stag`. There is no global stack of running
-    nodes; the state id counter is the only state shared by all graphs. Branding with a
+    nodes; the state id counter and the innermost step are the only
+    state shared by all graphs. Branding with a
     generative `Make ()` (zero run-time cost, mixed graphs a type error) is
     future work, once Stag has generative functors.
-17. **`Req`'s constructors are visible** in `incr.stagi`: making `req`
-    abstract needs `compiler-gaps.md` G2 fixed. Nothing outside the library
-    can usefully yield one: the scheduler checks what it is asked for.
+17. **`req` and `Reader.t` are abstract** in `incr.stagi`: a body can
+    yield only through the library's reads, polls, checkpoints and emits,
+    and can't forge a reader.
 18. **Misuses raise `Usage_error.Raised` with a `Usage_error.t`**, not
     `Failure` strings: reads across states or outside a body, stabilizing
     during a stabilization, observer misuse, `Clock` going backwards,

@@ -1,0 +1,75 @@
+(* The entries from [entries.[first]] on are kept: those before were
+   forgotten, and are compacted away once they're half. [dropped] counts
+   the entries compacted away. *)
+type t['u] = {
+  entries : array['u];
+  first : ptr[int];
+  dropped : ptr[int];
+  undo : 'u -> unit;
+}
+
+implicit module Copy ['u] : Copy with type t = t['u] = struct
+  type nonrec t = t['u]
+
+  let free (_ : t @ local) = ()
+  let copy (x : t) = x
+end
+
+let create (undo : 'u -> unit) : t['u] =
+  {entries = [||]; first = Ptr.make 0; dropped = Ptr.make 0; undo = undo}
+
+let mark (t : t['u]) : int = Int.add t.dropped.* (Array.length t.entries)
+
+let push (t : t['u]) (u : 'u) = Array.push t.entries u
+let length (t : t['u]) = Int.sub (Array.length t.entries) t.first.*
+
+let rewind (t : t['u]) (mark : int) =
+  let loop _ =
+    match
+      Int.gt
+        (Array.length t.entries)
+        (Core.Int.max t.first.* (Int.sub mark t.dropped.*))
+    with
+    | false -> ()
+    | true ->
+      match Array.pop t.entries with
+      | Some u ->
+        t.undo u;
+        loop ()
+      | None -> ()
+  in
+  loop ()
+
+let compact (t : t['u]) =
+  let entries = t.entries in
+  let n = Array.length entries in
+  let k = t.first.* in
+  let loop i =
+    match Int.lt (Int.add i k) n with
+    | true ->
+      entries.[i] <- entries.[Int.add i k];
+      loop (Int.add i 1)
+    | false -> ()
+  in
+  loop 0;
+  let trim _ =
+    match Int.gt (Array.length entries) (Int.sub n k) with
+    | false -> ()
+    | true ->
+      let _ = Array.pop entries in
+      trim ()
+  in
+  trim ();
+  t.first.* <- 0;
+  t.dropped.* <- Int.add t.dropped.* k
+
+let forget_before (t : t['u]) (mark : int) =
+  let n = Array.length t.entries in
+  t.first.* <-
+    Core.Int.min n (Core.Int.max t.first.* (Int.sub mark t.dropped.*));
+  match Int.ge (Int.mul t.first.* 2) n with
+  | false -> ()
+  | true ->
+    match Int.gt t.first.* 0 with
+    | true -> compact t
+    | false -> ()

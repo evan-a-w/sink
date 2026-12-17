@@ -1,0 +1,24 @@
+(* A scan's undo log, owned by its runner: the scan's epochs push how to
+   undo each change they make to mutable state shared across restarts, and
+   the runner rewinds to the mark of whatever restart point it restarts
+   from. Copying a trail aliases it. *)
+type t['u]
+
+implicit module Copy ['u] : Copy with type t = t['u]
+
+val create : ('u -> unit) -> t['u]
+
+(* The position after the entries pushed so far. *)
+val mark : t['u] -> int
+val push : t['u] -> 'u -> unit
+
+(* Undoes (newest first) and removes the entries pushed since [mark]. Each
+   entry is removed before it is undone, so an undo that raises is not
+   applied again. *)
+val rewind : t['u] -> int -> unit
+
+(* Frees the entries before [mark]: nothing rewinds past it any more. *)
+val forget_before : t['u] -> int -> unit
+
+(* The entries kept. *)
+val length : t['u] -> int

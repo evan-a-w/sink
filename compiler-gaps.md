@@ -386,7 +386,8 @@ calls `Bdrv.run`). This is what keeps `Incr.req` from being abstract
 
 ## G3. Sealed type in an implicit's constraint, passed on again inside the callee's unit
 
-**Open** (compiler, at 3baf4fc4; a remaining case of G2). G2's repro now
+**Fixed at 10009d1b**: `Incr.req` and `Incr.Reader.t` are abstract.
+(Was open at 3baf4fc4; a remaining case of G2.) G2's repro now
 works, but if the function receiving the instance (here `Bdrv.run`, whose
 `.stagi` expects `(unit =[Areq.Req.t]=> 'a)['k]`) passes `{C}` on once
 more, to another function of its own unit (`make {C} c`, which builds a
@@ -397,6 +398,18 @@ In sink the same shape gives `No implicit Coroutine for t = (unit
 =[Sink.Incr.req]=> int)[...], yield = Sink.Graph.Req.t` in
 `Runners.value_runner`'s `resume`. Repro: `/tmp/gapG3` (`stag-build
 test`). This is what still keeps `Incr.req` from being abstract.
+
+## N. No GC statistics in the stdlib
+
+**Open.** The runtime is garbage collected and counts its live words, but
+no stdlib function collects or reports them (in the compiled runtime
+`stag_gc_fill_stats` isn't linked, and `stag_gc_stats` returns a struct,
+which `external` can't bind portably). So a test can't measure what a
+state retains directly: `Incr.Debug.retained_nodes`
+(`test/lifetime.stag`) counts the nodes the oracle reaches from the
+state's roots, a list kept by hand beside `State_data` (a gap to redesign:
+a `Gc.live_words`/`Gc.collect` in the stdlib, on both backends, would let
+retention tests measure the heap instead).
 
 ## L. No array capacity (fixed at 26c9ffbc)
 

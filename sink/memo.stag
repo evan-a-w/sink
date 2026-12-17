@@ -1,18 +1,33 @@
+module Config = struct
+  type t = {warm : int}
+end
+
 module Entry = struct
-  (* [used]: when last got; [stabilization]: the stabilization number
-     then (a node made or got in it may be needed once it commits). *)
-  type t['v] = {node : Incr.t['v]; used : int; stabilization : int}
+  (* [got]: the completed stabilizations when last got. [idle]: in the
+     memo's idle list, between [prev] and [next]. *)
+  type t['k, 'v] = {
+    key : 'k;
+    node : Incr.t['v];
+    got : int;
+    idle : bool;
+    prev : option[ptr[t['k, 'v]]];
+    next : option[ptr[t['k, 'v]]];
+  }
 end
 
 module Data = struct
+  (* [first]..[last]: the entries that were unnecessary when they became
+     idle (got, made, or released), least recently first. [trimming]: a
+     trim runs at the end of the next completed stabilization. *)
   type t['k, 'v] = {
     compare : 'k @ local read_only -> 'k @ local read_only -> int;
     get_node : 'k -> Incr.t['v];
-    st : Incr.State.t;
-    warm : int;
-    entries : Core.Map.t['k, ptr[Entry.t['v]], gc];
-    count : int;
-    clock : int;
+    config : Config.t;
+    entries : Core.Map.t['k, ptr[Entry.t['k, 'v]], gc];
+    first : option[ptr[Entry.t['k, 'v]]];
+    last : option[ptr[Entry.t['k, 'v]]];
+    idle : int;
+    trimming : bool;
   }
 end
 
@@ -22,70 +37,113 @@ let create
     {O : Ord}
     {C : Copy with type t = (Incr.Reader.t =[Incr.req]=> 'v)['c]}
     (st : Incr.State.t)
-    (warm : int)
+    (config : Config.t)
     (make : O.t -> C.t) : t[O.t, 'v] =
   Ptr.make
     {
       Data.compare = O.compare;
       get_node = fun (k : O.t) -> Incr.node {C} st (make k);
-      st = st;
-      warm = warm;
+      config = config;
       entries = Core.Map.empty;
-      count = 0;
-      clock = 0;
+      first = None;
+      last = None;
+      idle = 0;
+      trimming = false;
     }
 
-(* Drops the least recently got unnecessary entries beyond [warm]. *)
-let trim (m : t['k, 'v]) =
-  (* By when last got (unique stamps), so in that order. *)
-  let now = Incr.State.stabilization_num m.*.st in
-  let idle =
-    Core.Map.fold
-      (fun (k : 'k) (e : ptr[Entry.t['v]]) (acc : Core.Map.t[int, 'k, gc]) ->
-         match
-           (Incr.Debug.is_necessary e.*.node, Int.lt e.*.stabilization now)
-         with
-         | false, true -> Core.Map.add Int.compare acc e.*.used k
-         | _ -> acc)
-      m.*.entries
-      Core.Map.empty
+let unlink (m : t['k, 'v]) (e : ptr[Entry.t['k, 'v]]) =
+  match e.*.idle with
+  | false -> ()
+  | true ->
+    (match e.*.prev with
+     | Some p -> p.*.next <- e.*.next
+     | None -> m.*.first <- e.*.next);
+    (match e.*.next with
+     | Some n -> n.*.prev <- e.*.prev
+     | None -> m.*.last <- e.*.prev);
+    e.*.prev <- None;
+    e.*.next <- None;
+    e.*.idle <- false;
+    m.*.idle <- Int.sub m.*.idle 1
+
+let push (m : t['k, 'v]) (e : ptr[Entry.t['k, 'v]]) =
+  e.*.prev <- m.*.last;
+  e.*.next <- None;
+  (match m.*.last with
+   | Some l -> l.*.next <- Some e
+   | None -> m.*.first <- Some e);
+  m.*.last <- Some e;
+  e.*.idle <- true;
+  m.*.idle <- Int.add m.*.idle 1
+
+let is_necessary (e : ptr[Entry.t['k, 'v]]) = Incr.Debug.is_necessary e.*.node
+let state (e : ptr[Entry.t['k, 'v]]) = Handle.state e.*.node
+
+(* Drops idle entries, least recently idle first, down to [warm] (or as
+   many as may be: those necessary leave the list, those got since the
+   last completed stabilization go to its end). Runs at the end of a
+   completed stabilization. *)
+let trim (m : t['k, 'v]) (st : ptr[Graph.State_data.t]) =
+  m.*.trimming <- false;
+  let now = Scheduler.completed st in
+  let loop (budget : int) =
+    match (Int.gt m.*.idle m.*.config.warm, Int.gt budget 0, m.*.first) with
+    | true, true, Some e ->
+      unlink m e;
+      (match (is_necessary e, Int.ge e.*.got now) with
+       | true, _ -> ()
+       | false, true -> push m e
+       | false, false ->
+         Scheduler.set_on_release (Handle.meta e.*.node) None;
+         m.*.entries <- Core.Map.remove m.*.compare m.*.entries e.*.key);
+      loop (Int.sub budget 1)
+    | _ -> ()
   in
-  let excess = Ptr.make (Int.sub (Core.Map.cardinal idle) m.*.warm) in
-  Core.Map.iter
-    (fun (_ : int) (k : 'k) ->
-       match Int.gt excess.* 0 with
-       | false -> ()
-       | true ->
-         excess.* <- Int.sub excess.* 1;
-         m.*.entries <- Core.Map.remove m.*.compare m.*.entries k;
-         m.*.count <- Int.sub m.*.count 1)
-    idle
+  loop m.*.idle;
+  match Int.gt m.*.idle m.*.config.warm with
+  | true ->
+    m.*.trimming <- true;
+    Scheduler.after_release st (fun _ -> trim m st)
+  | false -> ()
+
+let schedule (m : t['k, 'v]) (st : ptr[Graph.State_data.t]) =
+  match (m.*.trimming, Int.gt m.*.idle m.*.config.warm) with
+  | false, true ->
+    m.*.trimming <- true;
+    Scheduler.after_release st (fun _ -> trim m st)
+  | _ -> ()
+
+(* [e] is idle from now, if it is unnecessary. *)
+let became_idle (m : t['k, 'v]) (e : ptr[Entry.t['k, 'v]]) =
+  unlink m e;
+  match is_necessary e with
+  | true -> ()
+  | false ->
+    push m e;
+    schedule m (state e)
 
 let get (m : t['k, 'v]) (k : 'k) : Incr.t['v] =
-  m.*.clock <- Int.add m.*.clock 1;
   match Core.Map.find m.*.compare m.*.entries k with
   | Some e ->
-    e.*.used <- m.*.clock;
-    e.*.stabilization <- Incr.State.stabilization_num m.*.st;
+    e.*.got <- Scheduler.completed (state e);
+    became_idle m e;
     e.*.node
   | None ->
     let n = m.*.get_node k in
-    m.*.entries <-
-      Core.Map.add
-        m.*.compare
-        m.*.entries
-        k
-        (Ptr.make
-           {
-             Entry.node = n;
-             used = m.*.clock;
-             stabilization = Incr.State.stabilization_num m.*.st;
-           });
-    m.*.count <- Int.add m.*.count 1;
-    (* Amortized: a trim at each doubling past [warm]. *)
-    (match Int.gt m.*.count (Int.mul 2 (Int.add m.*.warm 1)) with
-     | true -> trim m
-     | false -> ());
+    let e =
+      Ptr.make
+        {
+          Entry.key = k;
+          node = n;
+          got = Scheduler.completed (Handle.state n);
+          idle = false;
+          prev = None;
+          next = None;
+        }
+    in
+    m.*.entries <- Core.Map.add m.*.compare m.*.entries k e;
+    Scheduler.set_on_release (Handle.meta n) (Some (fun _ -> became_idle m e));
+    became_idle m e;
     n
 
-let length (m : t['k, 'v]) = m.*.count
+let length (m : t['k, 'v]) = Core.Map.cardinal m.*.entries

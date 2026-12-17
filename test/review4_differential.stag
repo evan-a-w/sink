@@ -46,6 +46,6 @@ let%expect_test "review4 fuel slices" =
          Int.to_string H.cancels.*;
        ]);
   [%expect {|
-    checks=1044 non-values=19 cycles=0 aborts=313 paused clean checks=57227 failing seeds=0
+    checks=1044 non-values=19 cycles=0 aborts=318 paused clean checks=57257 failing seeds=0
     total slices 5074, cancels 215
     |}]

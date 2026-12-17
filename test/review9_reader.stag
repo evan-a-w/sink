@@ -1,0 +1,119 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 9. A reader of a node of state A, smuggled into the body of a
+   node of state B that A's body stabilizes: A is still its state's running
+   node, but not the innermost step's, so the read raises. *)
+let%expect_test "a reader smuggled into a nested stabilization of another state" =
+  let sa = I.State.create () in
+  let sb = I.State.create () in
+  let x = I.Var.create sa 1 in
+  let wx = I.Var.watch x in
+  let smuggled : Shared.t[option[I.Reader.t]] = Shared.make None in
+  let c =
+    I.node
+      sb
+      (fun (_ : I.Reader.t) =>
+         match Shared.get smuggled with
+         | Some ra -> yield_from (I.read wx) ra
+         | None -> -1)
+  in
+  let oc = I.Observer.create c in
+  let ssb = Shared.make sb in
+  let a =
+    I.node
+      sa
+      (fun (r : I.Reader.t) =>
+         Shared.set smuggled (Some r);
+         I.State.stabilize (Shared.get ssb);
+         Shared.set smuggled None;
+         0)
+  in
+  let oa = I.Observer.create a in
+  I.State.stabilize sa;
+  U.print_obs "a" oa;
+  U.print_obs "c" oc;
+  [%expect {|
+    a = 0
+    c = Error: Outside_computation
+    |}]
+
+(* The same with an emitter: a scan of state A smuggles its emitter and
+   reader into the body of a node of state B that it stabilizes. *)
+let%expect_test "an emitter and reader smuggled into a nested stabilization of another state" =
+  let sa = I.State.create () in
+  let sb = I.State.create () in
+  let smuggled : Shared.t[option[I.Signal.emitter[int] * I.Reader.t]] =
+    Shared.make None
+  in
+  let c =
+    I.node
+      sb
+      (fun (_ : I.Reader.t) =>
+         match Shared.get smuggled with
+         | Some (e, ra) ->
+           yield_from (I.Signal.emit e 7) ra;
+           1
+         | None -> -1)
+  in
+  let oc = I.Observer.create c in
+  let ssb = Shared.make sb in
+  let s =
+    I.Signal.scan_frame
+      sa
+      (fun (e : I.Signal.emitter[int]) ->
+         fun (r : I.Reader.t) =>
+           let loop (_ : unit) =
+             Shared.set smuggled (Some (e, r));
+             I.State.stabilize (Shared.get ssb);
+             Shared.set smuggled None;
+             yield_from (I.Signal.emit e 0) r;
+             loop ()
+           in
+           loop ())
+  in
+  let os = I.Observer.create s in
+  I.State.stabilize sa;
+  U.print_obs "s" os;
+  U.print_obs "c" oc;
+  [%expect {|
+    s = 0
+    c = Error: Emit_outside_operator
+    |}]
+
+(* A poll through a reader whose node is not running the innermost step
+   raises too. *)
+let%expect_test "a poll through a smuggled reader" =
+  let sa = I.State.create () in
+  let sb = I.State.create () in
+  let smuggled : Shared.t[option[I.Reader.t]] = Shared.make None in
+  let c =
+    I.node
+      sb
+      (fun (_ : I.Reader.t) =>
+         match Shared.get smuggled with
+         | Some ra ->
+           yield_from (I.poll ()) ra;
+           1
+         | None -> -1)
+  in
+  let oc = I.Observer.create c in
+  let ssb = Shared.make sb in
+  let a =
+    I.node
+      sa
+      (fun (r : I.Reader.t) =>
+         Shared.set smuggled (Some r);
+         I.State.stabilize (Shared.get ssb);
+         Shared.set smuggled None;
+         0)
+  in
+  let oa = I.Observer.create a in
+  I.State.stabilize sa;
+  U.print_obs "a" oa;
+  U.print_obs "c" oc;
+  [%expect {|
+    a = 0
+    c = Error: Outside_computation
+    |}]

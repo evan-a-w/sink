@@ -47,8 +47,9 @@ Status: planned, not started (waits for the scheduler rework and the
    group_by, top_k, indexes; spreadsheet range aggregates in O(1)/O(log n)
    per edit instead of re-reading the range).
 4. Keyed memoised queries, `Memo.Make (K)` (compiler/LSP query style),
-   entries dropped when unnecessary. A first `Memo.t` (by `Ord`, warm
-   LRU of unnecessary entries; pin by observing) is in; durability and
+   entries dropped when unnecessary. A first `Memo.t` (by `Ord`, a warm
+   recency list of unnecessary entries fed by the scheduler's release
+   step; pin by observing) is in; durability and
    per-family revisions remain.
 5. Code sharing per formula shape (R1C1-relative) for spreadsheets: compile
    once per distinct shape, reuse across filled ranges.
@@ -96,7 +97,8 @@ designs that would block it: no hidden global mutable state outside
 height-level / component structure that a parallel scheduler could exploit.
 Done: the reader is an explicit token, not ambient state. Node bodies are
 `(Reader.t =[req]=> 'a)` and reads `yield_from (read n) r`; the token
-carries the running node, checked against its state's `current`, and the
+carries the running node, checked against the innermost running step
+(`Running.innermost`, the one global to become per thread), and the
 global `Running` stack is gone (the `[%body]` macro will hide the token).
 Planned shape: replace `State.current` / shared scratch with task-local logs,
 immutable revisions and deterministic single-writer publication; serialise

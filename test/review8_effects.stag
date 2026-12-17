@@ -101,36 +101,30 @@ let%expect_test "a scan with shared state and no trail double-counts a failed ep
     s = 17
     |}]
 
-(* With a [Trail]: each epoch starts by rewinding to the trail's mark
-   kept in its state, undoing what a restarted epoch did. *)
+(* With a [Trail]: each restart undoes what was pushed since its restart
+   point. *)
 let%expect_test "a frame scan with shared state and a trail counts each input once" =
   let st = I.State.create () in
   match inputs st with
   | x, y, d ->
     let wx = I.Var.watch x in
     let total = Shared.make 0 in
-    let trail : I.Trail.t[int] = I.Trail.create () in
     let s =
-      I.Signal.scan_frame
+      I.Signal.scan_frame_with_trail
         st
-        (fun (e : I.Signal.emitter[int]) ->
+        I.Cutoff.never
+        (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+        (fun (trail : I.Trail.t[int]) (e : I.Signal.emitter[int]) ->
            fun (r : I.Reader.t) =>
-             let loop (mark : int) =
-               I.Trail.rewind
-                 trail
-                 mark
-                 (fun d -> Shared.set total (Int.sub (Shared.get total) d));
+             let loop (_ : unit) =
                let v = yield_from (I.read wx) r in
                Shared.set total (Int.add (Shared.get total) v);
                I.Trail.push trail v;
                let _ = yield_from (I.read d) r in
-               (* The mark is taken before the emit: the epoch's restart
-                  point is the frame suspended at its emit. *)
-               let next = I.Trail.mark trail in
                yield_from (I.Signal.emit e (Shared.get total)) r;
-               loop next
+               loop ()
              in
-             loop (I.Trail.mark trail))
+             loop ())
     in
     drive st x y (I.Observer.create s);
     [%expect {|
@@ -140,45 +134,25 @@ let%expect_test "a frame scan with shared state and a trail counts each input on
     s = 12
     |}]
 
-module Sum = struct
-  (* The trail's mark when this state's epoch ended, and when the one
-     before it did: a redo starts from the state before, so the trail must
-     keep entries back to [before]. *)
-  type t = {mark : int; before : int}
-
-  implicit module Copy : Copy with type t = t = struct
-    type nonrec t = t
-
-    let free (_ : t @ local) = ()
-    let copy (x : t) = x
-  end
-end
-
-(* The same with a state scan: its state keeps the marks. *)
 let%expect_test "a state scan with shared state and a trail counts each input once" =
   let st = I.State.create () in
   match inputs st with
   | x, y, d ->
     let wx = I.Var.watch x in
     let total = Shared.make 0 in
-    let trail : I.Trail.t[int] = I.Trail.create () in
     let s =
-      I.Signal.scan
+      I.Signal.scan_with_trail
         st
-        {Sum.mark = 0; before = 0}
-        (fun (s : Sum.t) ->
+        I.Cutoff.never
+        (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+        ()
+        (fun (trail : I.Trail.t[int]) (_ : unit) ->
            fun (r : I.Reader.t) =>
-             I.Trail.rewind
-               trail
-               s.mark
-               (fun d -> Shared.set total (Int.sub (Shared.get total) d));
-             I.Trail.forget_before trail s.before;
              let v = yield_from (I.read wx) r in
              Shared.set total (Int.add (Shared.get total) v);
              I.Trail.push trail v;
              let _ = yield_from (I.read d) r in
-             ({Sum.mark = I.Trail.mark trail; before = s.mark},
-              Shared.get total))
+             ((), Shared.get total))
     in
     drive st x y (I.Observer.create s);
     [%expect {|

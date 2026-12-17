@@ -106,6 +106,8 @@ module State = struct
         observers = [||];
         changed = [||];
         released = [||];
+        after_release = [||];
+        completed = 0;
         suspensions = 0;
         changed_epoch = 0;
         scratch = Graph.Scratch.create ();
@@ -327,12 +329,14 @@ let read_with (n : t['a]) (f : 'a @ local read_only -> 'b) =
     Handle.with_value_exn n.cell (Shared.get shared)
 
 let checkpoint (_ : unit) =
-  fun (_ : Reader.t) =>
+  fun (r : Reader.t) =>
+    Running.require r;
     let _ = yield Req.Checkpoint in
     ()
 
 let poll (_ : unit) =
-  fun (_ : Reader.t) =>
+  fun (r : Reader.t) =>
+    Running.require r;
     let _ = yield Req.Poll in
     ()
 
@@ -527,11 +531,21 @@ end
    checkpoint: it must not have effects outside its own state, except
    ones it undoes on a restart (see [Trail]). *)
 module Signal = struct
-  (* An epoch is [epoch]'s body, from a copy of the state: it returns the
-     next state and its output. The state is kept for a restart, so an
-     epoch must not change it in place (unless through something it undoes
-     on a restart): a persistent value, or [Shared.t] with a [Trail], copies
-     in O(1). *)
+  let scan_with_trail
+      {S : Copy with type t = 's}
+      {C : Copy with type t = (Reader.t =[Req.t]=> 's * 'd)['k]}
+      (st : State.t)
+      (cutoff : Cutoff.t['d])
+      (undo : 'u -> unit)
+      (init : 's)
+      (epoch : .Sink.Trail.t['u] -> 's -> C.t) : .Sink.Incr.t['d] =
+    let cell = Handle.computed_cell st cutoff in
+    let trail = .Sink.Trail.create undo in
+    Handle.install_with_mode
+      Checkpoint_mode.Adaptive
+      cell
+      (Runners.fold_runner {S} {C} cell trail init (epoch trail))
+
   let scan_with_cutoff
       {S : Copy with type t = 's}
       {C : Copy with type t = (Reader.t =[Req.t]=> 's * 'd)['k]}
@@ -543,7 +557,13 @@ module Signal = struct
     Handle.install_with_mode
       Checkpoint_mode.Adaptive
       cell
-      (Runners.fold_runner {S} {C} cell init epoch)
+      (Runners.fold_runner
+         {S}
+         {C}
+         cell
+         (.Sink.Trail.create (fun (_ : unit) -> ()))
+         init
+         epoch)
 
   let scan
       {S : Copy with type t = 's}
@@ -567,9 +587,7 @@ module Signal = struct
      the operator the emitter was given to. *)
   let emit (e : emitter['d]) (d : 'd) =
     fun (r : Reader.t) =>
-      (match
-         (Running.is_running e.owner, Int.equal r.node.*.id e.owner.*.id)
-       with
+      (match (Running.is_running r.node, Running.same_node r.node e.owner) with
        | true, true -> e.slot.* <- Some d
        | _ -> raise (Usage_error.Raised Usage_error.Emit_outside_operator));
       let _ = yield Req.Emit in
@@ -579,18 +597,32 @@ module Signal = struct
      node's whole life, each epoch until it [emit]s. An epoch starts from a
      copy of the frame taken when the last one emitted: one copy of the
      frame per epoch. *)
+  let scan_frame_with_trail
+      {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
+      (st : State.t)
+      (cutoff : Cutoff.t['d])
+      (undo : 'u -> unit)
+      (make : .Sink.Trail.t['u] -> emitter['d] -> C.t) : .Sink.Incr.t['d] =
+    let cell = Handle.computed_cell st cutoff in
+    let slot : ptr[option['d]] = Ptr.make None in
+    let e = {owner = Ptr.at cell (.meta); slot = slot} in
+    let trail = .Sink.Trail.create undo in
+    Handle.install_with_mode
+      Checkpoint_mode.Adaptive
+      cell
+      (Runners.scan_runner {C} cell slot trail (make trail e))
+
   let scan_frame_with_cutoff
       {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
       (make : emitter['d] -> C.t) : .Sink.Incr.t['d] =
-    let cell = Handle.computed_cell st cutoff in
-    let slot : ptr[option['d]] = Ptr.make None in
-    let e = {owner = Ptr.at cell (.meta); slot = slot} in
-    Handle.install_with_mode
-      Checkpoint_mode.Adaptive
-      cell
-      (Runners.scan_runner {C} cell slot (make e))
+    scan_frame_with_trail
+      {C}
+      st
+      cutoff
+      (fun (_ : unit) -> ())
+      (fun (_ : .Sink.Trail.t[unit]) (e : emitter['d]) -> make e)
 
   let scan_frame
       {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
@@ -599,13 +631,8 @@ module Signal = struct
     scan_frame_with_cutoff {C} st Cutoff.never make
 end
 
-(* An undo log shared by a scan's restarts: a scan keeping large mutable
-   state through [Shared.t] logs how to undo each change, keeps the
-   [mark] it starts each epoch at in its own (copied) state, and on each
-   start [rewind]s to it, undoing what an interrupted or redone epoch
-   did. *)
 module Trail = struct
-  type t['u] = {entries : Shared.t[array['u]]; dropped : Shared.t[int]}
+  type t['u] = .Sink.Trail.t['u]
 
   implicit module Copy ['u] : Copy with type t = t['u] = struct
     type nonrec t = t['u]
@@ -614,58 +641,7 @@ module Trail = struct
     let copy (x : t) = x
   end
 
-  let create (_ : unit) : t['u] =
-    {entries = Shared.make [||]; dropped = Shared.make 0}
-
-  let mark (t : t['u]) : int =
-    Int.add (Shared.get t.dropped) (Array.length (Shared.get t.entries))
-
-  let push (t : t['u]) (u : 'u) = Array.push (Shared.get t.entries) u
-
-  (* Undoes, newest first, the entries pushed since [mark]. *)
-  let rewind (t : t['u]) (mark : int) (undo : 'u -> unit) =
-    let entries = Shared.get t.entries in
-    let loop _ =
-      match
-        Int.gt (Int.add (Shared.get t.dropped) (Array.length entries)) mark
-      with
-      | false -> ()
-      | true ->
-        match Array.pop entries with
-        | Some u ->
-          undo u;
-          loop ()
-        | None -> ()
-    in
-    loop ()
-
-  (* Forgets the entries before [mark]: nothing will rewind past it. *)
-  let forget_before (t : t['u]) (mark : int) =
-    let entries = Shared.get t.entries in
-    let k =
-      Core.Int.min (Int.sub mark (Shared.get t.dropped)) (Array.length entries)
-    in
-    match Int.gt k 0 with
-    | false -> ()
-    | true ->
-      let n = Array.length entries in
-      let loop i =
-        match Int.lt (Int.add i k) n with
-        | true ->
-          entries.[i] <- entries.[Int.add i k];
-          loop (Int.add i 1)
-        | false -> ()
-      in
-      loop 0;
-      let trim _ =
-        match Int.gt (Array.length entries) (Int.sub n k) with
-        | false -> ()
-        | true ->
-          let _ = Array.pop entries in
-          trim ()
-      in
-      trim ();
-      Shared.set t.dropped (Int.add (Shared.get t.dropped) k)
+  let push (t : t['u]) (u : 'u) = .Sink.Trail.push t u
 end
 
 module Expert = struct

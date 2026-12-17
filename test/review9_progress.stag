@@ -1,0 +1,107 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 9. Snapshots only when a computation is abandoned at a poll. *)
+let config : I.State.Config.t = {
+  min_checkpoint_work = 100;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+  replay_every = 0;
+}
+
+let body (x : I.Var.t[int]) (polled : Shared.t[bool]) =
+  fun (r : I.Reader.t) =>
+    let a = yield_from (I.read (I.Var.watch x)) r in
+    U.log "after x";
+    yield_from (I.poll ()) r;
+    Shared.set polled true;
+    yield_from (I.poll ()) r;
+    U.log "polled";
+    Int.add a 1
+
+(* Runs slices until the body has polled, then cancels and stabilizes. *)
+let cancel_at_poll (st : I.State.t) (polled : Shared.t[bool]) =
+  let drive _ =
+    match Shared.get polled with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      drive ()
+  in
+  drive ();
+  U.log "cancel";
+  I.State.cancel st;
+  U.stabilize st
+
+let%expect_test "a cancelled first computation resumes from its poll" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 1 in
+  let polled = Shared.make false in
+  let o = I.Observer.create (I.node st (body x polled)) in
+  cancel_at_poll st polled;
+  U.print_obs "n" o;
+  U.print_stats st;
+  U.check_invariants st;
+  [%expect {|
+    after x
+    cancel
+    polled
+    n = 2
+    recomputes=2 restores=1 snapshots=1 cycles=0
+    |}]
+
+(* An expert node resumes only from its own checkpoints. *)
+let%expect_test "a cancelled expert node restarts from its start" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 1 in
+  let polled = Shared.make false in
+  let o = I.Observer.create (I.Expert.node st (body x polled)) in
+  cancel_at_poll st polled;
+  U.print_obs "n" o;
+  U.print_stats st;
+  U.check_invariants st;
+  [%expect {|
+    after x
+    cancel
+    after x
+    polled
+    n = 2
+    recomputes=2 restores=0 snapshots=0 cycles=0
+    |}]
+
+(* [total_slices] picks the slices that cancel: reset, so that these replay
+   the failing schedules whatever ran before. A first computation's
+   tentative read of a pending node: resuming rather
+   than waiting on the non-edge keeps components equal to the strongly
+   connected components (a cycle used to be merged through the tentative
+   read). *)
+let%expect_test "tentative reads are not waited on (review5 seed 764)" =
+  Incr_harness.Review4_differential.total_slices.* <- 0;
+  Incr_harness.Review4_differential.no_expert.* <- false;
+  Incr_harness.Review4_differential.slice_limit.* <- 100000;
+  Incr_harness.Review4_differential.sweep
+    {
+      Incr_harness.Review4_differential.Params.inputs = 2;
+      cells = 6;
+      forward = 60;
+    }
+    764
+    764
+    8;
+  [%expect {| checks=52 non-values=48 cycles=16 aborts=0 paused clean checks=37 failing seeds=0 |}]
+
+let%expect_test "tentative reads are not waited on (review6 seed 257)" =
+  Incr_harness.Review6_differential.total_slices.* <- 0;
+  Incr_harness.Review6_differential.no_expert.* <- true;
+  Incr_harness.Review6_differential.slice_limit.* <- 100000;
+  Incr_harness.Review6_differential.sweep
+    {
+      Incr_harness.Review6_differential.Params.inputs = 2;
+      cells = 8;
+      forward = 80;
+    }
+    257
+    257
+    8;
+  [%expect {| checks=75 non-values=70 cycles=36 aborts=13 paused clean checks=88 pokes=4 refused=0 failing seeds=0 |}]

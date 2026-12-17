@@ -1,23 +1,31 @@
 (* Keyed queries: the node computing a key's value, made once and shared
    by every [get] of an equal key while the memo keeps it. The memo keeps
-   every entry whose node is necessary, plus the [warm] most recently got
-   unnecessary ones; older unnecessary entries are dropped (their nodes are
-   garbage once no handle refers to them), and a later [get] makes a new
-   node. An entry got in the current stabilization is kept (its readers
-   may not have committed their edges yet). To keep an entry, observe its
-   node. Keys are compared by [Ord], so a body may restart and [get] the
-   same key's node again: the memo is how bodies get stable identities. *)
+   every entry whose node is necessary, plus the [warm] most recently idle
+   unnecessary ones; it drops older ones at the end of completed
+   stabilizations (their nodes are garbage once no handle refers to them),
+   after which a [get] makes a new node. An entry got since the last
+   completed stabilization is kept (its readers may not have committed
+   their edges yet, or a handle got between stabilizations may be read in
+   the next). To keep an entry, observe its node. Keys are compared by
+   [Ord], so a body may restart and [get] the same key's node again: the
+   memo is how bodies get stable identities. A [get] costs O(log n), and
+   dropping an entry O(log n) once. *)
 type t['k, 'v]
+
+module Config : sig
+  (* [warm]: the unnecessary entries kept. *)
+  type t = {warm : int}
+end
 
 val create
   :  {O : Ord}
   -> {C : Copy with type t = (Incr.Reader.t =[Incr.req]=> 'v)['c]}
   -> Incr.State.t
-  -> int
+  -> Config.t
   -> (O.t -> C.t)
   -> t[O.t, 'v]
 
 val get : t['k, 'v] -> 'k -> Incr.t['v]
 
-(* The entries kept. *)
+(* The entries kept (O(n)). *)
 val length : t['k, 'v] -> int

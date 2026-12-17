@@ -41,3 +41,15 @@ val same_cycle : ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t] -> bool
 
 (* Stabilized, and nothing changed since. *)
 val settled : ptr[Graph.State_data.t] -> bool
+
+(* [f] runs when the computed node is released: unnecessary at the end of
+   a completed stabilization, after being necessary. *)
+val set_on_release : ptr[Graph.Node_meta.t] -> option[unit -> unit] -> unit
+
+(* [f] runs once, at the end of the next completed stabilization, after
+   the released nodes' [on_release]s. *)
+val after_release : ptr[Graph.State_data.t] -> (unit -> unit) -> unit
+
+(* The stabilizations completed (counting one when its handlers have run
+   and its nodes are released). *)
+val completed : ptr[Graph.State_data.t] -> int

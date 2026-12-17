@@ -1,0 +1,134 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let config : I.State.Config.t = {
+  min_checkpoint_work = 1;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+  replay_every = 0;
+}
+
+let config4 : I.State.Config.t = {config with min_checkpoint_work = 4}
+
+(* Review 9. A state scan with a trail and polls inside its epoch. Its second epoch adds
+   x, gets a snapshot (at a poll), adds y, then waits on [slow_a] (read for
+   the first time); the stabilization is cancelled there. The next one
+   resumes the epoch from the snapshot (its reads are unchanged), after the
+   [+ y] that is still applied in the shared state, which nothing rewinds:
+   y is counted twice. *)
+let%expect_test "a scan's trail is rewound when it resumes from a mid-epoch snapshot" =
+  let st = I.State.create_with_config config4 in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 10 in
+  let sel = I.Var.create st false in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let wsel = I.Var.watch sel in
+  let slow_started = Shared.make false in
+  let slow_a =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         Shared.set slow_started true;
+         yield_from (I.poll ()) r;
+         yield_from (I.poll ()) r;
+         0)
+  in
+  let slow_b = I.return st 0 in
+  let total = Shared.make 0 in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      I.Cutoff.never
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           let w = yield_from (I.read wy) r in
+           Shared.set total (Int.add (Shared.get total) w);
+           I.Trail.push trail w;
+           let b = yield_from (I.read wsel) r in
+           let _ =
+             match b with
+             | true -> yield_from (I.read slow_a) r
+             | false -> yield_from (I.read slow_b) r
+           in
+           ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s (x + y)" o;
+  I.Var.set sel true;
+  let drive _ =
+    match Shared.get slow_started with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      drive ()
+  in
+  drive ();
+  I.State.cancel st;
+  U.stabilize st;
+  U.print_obs "s (2 (x + y))" o;
+  U.check_invariants st;
+  [%expect {|
+    s (x + y) = 11
+    s (2 (x + y)) = 22
+    |}]
+
+(* The same without a cancel: the epoch fails after adding y (its read of
+   [d] raises); y then changes, and the epoch restarts from its snapshot
+   before the read of y: the failed epoch's [+ y] is undone. *)
+let%expect_test "a failed epoch's trail entries are undone" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 10 in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let d =
+    I.map
+      wy
+      (fun v ->
+         match Int.equal v 10 with
+         | true -> raise (Failure "ten")
+         | false -> v)
+  in
+  let total = Shared.make 0 in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      I.Cutoff.never
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           let w = yield_from (I.read wy) r in
+           Shared.set total (Int.add (Shared.get total) w);
+           I.Trail.push trail w;
+           let _ = yield_from (I.read d) r in
+           ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set y 20;
+  U.stabilize st;
+  U.print_obs "s (x + y)" o;
+  U.check_invariants st;
+  [%expect {|
+    s = Error: ten
+    s (x + y) = 21
+    |}]

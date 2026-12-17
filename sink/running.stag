@@ -1,5 +1,5 @@
-(* Which node of a state is running a step, and the source of state ids:
-   the only state shared by all graphs (to become per thread). *)
+(* Which node is running a step, and the source of state ids: the only
+   state shared by all graphs (to become per thread). *)
 
 module Node_meta = Graph.Node_meta
 
@@ -13,34 +13,50 @@ let fresh_state_id (_ : unit) =
   last_state_id.* <- Int.add last_state_id.* 1;
   last_state_id.*
 
+(* The node running the innermost step, of any state (to be per
+   thread). *)
+let innermost : ptr[option[ptr[Node_meta.t]]] = Ptr.make None
+
 let step (m : ptr[Node_meta.t]) (f : unit -> 'r) : 'r =
   let st = m.*.st in
   let outer = st.*.current in
+  let outer_step = innermost.* in
   st.*.current <- Some m;
+  innermost.* <- Some m;
   match f () with
   | r ->
     st.*.current <- outer;
+    innermost.* <- outer_step;
     r
   | exception e ->
     st.*.current <- outer;
+    innermost.* <- outer_step;
     raise e
 
 let node_of (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] = st.*.current
 
+let same_node (a : ptr[Node_meta.t]) (b : ptr[Node_meta.t]) =
+  match Int.equal a.*.id b.*.id with
+  | true -> Int.equal a.*.st.*.id b.*.st.*.id
+  | false -> false
+
 let is_running (m : ptr[Node_meta.t]) =
-  match m.*.st.*.current with
+  match innermost.* with
   | None -> false
-  | Some r -> Int.equal r.*.id m.*.id
+  | Some r -> same_node r m
 
 let same_state (a : ptr[State_data.t]) (b : ptr[State_data.t]) =
   match Int.equal a.*.id b.*.id with
   | true -> ()
   | false -> raise (Graph.Usage_error.Raised Graph.Usage_error.Foreign_state)
 
-let reader (r : Reader.t) (d : ptr[Node_meta.t]) : ptr[Node_meta.t] =
+let require (r : Reader.t) =
   match is_running r.node with
   | false ->
     raise (Graph.Usage_error.Raised Graph.Usage_error.Outside_computation)
-  | true ->
-    same_state r.node.*.st d.*.st;
-    r.node
+  | true -> ()
+
+let reader (r : Reader.t) (d : ptr[Node_meta.t]) : ptr[Node_meta.t] =
+  require r;
+  same_state r.node.*.st d.*.st;
+  r.node

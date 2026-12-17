@@ -35,7 +35,7 @@ let%expect_test "words per node" =
   [%expect {|
     unobserved var: 39
     var read by three nodes: 47
-    map: 83
-    map2: 83
-    node reading two: 83
+    map: 85
+    map2: 85
+    node reading two: 85
     |}]
