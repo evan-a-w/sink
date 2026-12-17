@@ -15,10 +15,10 @@ let%expect_test "review: an interleaved repeated read corrupts necessity counts"
   let m =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read d) () in
-         let y = yield_from (I.read e) () in
-         let z = yield_from (I.read d) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read d) r in
+         let y = yield_from (I.read e) r in
+         let z = yield_from (I.read d) r in
          Int.add x (Int.add y z))
   in
   let q = I.map d (fun x -> U.log "q"; Int.mul x 10) in
@@ -91,10 +91,10 @@ let%expect_test "review: a cycle keeps itself necessary" =
   let a =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "a";
-         let x = yield_from (I.read wv) () in
-         let y = yield_from (I.read sheet.[0]) () in
+         let x = yield_from (I.read wv) r in
+         let y = yield_from (I.read sheet.[0]) r in
          Int.add x y)
   in
   let b = I.map a (fun x -> U.log "b"; Int.add x 1) in
@@ -126,9 +126,9 @@ let%expect_test "review: a node made stale by became_necessary can be orphaned" 
   let p =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read wf) () with
-         | true -> yield_from (I.read s) ()
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read wf) r with
+         | true -> yield_from (I.read s) r
          | false -> 0)
   in
   let op = I.Observer.create p in

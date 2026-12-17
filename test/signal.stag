@@ -12,12 +12,12 @@ let%expect_test "a latest-value scan" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (total : int) =
-             let x = yield_from (I.read wi) () in
+             let x = yield_from (I.read wi) r in
              let nonrec total = Int.add total x in
              U.log (Core.String.concat "" ["saw "; Int.to_string x]);
-             yield_from (I.Signal.emit e total) ();
+             yield_from (I.Signal.emit e total) r;
              loop total
            in
            loop 0)
@@ -54,11 +54,11 @@ let%expect_test "a scan emitting the same value is cut off" =
       st
       (I.Cutoff.equal {Int_ord})
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (best : int) =
-             let x = yield_from (I.read wi) () in
+             let x = yield_from (I.read wi) r in
              let nonrec best = Core.Int.max best x in
-             yield_from (I.Signal.emit e best) ();
+             yield_from (I.Signal.emit e best) r;
              loop best
            in
            loop Core.Int.min_value)
@@ -93,13 +93,13 @@ let%expect_test "a scan recovers from an exception" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let x = yield_from (I.read wi) () in
+             let x = yield_from (I.read wi) r in
              (match Int.equal x 0 with
               | true -> raise (Failure "zero")
               | false -> ());
-             yield_from (I.Signal.emit e x) ();
+             yield_from (I.Signal.emit e x) r;
              loop ()
            in
            loop ())
@@ -132,10 +132,10 @@ let%expect_test "an emitter only emits from its own operator" =
       st
       (fun (e : I.Signal.emitter[int]) ->
          Shared.set stash (Some e);
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop _ =
-             let x = yield_from (I.read wi) () in
-             yield_from (I.Signal.emit e x) ();
+             let x = yield_from (I.read wi) r in
+             yield_from (I.Signal.emit e x) r;
              loop ()
            in
            loop ())
@@ -144,11 +144,11 @@ let%expect_test "an emitter only emits from its own operator" =
     I.Signal.scan_frame
       st
       (fun (_ : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop _ =
-             let x = yield_from (I.read wi) () in
+             let x = yield_from (I.read wi) r in
              (match Shared.get stash with
-              | Some ea -> yield_from (I.Signal.emit ea (Int.mul x 100)) ()
+              | Some ea -> yield_from (I.Signal.emit ea (Int.mul x 100)) r
               | None -> ());
              loop ()
            in

@@ -8,15 +8,16 @@ module U = Incr_harness.Util
    at a poll is snapshotted when abandoned, and its reads up to its last
    snapshot are kept as tentative: the next stabilization verifies them
    and resumes there (value node and scan alike). *)
-let work (n : int) = fun (_ : unit) =>
-  let loop i =
-    match Int.lt i n with
-    | false -> ()
-    | true ->
-      yield_from (I.poll ()) ();
-      loop (Int.add i 1)
-  in
-  loop 0
+let work (n : int) =
+  fun (r : I.Reader.t) =>
+    let loop i =
+      match Int.lt i n with
+      | false -> ()
+      | true ->
+        yield_from (I.poll ()) r;
+        loop (Int.add i 1)
+    in
+    loop 0
 
 let budgeted (st : I.State.t) (fuel : int) (tries : int) =
   let loop i =
@@ -40,9 +41,9 @@ let%expect_test "a value node progresses across cancelled slices" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let v = yield_from (I.read wx) () in
-         yield_from (work 40) ();
+      (fun (r : I.Reader.t) =>
+         let v = yield_from (I.read wx) r in
+         yield_from (work 40) r;
          v)
   in
   let o = I.Observer.create n in
@@ -64,11 +65,11 @@ let%expect_test "a scan epoch progresses across cancelled slices" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let v = yield_from (I.read wx) () in
-             yield_from (work 40) ();
-             yield_from (I.Signal.emit e v) ();
+             let v = yield_from (I.read wx) r in
+             yield_from (work 40) r;
+             yield_from (I.Signal.emit e v) r;
              loop ()
            in
            loop ())

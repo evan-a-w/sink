@@ -24,21 +24,21 @@ let%expect_test "review4: a Cycle answer given on a component waiting to be spli
   let a =
     I.node
       st
-      (fun (_ : unit) =>
-         let k = yield_from (I.read ws) () in
+      (fun (r : I.Reader.t) =>
+         let k = yield_from (I.read ws) r in
          match Int.equal (Int.rem k 2) 1 with
-         | true -> Int.add 1 (yield_from (I.read (Shared.get shared).[0]) ())
+         | true -> Int.add 1 (yield_from (I.read (Shared.get shared).[0]) r)
          | false -> k)
   in
   let bnode =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wt) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wt) r in
          let runs = match Shared.get counters with r, _ -> r in
          runs.* <- Int.add runs.* 1;
          let _ = 0 in
-         match yield_from (I.read_result a) () with
+         match yield_from (I.read_result a) r with
          | I.Value.Value y -> Int.add x y
          | I.Value.Error _ -> -1
          | I.Value.Cycle ->

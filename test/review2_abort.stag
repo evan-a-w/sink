@@ -34,6 +34,7 @@ let%expect_test "review2: an abort forgets a stream's reads from before its Need
         I.State.Config.min_checkpoint_work = 1;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 4;
+        replay_every = 0;
       }
   in
   let a = I.Var.create st 1 in
@@ -46,24 +47,24 @@ let%expect_test "review2: an abort forgets a stream's reads from before its Need
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wv) () in
-         let y = yield_from (I.read c) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wv) r in
+         let y = yield_from (I.read c) r in
          Int.add bomb.x (Int.add x y))
   in
   let s =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop _ =
-             let x = yield_from (I.read wa) () in
+             let x = yield_from (I.read wa) r in
              let y =
                match Int.ge x 2 with
-               | true -> yield_from (I.read n) ()
+               | true -> yield_from (I.read n) r
                | false -> 0
              in
-             yield_from (I.Signal.emit e (Int.add (Int.mul x 1000) y)) ();
+             yield_from (I.Signal.emit e (Int.add (Int.mul x 1000) y)) r;
              loop ()
            in
            loop ())
@@ -102,6 +103,7 @@ let%expect_test "review2: an abort restarts a body node from its start" =
         I.State.Config.min_checkpoint_work = 1;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 4;
+        replay_every = 0;
       }
   in
   let a = I.Var.create st 1 in
@@ -114,19 +116,19 @@ let%expect_test "review2: an abort restarts a body node from its start" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wv) () in
-         let y = yield_from (I.read c) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wv) r in
+         let y = yield_from (I.read c) r in
          Int.add bomb.x (Int.add x y))
   in
   let s =
     I.Expert.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wa) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wa) r in
          let y =
            match Int.ge x 2 with
-           | true -> yield_from (I.read n) ()
+           | true -> yield_from (I.read n) r
            | false -> 0
          in
          Int.add (Int.mul x 1000) y)

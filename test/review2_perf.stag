@@ -39,12 +39,12 @@ let scaling (name : string) (n : int) (run : int -> int) =
 let sum_node (st : I.State.t) (cells : Shared.t[array[I.t[int]]]) : I.t[int] =
   I.node
     st
-    (fun (_ : unit) =>
+    (fun (r : I.Reader.t) =>
        let loop (i : int) (acc : int) =
          match Int.lt i (Array.length (Shared.get cells)) with
          | false -> acc
          | true ->
-           let x = yield_from (I.read (Shared.get cells).[i]) () in
+           let x = yield_from (I.read (Shared.get cells).[i]) r in
            loop (Int.add i 1) (Int.rem (Int.add acc x) 1000003)
        in
        loop 0 0)
@@ -57,15 +57,15 @@ let cond_cell
     (i : int) : I.t[int] =
   I.node
     st
-    (fun (_ : unit) =>
+    (fun (r : I.Reader.t) =>
        let b =
          match below with
          | None -> 0
-         | Some c -> yield_from (I.read c) ()
+         | Some c -> yield_from (I.read c) r
        in
-       match yield_from (I.read flag) () with
+       match yield_from (I.read flag) r with
        | true ->
-         let x = yield_from (I.read k) () in
+         let x = yield_from (I.read k) r in
          Int.rem (Int.add (Int.add x b) i) 1000003
        | false -> Int.rem (Int.add b i) 1000003)
 
@@ -114,6 +114,7 @@ let fan_in (n : int) : int =
         I.State.Config.min_checkpoint_work = 100000000;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 4;
+        replay_every = 0;
       }
   in
   let vs = Array.init n (fun (i : int) -> I.Var.create st i) in
@@ -136,6 +137,7 @@ let reobserve (n : int) : int =
         I.State.Config.min_checkpoint_work = 100000000;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 4;
+        replay_every = 0;
       }
   in
   let v = I.Var.create st 1 in

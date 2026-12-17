@@ -55,12 +55,12 @@ let split_reverify (n : int) : int =
     let a =
       I.node
         st
-        (fun (_ : unit) =>
-           let k = yield_from (I.read wu) () in
-           let c = yield_from (I.read chain) () in
+        (fun (r : I.Reader.t) =>
+           let k = yield_from (I.read wu) r in
+           let c = yield_from (I.read chain) r in
            match Int.equal (Int.rem k 2) 1 with
            | true ->
-             (match yield_from (I.read_result (Shared.get bs).[i]) () with
+             (match yield_from (I.read_result (Shared.get bs).[i]) r with
               | I.Value.Value y -> Int.add c y
               | I.Value.Error _ | I.Value.Cycle -> c)
            | false -> c)
@@ -80,8 +80,8 @@ let split_reverify (n : int) : int =
   let o =
     I.node
       st
-      (fun (_ : unit) =>
-         let k = yield_from (I.read wv) () in
+      (fun (r : I.Reader.t) =>
+         let k = yield_from (I.read wv) r in
          match Int.equal (Int.rem k 2) 1 with
          | false -> 0
          | true ->
@@ -89,7 +89,7 @@ let split_reverify (n : int) : int =
              match Int.lt i (Array.length (Shared.get all)) with
              | false -> acc
              | true ->
-               match yield_from (I.read_result (Shared.get all).[i]) () with
+               match yield_from (I.read_result (Shared.get all).[i]) r with
                | I.Value.Value y -> loop (Int.add i 1) (Int.add acc y)
                | I.Value.Error _ | I.Value.Cycle -> loop (Int.add i 1) acc
            in

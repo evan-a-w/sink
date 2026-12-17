@@ -13,21 +13,23 @@ let%expect_test "formulas recompute only what changed" =
   let c1 =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "C1";
-         let a = yield_from (I.read wa) () in
-         let b = yield_from (I.read wb) () in
+         let a = yield_from (I.read wa) r in
+         let b = yield_from (I.read wb) r in
          Int.add a b)
   in
   let d1 =
     I.node
       st
-      (fun (_ : unit) => U.log "D1"; Int.mul (yield_from (I.read c1) ()) 2)
+      (fun (r : I.Reader.t) => U.log "D1"; Int.mul (yield_from (I.read c1) r) 2)
   in
   let e1 =
     I.node
       st
-      (fun (_ : unit) => U.log "E1"; Int.mul (yield_from (I.read wa) ()) 10)
+      (fun (r : I.Reader.t) =>
+         U.log "E1";
+         Int.mul (yield_from (I.read wa) r) 10)
   in
   let od = I.Observer.create d1 in
   let oe = I.Observer.create e1 in
@@ -88,14 +90,16 @@ let%expect_test "cutoff stops propagation" =
     I.node_with_options
       st
       {(I.Node_options.default ()) with cutoff = I.Cutoff.equal}
-      (fun (_ : unit) => U.log "parity"; Int.rem (yield_from (I.read wa) ()) 2)
+      (fun (r : I.Reader.t) =>
+         U.log "parity";
+         Int.rem (yield_from (I.read wa) r) 2)
   in
   let label =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "label";
-         let p = yield_from (I.read parity) () in
+         let p = yield_from (I.read parity) r in
          Int.add 1000 p)
   in
   let o = I.Observer.create label in

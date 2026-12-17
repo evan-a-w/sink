@@ -6,6 +6,7 @@ let config (min_work : int) : I.State.Config.t = {
   min_checkpoint_work = min_work;
   max_checkpoint_frame_bytes = 4096;
   max_checkpoints_per_node = 8;
+  replay_every = 0;
 }
 
 let outcome (o : I.State.Outcome.t) =
@@ -36,19 +37,19 @@ let try_obs (name : string) (o : I.Observer.t[int]) =
 let worker (st : I.State.t) (x : I.t[int]) (y : I.t[int]) (steps : int) =
   I.node
     st
-    (fun (_ : unit) =>
-       let a = yield_from (I.read x) () in
+    (fun (r : I.Reader.t) =>
+       let a = yield_from (I.read x) r in
        U.log (Core.String.concat "" ["read x="; Int.to_string a]);
        let loop (i : int) =
          match Int.lt i steps with
          | false -> ()
          | true ->
-           yield_from (I.poll ()) ();
+           yield_from (I.poll ()) r;
            U.log (Core.String.concat "" ["work "; Int.to_string i]);
            loop (Int.add i 1)
        in
        loop 0;
-       let b = yield_from (I.read y) () in
+       let b = yield_from (I.read y) r in
        Int.add (Int.mul a 100) b)
 
 let%expect_test "poll pauses a long body within a fuel slice" =
@@ -180,14 +181,14 @@ let%expect_test "a cancelled computation resumes from a checkpoint before its ch
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let a = yield_from (I.read (I.Var.watch x)) () in
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read (I.Var.watch x)) r in
          U.log "after x";
-         let b = yield_from (I.read (I.Var.watch y)) () in
+         let b = yield_from (I.read (I.Var.watch y)) r in
          U.log "after y";
-         yield_from (I.poll ()) ();
+         yield_from (I.poll ()) r;
          U.log "polled";
-         let c = yield_from (I.read (I.Var.watch z)) () in
+         let c = yield_from (I.read (I.Var.watch z)) r in
          Int.add (Int.mul a 100) (Int.add (Int.mul b 10) c))
   in
   let o = I.Observer.create n in
@@ -242,8 +243,8 @@ let%expect_test "cancel from within a body takes effect after its step" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let a = yield_from (I.read (I.Var.watch x)) () in
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read (I.Var.watch x)) r in
          let left = Shared.get cancels in
          (match Int.gt left.* 0 with
           | true ->
@@ -280,8 +281,8 @@ let%expect_test "stabilize stops at a cancel from a body; observers wait" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let a = yield_from (I.read (I.Var.watch x)) () in
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read (I.Var.watch x)) r in
          (match Int.equal a 2 with
           | true -> I.State.cancel (Shared.get shared_st)
           | false -> ());

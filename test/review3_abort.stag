@@ -54,8 +54,8 @@ let%expect_test "review3: a raising frame copy at a start leaves a freed frame i
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wv) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wv) r in
          Int.add (Int.add x tracked.id) bomb.x)
   in
   let o = I.Observer.create n in

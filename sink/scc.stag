@@ -24,7 +24,7 @@ let edge (x : ptr[Node_meta.t]) (i : int) =
   let k = View.length (Graph.deps x) in
   match Int.lt i k with
   | true -> (View.get (Graph.deps x) i).node
-  | false -> (View.get (Graph.new_reads x) (Int.sub i k))
+  | false -> View.get (Graph.new_reads x) (Int.sub i k)
 
 (* Tarjan's algorithm from each of [roots], over the nodes [within] admits
    and the edges between them: the strongly connected components,

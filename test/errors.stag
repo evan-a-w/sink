@@ -13,9 +13,9 @@ let%expect_test "an error poisons only its dependents" =
   let q =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wa) () in
-         let y = yield_from (I.read wb) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wa) r in
+         let y = yield_from (I.read wb) r in
          match Int.equal y 0 with
          | true -> raise (Failure "division by zero")
          | false -> Int.div x y)
@@ -26,8 +26,8 @@ let%expect_test "an error poisons only its dependents" =
   let safe =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read_result q) () with
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read_result q) r with
          | I.Value.Value v -> v
          | I.Value.Error _ -> -1
          | I.Value.Cycle -> -2)
@@ -101,21 +101,21 @@ let%expect_test "a cycle poisons the nodes on it, and breaking it recovers" =
   let x =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "x";
-         let y = yield_from (I.read sheet.[0]) () in
+         let y = yield_from (I.read sheet.[0]) r in
          Int.add y 1)
   in
   let y =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "y";
-         let u = yield_from (I.read wu) () in
+         let u = yield_from (I.read wu) r in
          let v =
            match u with
-           | true -> yield_from (I.read x) ()
-           | false -> yield_from (I.read wbase) ()
+           | true -> yield_from (I.read x) r
+           | false -> yield_from (I.read wbase) r
          in
          Int.mul v 10)
   in
@@ -178,8 +178,8 @@ let%expect_test "a node reading itself" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read_result sheet.[0]) () with
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read_result sheet.[0]) r with
          | I.Value.Cycle -> 7
          | I.Value.Value v -> Int.add v 1
          | I.Value.Error _ -> 0)

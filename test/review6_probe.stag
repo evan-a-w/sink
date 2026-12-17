@@ -13,12 +13,12 @@ let%expect_test "expert node: resumes from its explicit checkpoint" =
   let n =
     I.Expert.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "effect 1";
-         let x = yield_from (I.read wa) () in
-         yield_from (I.checkpoint ()) ();
+         let x = yield_from (I.read wa) r in
+         yield_from (I.checkpoint ()) r;
          U.log "effect 2";
-         let y = yield_from (I.read wb) () in
+         let y = yield_from (I.read wb) r in
          Int.add x y)
   in
   let o = I.Observer.create n in
@@ -47,15 +47,15 @@ let%expect_test "body disallows the observer of its own node" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read mid) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read mid) r in
          (match (Shared.get hs).* with
           | Some o ->
             (match Int.equal x 3 with
              | true -> I.Observer.disallow_future_use o
              | false -> ())
           | None -> ());
-         let y = yield_from (I.read wa) () in
+         let y = yield_from (I.read wa) r in
          Int.add x y)
   in
   let o = I.Observer.create n in
@@ -91,8 +91,8 @@ let%expect_test "body creates an observer mid-run" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wa) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wa) r in
          (match (Shared.get ms).* with
           | None -> (Shared.get ms).* <- Some (I.Observer.create late)
           | Some _ -> ());

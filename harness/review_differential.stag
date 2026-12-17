@@ -127,19 +127,19 @@ let build
            let nb = node_of b in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read na) () in
-                let y = yield_from (I.read nb) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read na) r in
+                let y = yield_from (I.read nb) r in
                 Int.rem (Int.add x y) 1000)
          | Formula.Twice (a, b) ->
            let na = node_of a in
            let nb = node_of b in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read na) () in
-                let y = yield_from (I.read nb) () in
-                let x2 = yield_from (I.read na) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read na) r in
+                let y = yield_from (I.read nb) r in
+                let x2 = yield_from (I.read na) r in
                 Int.rem (Int.add (Int.add x x2) y) 1000)
          | Formula.If (c, a, b) ->
            let nc = node_of c in
@@ -147,11 +147,11 @@ let build
            let nb = node_of b in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read nc) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read nc) r in
                 match odd x with
-                | true -> yield_from (I.read na) ()
-                | false -> yield_from (I.read nb) ())
+                | true -> yield_from (I.read na) r
+                | false -> yield_from (I.read nb) r)
          | Formula.Bind_pick (c, a, b) ->
            let na = node_of a in
            let nb = node_of b in
@@ -175,8 +175,8 @@ let build
            let na = node_of a in
            I.node
              st
-             (fun (_ : unit) =>
-                match yield_from (I.read_result na) () with
+             (fun (r : I.Reader.t) =>
+                match yield_from (I.read_result na) r with
                 | I.Value.Value x -> x
                 | I.Value.Error _ | I.Value.Cycle -> k)
          | Formula.Div (a, b) ->

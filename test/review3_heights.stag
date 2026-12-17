@@ -14,19 +14,19 @@ let%expect_test "review3: flipping an edge's direction grows heights without bou
   let x =
     I.node
       st
-      (fun (_ : unit) =>
-         let k = yield_from (I.read wv) () in
+      (fun (r : I.Reader.t) =>
+         let k = yield_from (I.read wv) r in
          match Int.equal (Int.rem k 2) 1 with
-         | true -> Int.add (yield_from (I.read sheet.[0]) ()) 1
+         | true -> Int.add (yield_from (I.read sheet.[0]) r) 1
          | false -> 0)
   in
   let y =
     I.node
       st
-      (fun (_ : unit) =>
-         let k = yield_from (I.read wv) () in
+      (fun (r : I.Reader.t) =>
+         let k = yield_from (I.read wv) r in
          match Int.equal (Int.rem k 2) 0 with
-         | true -> Int.add (yield_from (I.read x) ()) 1
+         | true -> Int.add (yield_from (I.read x) r) 1
          | false -> 0)
   in
   Array.push sheet y;

@@ -76,9 +76,9 @@ let%expect_test "a branch no longer taken is not computed" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read wf) () with
-         | true -> yield_from (I.read expensive) ()
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read wf) r with
+         | true -> yield_from (I.read expensive) r
          | false -> 0)
   in
   let o = I.Observer.create n in

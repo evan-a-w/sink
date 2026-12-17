@@ -1,6 +1,10 @@
 (* The violations of the scheduler's invariants (none: empty). *)
 val invariant_violations : ptr[Graph.State_data.t] -> array[Graph.Violation.t]
 
+(* How many nodes the state itself keeps reachable (from its observers and
+   internal lists): the others are garbage once the user drops them. *)
+val retained_nodes : ptr[Graph.State_data.t] -> int
+
 (* For measurements: the words a node owns besides its cell (its share of
    its component, its arrays), counting each block's header. *)
 val words_besides_cell : ptr[Graph.Node_meta.t] -> int

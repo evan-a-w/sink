@@ -10,10 +10,10 @@ let%expect_test "review6 sweep, fresh oracle" =
   H.sweep {H.Params.inputs = 3; cells = 12; forward = 50} 100 300 12;
   H.sweep {H.Params.inputs = 5; cells = 24; forward = 30} 100 260 15;
   [%expect {|
-    checks=52920 non-values=20379 cycles=9498 aborts=1873 paused clean checks=70193 pokes=11256 refused=744 failing seeds=0
-    checks=27276 non-values=15051 cycles=5587 aborts=1094 paused clean checks=60103 pokes=5448 refused=318 failing seeds=0
-    checks=31780 non-values=11977 cycles=3632 aborts=1596 paused clean checks=134585 pokes=7268 refused=483 failing seeds=0
-    checks=63206 non-values=16403 cycles=4174 aborts=6305 paused clean checks=936896 pokes=17862 refused=1175 failing seeds=0
+    checks=52965 non-values=20377 cycles=9517 aborts=1898 paused clean checks=70981 pokes=11305 refused=755 failing seeds=0
+    checks=27250 non-values=15020 cycles=5605 aborts=1108 paused clean checks=60389 pokes=5471 refused=318 failing seeds=0
+    checks=31665 non-values=11946 cycles=3635 aborts=1579 paused clean checks=137039 pokes=7256 refused=477 failing seeds=0
+    checks=62735 non-values=16123 cycles=4108 aborts=6655 paused clean checks=942418 pokes=18047 refused=1278 failing seeds=0
     |}]
 
 let%expect_test "review6 sweep, experts" =
@@ -22,6 +22,6 @@ let%expect_test "review6 sweep, experts" =
   H.sweep {H.Params.inputs = 2; cells = 6; forward = 60} 100 500 8;
   H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 100 200 15;
   [%expect {|
-    checks=21149 non-values=8601 cycles=3960 aborts=839 paused clean checks=37620 pokes=4983 refused=317 failing seeds=0
-    checks=27270 non-values=9094 cycles=2219 aborts=1750 paused clean checks=173141 pokes=5764 refused=348 failing seeds=0
+    checks=21132 non-values=8580 cycles=3958 aborts=848 paused clean checks=37662 pokes=4969 refused=306 failing seeds=0
+    checks=26910 non-values=8822 cycles=2201 aborts=1743 paused clean checks=166520 pokes=5599 refused=323 failing seeds=0
     |}]

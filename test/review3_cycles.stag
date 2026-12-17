@@ -11,36 +11,36 @@ let build (st : I.State.t) (c : I.Var.t[int]) =
   let wc = I.Var.watch c in
   let zs : array[I.t[int]] = [||] in
   let z1 =
-    I.node st (fun (_ : unit) => Int.add (yield_from (I.read zs.[0]) ()) 1)
+    I.node st (fun (r : I.Reader.t) => Int.add (yield_from (I.read zs.[0]) r) 1)
   in
   let z2 =
-    I.node st (fun (_ : unit) => Int.add (yield_from (I.read z1) ()) 1)
+    I.node st (fun (r : I.Reader.t) => Int.add (yield_from (I.read z1) r) 1)
   in
   Array.push zs z2;
   let ws : array[I.t[int]] = [||] in
   let y =
     I.node
       st
-      (fun (_ : unit) =>
-         let a = yield_from (I.read ws.[0]) () in
-         let b = yield_from (I.read z1) () in
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read ws.[0]) r in
+         let b = yield_from (I.read z1) r in
          Int.add a b)
   in
   let x =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read_result y) () with
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read_result y) r with
          | I.Value.Value v -> v
          | I.Value.Error _ | I.Value.Cycle -> 5)
   in
   let w =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read wc) () with
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read wc) r with
          | 1 ->
-           (match yield_from (I.read_result x) () with
+           (match yield_from (I.read_result x) r with
             | I.Value.Value v -> v
             | I.Value.Error _ | I.Value.Cycle -> 7)
          | _ -> 0)

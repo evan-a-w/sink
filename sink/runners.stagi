@@ -5,7 +5,7 @@
    copy of the body, or from a checkpoint (as its node's
    [Checkpoint_mode] allows). *)
 val value_runner
-  :  {C : Copy with type t = (unit =[Graph.Req.t]=> 'b)['a]}
+  :  {C : Copy with type t = (Graph.Reader.t =[Graph.Req.t]=> 'b)['a]}
   -> ptr[Graph.Node_cell.t['b]]
   -> C.t
   -> (module Graph.RUNNER)
@@ -37,7 +37,7 @@ val bind_runner
 (* A scan whose state is its frame, run each epoch until it emits: its
    output is put in the slot, then [Req.Emit] yielded. *)
 val scan_runner
-  :  {C : Copy with type t = (unit =[Graph.Req.t]=> never)['a]}
+  :  {C : Copy with type t = (Graph.Reader.t =[Graph.Req.t]=> never)['a]}
   -> ptr[Graph.Node_cell.t['b]]
   -> ptr[option['b]]
   -> C.t
@@ -47,7 +47,7 @@ val scan_runner
    of the state, returning the next state and the output. *)
 val fold_runner
   :  {S : Copy with type t = 's}
-  -> {C : Copy with type t = (unit =[Graph.Req.t]=> 's * 'd)['k]}
+  -> {C : Copy with type t = (Graph.Reader.t =[Graph.Req.t]=> 's * 'd)['k]}
   -> ptr[Graph.Node_cell.t['d]]
   -> 's
   -> ('s -> C.t)

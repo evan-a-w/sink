@@ -9,6 +9,7 @@ let config
   min_checkpoint_work = min_work;
   max_checkpoint_frame_bytes = max_bytes;
   max_checkpoints_per_node = max_per_node;
+  replay_every = 0;
 }
 
 (* A body reading inputs in sequence, logging its progress, so the logs show
@@ -16,13 +17,13 @@ let config
 let sequential (st : I.State.t) (inputs : array[I.t[int]]) =
   I.node
     st
-    (fun (_ : unit) =>
+    (fun (r : I.Reader.t) =>
        U.log "start";
        let loop (i : int) (acc : int) =
          match Int.lt i (Array.length inputs) with
          | false -> acc
          | true ->
-           let x = yield_from (I.read inputs.[i]) () in
+           let x = yield_from (I.read inputs.[i]) r in
            U.log (Core.String.concat "" ["read "; Int.to_string i]);
            loop (Int.add i 1) (Int.add (Int.mul acc 10) x)
        in
@@ -280,12 +281,12 @@ let%expect_test "explicit checkpoints in an expert node" =
   let n =
     I.Expert.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "effect 1";
-         let x = yield_from (I.read wa) () in
-         yield_from (I.checkpoint ()) ();
+         let x = yield_from (I.read wa) r in
+         yield_from (I.checkpoint ()) r;
          U.log "effect 2";
-         let y = yield_from (I.read wb) () in
+         let y = yield_from (I.read wb) r in
          Int.add x y)
   in
   let o = I.Observer.create n in
@@ -318,16 +319,16 @@ let with_checkpoint
   I.node_with_options
     st
     {(I.Node_options.default ()) with checkpoint = mode}
-    (fun (_ : unit) =>
+    (fun (r : I.Reader.t) =>
        U.log "start";
        let loop (i : int) (acc : int) =
          match Int.lt i (Array.length inputs) with
          | false -> acc
          | true ->
-           let x = yield_from (I.read inputs.[i]) () in
+           let x = yield_from (I.read inputs.[i]) r in
            U.log (Core.String.concat "" ["read "; Int.to_string i]);
            (match Int.equal i 2 with
-            | true -> yield_from (I.checkpoint ()) ()
+            | true -> yield_from (I.checkpoint ()) r
             | false -> ());
            loop (Int.add i 1) (Int.add (Int.mul acc 10) x)
        in

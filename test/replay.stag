@@ -1,0 +1,61 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let config (every : int) : I.State.Config.t =
+  {I.State.Config.default with replay_every = every}
+
+(* [Config.replay_every] restarts bodies at their suspensions: a pure body
+   gives the same values, one counting its runs in shared state shows the
+   extra runs, as a cancel or a cycle could cause. *)
+let run (every : int) =
+  let st = I.State.create_with_config (config every) in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let runs = Shared.make 0 in
+  let pure =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read wx) r in
+         yield_from (I.poll ()) r;
+         let b = yield_from (I.read wy) r in
+         Int.add a b)
+  in
+  let impure =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         Shared.set runs (Int.add (Shared.get runs) 1);
+         let a = yield_from (I.read pure) r in
+         Int.add a (Shared.get runs))
+  in
+  let o1 = I.Observer.create pure in
+  let o2 = I.Observer.create impure in
+  I.State.stabilize st;
+  I.Var.set y 10;
+  I.State.stabilize st;
+  U.print_obs "pure" o1;
+  U.print_obs "impure" o2;
+  U.print_stats st;
+  U.check_invariants st
+
+let%expect_test "replay off, then every suspension" =
+  run 0;
+  run 1;
+  [%expect {|
+    pure = 11
+    impure = 13
+    recomputes=4 restores=0 snapshots=0 cycles=0
+    pure = 11
+    impure = 14
+    recomputes=7 restores=0 snapshots=0 cycles=0
+    |}]
+
+let%expect_test "replay_every is checked" =
+  (match I.State.create_with_config (config (-1)) with
+   | _ -> print_endline "accepted"
+   | exception e -> print_endline (U.exn_message e));
+  [%expect {| Usage_error.Invalid_config |}]

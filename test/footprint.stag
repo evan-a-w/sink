@@ -14,9 +14,9 @@ let%expect_test "words per node" =
   let body =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wv) () in
-         let y = yield_from (I.read ww) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wv) r in
+         let y = yield_from (I.read ww) r in
          Int.mul x y)
   in
   let _ = I.Observer.create m in

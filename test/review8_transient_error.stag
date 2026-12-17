@@ -10,20 +10,22 @@ let%expect_test "a scan never recovers from a transient error of its input" =
   let x = I.Var.create st 1 in
   let wx = I.Var.watch x in
   let d =
-    I.map wx (fun v ->
-      match Int.equal v 0 with
-      | true -> raise (Failure "zero")
-      | false -> v)
+    I.map
+      wx
+      (fun v ->
+         match Int.equal v 0 with
+         | true -> raise (Failure "zero")
+         | false -> v)
   in
   let s =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (total : int) =
-             let v = yield_from (I.read d) () in
+             let v = yield_from (I.read d) r in
              let nonrec total = Int.add total v in
-             yield_from (I.Signal.emit e total) ();
+             yield_from (I.Signal.emit e total) r;
              loop total
            in
            loop 0)

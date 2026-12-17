@@ -40,12 +40,12 @@ let run (arm : int) =
       st
       (fun (e : I.Signal.emitter[int]) ->
          let t = {Tok.tag = [||]} in
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (total : int) =
-             let v = yield_from (I.read wx) () in
+             let v = yield_from (I.read wx) r in
              let nonrec total = Int.add total v in
              Array.push t.tag v;
-             yield_from (I.Signal.emit e total) ();
+             yield_from (I.Signal.emit e total) r;
              loop total
            in
            loop 0)

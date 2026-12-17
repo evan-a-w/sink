@@ -38,11 +38,11 @@ let run (n : int) =
       st
       (fun (e : I.Signal.emitter[int]) ->
          let h = {Hist.items = [||]} in
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let v = yield_from (I.read wx) () in
+             let v = yield_from (I.read wx) r in
              Array.push h.items v;
-             yield_from (I.Signal.emit e (Array.length h.items)) ();
+             yield_from (I.Signal.emit e (Array.length h.items)) r;
              loop ()
            in
            loop ())

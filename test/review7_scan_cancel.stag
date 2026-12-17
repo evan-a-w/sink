@@ -22,12 +22,12 @@ let%expect_test "scan cancelled at a poll keeps its dependency on what it read b
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let a = yield_from (I.read wx) () in
-             yield_from (I.poll ()) ();
-             let b = yield_from (I.read wy) () in
-             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) ();
+             let a = yield_from (I.read wx) r in
+             yield_from (I.poll ()) r;
+             let b = yield_from (I.read wy) r in
+             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) r;
              loop ()
            in
            loop ())
@@ -69,17 +69,17 @@ let%expect_test "scan cancelling itself at a checkpoint keeps its earlier reads"
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let a = yield_from (I.read wx) () in
+             let a = yield_from (I.read wx) r in
              (match (Int.equal a 3, cancelled_once.*) with
               | true, false ->
                 cancelled_once.* <- true;
                 I.State.cancel (Shared.get sts)
               | _ -> ());
-             yield_from (I.checkpoint ()) ();
-             let b = yield_from (I.read wy) () in
-             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) ();
+             yield_from (I.checkpoint ()) r;
+             let b = yield_from (I.read wy) r in
+             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) r;
              loop ()
            in
            loop ())
@@ -123,12 +123,12 @@ let%expect_test "scan resumed after a cancel sees an input set in between" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let a = yield_from (I.read wx) () in
-             yield_from (I.poll ()) ();
-             let b = yield_from (I.read wy) () in
-             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) ();
+             let a = yield_from (I.read wx) r in
+             yield_from (I.poll ()) r;
+             let b = yield_from (I.read wy) r in
+             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) r;
              loop ()
            in
            loop ())

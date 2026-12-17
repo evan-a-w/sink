@@ -1,0 +1,23 @@
+(* Keyed queries: the node computing a key's value, made once and shared
+   by every [get] of an equal key while the memo keeps it. The memo keeps
+   every entry whose node is necessary, plus the [warm] most recently got
+   unnecessary ones; older unnecessary entries are dropped (their nodes are
+   garbage once no handle refers to them), and a later [get] makes a new
+   node. An entry got in the current stabilization is kept (its readers
+   may not have committed their edges yet). To keep an entry, observe its
+   node. Keys are compared by [Ord], so a body may restart and [get] the
+   same key's node again: the memo is how bodies get stable identities. *)
+type t['k, 'v]
+
+val create
+  :  {O : Ord}
+  -> {C : Copy with type t = (Incr.Reader.t =[Incr.req]=> 'v)['c]}
+  -> Incr.State.t
+  -> int
+  -> (O.t -> C.t)
+  -> t[O.t, 'v]
+
+val get : t['k, 'v] -> 'k -> Incr.t['v]
+
+(* The entries kept. *)
+val length : t['k, 'v] -> int

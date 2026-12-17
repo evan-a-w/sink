@@ -18,6 +18,7 @@ let run_with_shared (shared : bool) =
         I.State.Config.min_checkpoint_work = 1;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 4;
+        replay_every = 0;
       }
   in
   let v = I.Var.create st 1 in
@@ -29,9 +30,9 @@ let run_with_shared (shared : bool) =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let a = yield_from (I.read wv) () in
-         let b = yield_from (I.read ww) () in
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read wv) r in
+         let b = yield_from (I.read ww) r in
          let x =
            match shared with
            | true -> (Shared.get handle).[0]

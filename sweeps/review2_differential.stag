@@ -7,11 +7,13 @@ let%expect_test "review2: random sheets with cycles, binds, experts, fuel and ch
     I.State.Config.min_checkpoint_work = 1;
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
+    replay_every = 0;
   } in
   let plain = {
     I.State.Config.min_checkpoint_work = 1000000;
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
+    replay_every = 0;
   } in
   let totals =
     Ptr.make {H.Totals.checks = 0; non_values = 0; cycles = 0; restores = 0}
@@ -38,4 +40,4 @@ let%expect_test "review2: random sheets with cycles, binds, experts, fuel and ch
          " restores=";
          Int.to_string totals.*.restores;
        ]);
-  [%expect {| checks=34269 non-values=9943 cycles=2029 restores=3876 |}]
+  [%expect {| checks=34264 non-values=9954 cycles=2030 restores=3851 |}]

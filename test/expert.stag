@@ -125,9 +125,9 @@ let%expect_test "replace_body replaces a node's computation in place" =
     I.Expert.Replaceable.create
       st
       (I.Node_options.default ())
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wa) () in
-         let y = yield_from (I.read wb) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wa) r in
+         let y = yield_from (I.read wb) r in
          Int.add x y)
   in
   let after = I.map (I.Expert.Replaceable.watch r) (fun x -> Int.add x 1000) in
@@ -136,10 +136,10 @@ let%expect_test "replace_body replaces a node's computation in place" =
   U.print_obs "after" o;
   I.Expert.Replaceable.replace_body
     r
-    (fun (_ : unit) =>
+    (fun (r : I.Reader.t) =>
        U.log "new runner";
-       let x = yield_from (I.read wa) () in
-       let y = yield_from (I.read wb) () in
+       let x = yield_from (I.read wa) r in
+       let y = yield_from (I.read wb) r in
        Int.mul x y);
   I.State.stabilize st;
   U.print_obs "after" o;
@@ -164,6 +164,7 @@ let%expect_test "replace_body drops the old body's checkpoints" =
         I.State.Config.min_checkpoint_work = 1;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 4;
+        replay_every = 0;
       }
   in
   let a = I.Var.create st 1 in
@@ -174,10 +175,10 @@ let%expect_test "replace_body drops the old body's checkpoints" =
     I.Expert.Replaceable.create
       st
       (I.Node_options.default ())
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "old";
-         let x = yield_from (I.read wa) () in
-         let y = yield_from (I.read wb) () in
+         let x = yield_from (I.read wa) r in
+         let y = yield_from (I.read wb) r in
          Int.add x y)
   in
   let o = I.Observer.create (I.Expert.Replaceable.watch r) in
@@ -188,10 +189,10 @@ let%expect_test "replace_body drops the old body's checkpoints" =
   U.print_stats st;
   I.Expert.Replaceable.replace_body
     r
-    (fun (_ : unit) =>
+    (fun (r : I.Reader.t) =>
        U.log "new";
-       let x = yield_from (I.read wa) () in
-       let y = yield_from (I.read wb) () in
+       let x = yield_from (I.read wa) r in
+       let y = yield_from (I.read wb) r in
        Int.mul x y);
   I.Var.set b 3;
   I.State.stabilize st;

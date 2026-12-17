@@ -203,19 +203,19 @@ let build
          | Formula.Add (a, b) ->
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read (pick watched nodes a)) () in
-                let y = yield_from (I.read (pick watched nodes b)) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read (pick watched nodes a)) r in
+                let y = yield_from (I.read (pick watched nodes b)) r in
                 Int.rem (Int.add x y) 1000)
          | Formula.If (c, a, b) ->
            let nc = node_of c in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read nc) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read nc) r in
                 match odd x with
-                | true -> yield_from (I.read (pick watched nodes a)) ()
-                | false -> yield_from (I.read (pick watched nodes b)) ())
+                | true -> yield_from (I.read (pick watched nodes a)) r
+                | false -> yield_from (I.read (pick watched nodes b)) r)
          | Formula.Bind_pick (c, a, b) ->
            I.bind
              (node_of c)

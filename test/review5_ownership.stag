@@ -17,13 +17,15 @@ let%expect_test "a scan's Need of another state's node fails its epoch, and isn'
     I.Signal.scan_frame
       a
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop _ =
-             let x = yield_from (I.read wi) () in
+             let x = yield_from (I.read wi) r in
              (match Int.equal x 5 with
-              | true -> let _ = yield_from (I.read foreign) () in ()
+              | true ->
+                let _ = yield_from (I.read foreign) r in
+                ()
               | false -> ());
-             yield_from (I.Signal.emit e x) ();
+             yield_from (I.Signal.emit e x) r;
              loop ()
            in
            loop ())
@@ -81,9 +83,9 @@ let%expect_test "a read across nested stabilizations is of another state" =
   let reader_a =
     I.node
       a
-      (fun (_ : unit) =>
-         let k = yield_from (I.read wka) () in
-         let v = yield_from (I.read xb) () in
+      (fun (r : I.Reader.t) =>
+         let k = yield_from (I.read wka) r in
+         let v = yield_from (I.read xb) r in
          Int.add k v)
   in
   let oa = I.Observer.create reader_a in
@@ -91,8 +93,8 @@ let%expect_test "a read across nested stabilizations is of another state" =
   let driver =
     I.node
       b
-      (fun (_ : unit) =>
-         let v = yield_from (I.read xb) () in
+      (fun (r : I.Reader.t) =>
+         let v = yield_from (I.read xb) r in
          I.State.stabilize (Shared.get sa);
          v)
   in

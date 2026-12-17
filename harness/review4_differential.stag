@@ -378,24 +378,24 @@ let build
          | Formula.Add (a, b) ->
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
-                let y = yield_from (I.read (pick inputs watched nodes b)) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
+                let y = yield_from (I.read (pick inputs watched nodes b)) r in
                 Int.rem (Int.add x y) 1000)
          | Formula.Bomb_add (a, b) ->
            let bomb = {Bomb.x = 0; armed = armed} in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
-                let y = yield_from (I.read (pick inputs watched nodes b)) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
+                let y = yield_from (I.read (pick inputs watched nodes b)) r in
                 Int.rem (Int.add bomb.x (Int.add x y)) 1000)
          | Formula.Sum_n (p, base) ->
            let np = node_of p in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read np) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read np) r in
                 let n = Int.rem x 4 in
                 let loop (k : int) (acc : int) =
                   match Int.lt k n with
@@ -405,7 +405,7 @@ let build
                     let y =
                       yield_from
                         (I.read (pick inputs watched (Shared.get shared) j))
-                        ()
+                        r
                     in
                     loop (Int.add k 1) (Int.rem (Int.add acc y) 1000)
                 in
@@ -413,9 +413,9 @@ let build
          | Formula.Iferror (a, k) ->
            I.node
              st
-             (fun (_ : unit) =>
+             (fun (r : I.Reader.t) =>
                 match
-                  yield_from (I.read_result (pick inputs watched nodes a)) ()
+                  yield_from (I.read_result (pick inputs watched nodes a)) r
                 with
                 | I.Value.Value v -> v
                 | I.Value.Error _ | I.Value.Cycle -> k)
@@ -423,11 +423,11 @@ let build
            let nc = node_of c in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read nc) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read nc) r in
                 match odd x with
-                | true -> yield_from (I.read (pick inputs watched nodes a)) ()
-                | false -> yield_from (I.read (pick inputs watched nodes b)) ())
+                | true -> yield_from (I.read (pick inputs watched nodes a)) r
+                | false -> yield_from (I.read (pick inputs watched nodes b)) r)
          | Formula.Bind_pick (c, a, b) ->
            I.bind
              (node_of c)
@@ -449,10 +449,10 @@ let build
          | Formula.Twice (a, b) ->
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
-                let y = yield_from (I.read (pick inputs watched nodes b)) () in
-                let z = yield_from (I.read (pick inputs watched nodes a)) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
+                let y = yield_from (I.read (pick inputs watched nodes b)) r in
+                let z = yield_from (I.read (pick inputs watched nodes a)) r in
                 Int.rem (Int.add x (Int.add y z)) 1000)
          | Formula.Bind_deep (p, a) ->
            I.bind
@@ -957,11 +957,13 @@ let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
     I.State.Config.min_checkpoint_work = 1;
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
+    replay_every = 0;
   } in
   let plain = {
     I.State.Config.min_checkpoint_work = 1000000;
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
+    replay_every = 0;
   } in
   let totals =
     Ptr.make

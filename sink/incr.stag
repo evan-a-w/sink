@@ -6,6 +6,8 @@ module Node_value = Graph.Node_value
 
 module Req = Graph.Req
 
+module Reader = Graph.Reader
+
 module Answer = Graph.Answer
 
 module Status = Graph.Status
@@ -46,7 +48,11 @@ module Cutoff = struct
 
   let never : t['a] = fun _ _ -> false
   let always : t['a] = fun _ _ -> true
-  let of_equal (f : 'a @ local read_only -> 'a @ local read_only -> bool) : t['a] = fun a b -> f a b
+
+  let of_equal
+      (f : 'a @ local read_only -> 'a @ local read_only -> bool) : t['a] =
+    fun a b -> f a b
+
   let equal {E : Eq} : t[E.t] = fun a b -> E.equal a b
 end
 
@@ -85,6 +91,7 @@ module State = struct
         committed_at = 0;
         cancel_requested = false;
         in_slice = false;
+        current = None;
         next_id = 0;
         next_stamp = 1;
         heap = [||];
@@ -98,6 +105,8 @@ module State = struct
         pending = [||];
         observers = [||];
         changed = [||];
+        released = [||];
+        suspensions = 0;
         changed_epoch = 0;
         scratch = Graph.Scratch.create ();
         stats = {
@@ -262,14 +271,14 @@ end
    (which the scheduler answers) nor depending on one (its value [Cycle]):
    either poisons the reader, which is [Cycle] until [n] recovers. *)
 let await (n : t['a]) =
-  fun (_ : unit) =>
+  fun (r : Reader.t) =>
     let loop _ =
       let ready =
-        match Scheduler.try_read_now (Handle.meta n) with
+        match Scheduler.try_read_now r (Handle.meta n) with
         | true -> true
         | false ->
-          yield Req.Need (Handle.meta n);
-          match Scheduler.answer (Handle.meta n) with
+          let _ = yield Req.Need (Handle.meta n) in
+          match Scheduler.answer r (Handle.meta n) with
           | Answer.Cycle -> false
           | Answer.Ready -> true
       in
@@ -284,26 +293,26 @@ let await (n : t['a]) =
       match clear with
       | true -> ()
       | false ->
-        yield Req.Poisoned (Handle.meta n);
+        let _ = yield Req.Poisoned (Handle.meta n) in
         loop ()
     in
     loop ()
 
 let read (n : t['a]) =
-  fun (_ : unit) =>
-    yield_from (await n) ();
+  fun (r : Reader.t) =>
+    yield_from (await n) r;
     Handle.cache_exn n.cell
 
 let read_result (n : t['a]) =
-  fun (_ : unit) =>
-    match Scheduler.try_read_now (Handle.meta n) with
+  fun (r : Reader.t) =>
+    match Scheduler.try_read_now r (Handle.meta n) with
     | true -> Value.of_node_value n.cell.*.cache
     | false ->
-      yield Req.Need (Handle.meta n);
+      let _ = yield Req.Need (Handle.meta n) in
       let loop _ =
-        match Scheduler.answer (Handle.meta n) with
+        match Scheduler.answer r (Handle.meta n) with
         | Answer.Cycle ->
-          yield Req.Poisoned (Handle.meta n);
+          let _ = yield Req.Poisoned (Handle.meta n) in
           loop ()
         | Answer.Ready -> Value.of_node_value n.cell.*.cache
       in
@@ -313,12 +322,19 @@ let read_result (n : t['a]) =
    suspension: the value is lent for the call only, and can't be mutated. *)
 let read_with (n : t['a]) (f : 'a @ local read_only -> 'b) =
   let shared = Shared.make f in
-  fun (_ : unit) =>
-    yield_from (await n) ();
+  fun (r : Reader.t) =>
+    yield_from (await n) r;
     Handle.with_value_exn n.cell (Shared.get shared)
 
-let checkpoint (_ : unit) = fun (_ : unit) => yield Req.Checkpoint
-let poll (_ : unit) = fun (_ : unit) => yield Req.Poll
+let checkpoint (_ : unit) =
+  fun (_ : Reader.t) =>
+    let _ = yield Req.Checkpoint in
+    ()
+
+let poll (_ : unit) =
+  fun (_ : Reader.t) =>
+    let _ = yield Req.Poll in
+    ()
 
 module Checkpoint_mode = Graph.Checkpoint_mode
 
@@ -330,7 +346,7 @@ module Node_options = struct
 end
 
 let node_with_options
-    {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    {C : Copy with type t = (Reader.t =[Req.t]=> 'a)['k]}
     (st : State.t)
     (options : Node_options.t['a])
     (body : C.t) : t['a] =
@@ -343,7 +359,7 @@ let node_with_options
 (* The caller promises [body] is deterministic given what it reads, so it may
    be replayed from checkpoints. *)
 let node
-    {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    {C : Copy with type t = (Reader.t =[Req.t]=> 'a)['k]}
     (st : State.t)
     (body : C.t) : t['a] =
   node_with_options {C} st (Node_options.default ()) body
@@ -518,7 +534,7 @@ module Signal = struct
      in O(1). *)
   let scan_with_cutoff
       {S : Copy with type t = 's}
-      {C : Copy with type t = (unit =[Req.t]=> 's * 'd)['k]}
+      {C : Copy with type t = (Reader.t =[Req.t]=> 's * 'd)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
       (init : 's)
@@ -531,7 +547,7 @@ module Signal = struct
 
   let scan
       {S : Copy with type t = 's}
-      {C : Copy with type t = (unit =[Req.t]=> 's * 'd)['k]}
+      {C : Copy with type t = (Reader.t =[Req.t]=> 's * 'd)['k]}
       (st : State.t)
       (init : 's)
       (epoch : 's -> C.t) : .Sink.Incr.t['d] =
@@ -550,18 +566,21 @@ module Signal = struct
   (* Ends the operator's current epoch, with [d] as its output. Only from
      the operator the emitter was given to. *)
   let emit (e : emitter['d]) (d : 'd) =
-    fun (_ : unit) =>
-      (match Running.is_running e.owner with
-       | true -> e.slot.* <- Some d
-       | false -> raise (Usage_error.Raised Usage_error.Emit_outside_operator));
-      yield Req.Emit
+    fun (r : Reader.t) =>
+      (match
+         (Running.is_running e.owner, Int.equal r.node.*.id e.owner.*.id)
+       with
+       | true, true -> e.slot.* <- Some d
+       | _ -> raise (Usage_error.Raised Usage_error.Emit_outside_operator));
+      let _ = yield Req.Emit in
+      ()
 
   (* A scan whose state is its frame: [make]'s coroutine runs for the
      node's whole life, each epoch until it [emit]s. An epoch starts from a
      copy of the frame taken when the last one emitted: one copy of the
      frame per epoch. *)
   let scan_frame_with_cutoff
-      {C : Copy with type t = (unit =[Req.t]=> never)['k]}
+      {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
       (make : emitter['d] -> C.t) : .Sink.Incr.t['d] =
@@ -574,7 +593,7 @@ module Signal = struct
       (Runners.scan_runner {C} cell slot (make e))
 
   let scan_frame
-      {C : Copy with type t = (unit =[Req.t]=> never)['k]}
+      {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
       (st : State.t)
       (make : emitter['d] -> C.t) : .Sink.Incr.t['d] =
     scan_frame_with_cutoff {C} st Cutoff.never make
@@ -607,7 +626,9 @@ module Trail = struct
   let rewind (t : t['u]) (mark : int) (undo : 'u -> unit) =
     let entries = Shared.get t.entries in
     let loop _ =
-      match Int.gt (Int.add (Shared.get t.dropped) (Array.length entries)) mark with
+      match
+        Int.gt (Int.add (Shared.get t.dropped) (Array.length entries)) mark
+      with
       | false -> ()
       | true ->
         match Array.pop entries with
@@ -621,7 +642,9 @@ module Trail = struct
   (* Forgets the entries before [mark]: nothing will rewind past it. *)
   let forget_before (t : t['u]) (mark : int) =
     let entries = Shared.get t.entries in
-    let k = Core.Int.min (Int.sub mark (Shared.get t.dropped)) (Array.length entries) in
+    let k =
+      Core.Int.min (Int.sub mark (Shared.get t.dropped)) (Array.length entries)
+    in
     match Int.gt k 0 with
     | false -> ()
     | true ->
@@ -647,7 +670,7 @@ end
 
 module Expert = struct
   let node
-      {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+      {C : Copy with type t = (Reader.t =[Req.t]=> 'a)['k]}
       (st : State.t)
       (body : C.t) : .Sink.Incr.t['a] =
     .Sink.Incr.node_with_options
@@ -836,7 +859,7 @@ module Expert = struct
     type t['a] = {node : .Sink.Incr.t['a]}
 
     let create
-        {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+        {C : Copy with type t = (Reader.t =[Req.t]=> 'a)['k]}
         (st : State.t)
         (options : Node_options.t['a])
         (body : C.t) : t['a] =
@@ -847,7 +870,7 @@ module Expert = struct
     (* From the next stabilization, the node runs [body]; the old body's
        frame and checkpoints are freed. *)
     let replace_body
-        {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+        {C : Copy with type t = (Reader.t =[Req.t]=> 'a)['k]}
         (r : t['a])
         (body : C.t) =
       let m = Handle.meta r.node in
@@ -875,4 +898,15 @@ module Debug = struct
     match n.cell.*.cache with
     | Node_value.Unset -> None
     | v -> Some (Value.of_node_value v)
+
+  let retained_nodes (st : State.t) = Oracle.retained_nodes st
+
+  let id (n : t['a]) = (Handle.meta n).*.id
+
+  let has_snapshots (n : t['a]) =
+    match (Handle.meta n).*.computed with
+    | None -> false
+    | Some x ->
+      let module R = (val x.*.runner : RUNNER) in
+      Int.ge (R.last_snapshot &R.co) 0
 end

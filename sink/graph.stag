@@ -69,6 +69,19 @@ module Req = struct
     | Emit
 end
 
+(* What a node's body is resumed with: the capability to read for that
+   node, checked (by [Running.reader]) to be the node running a step. *)
+module Reader = struct
+  type t = {node : ptr[Node_meta.t]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (_ : t @ local) = ()
+    let copy (r : t) = r
+  end
+end
+
 (* What a runner's step reports to the scheduler. *)
 module Run = struct
   type t = Need of ptr[Node_meta.t] | Checkpoint | Poll | Done of bool
@@ -131,6 +144,11 @@ module type RUNNER = sig
 
   (* The read index of the latest snapshot kept (-1: none). *)
   val last_snapshot : ptr[k] @ local -> int
+
+  (* Frees its snapshots: its node is unnecessary, and its next
+     computation (if it is ever needed again) may start from scratch. A
+     scan keeps its state. *)
+  val release : ptr[k] @ local -> unit
 
   (* Frees the frame and snapshots of a runner being replaced: it is not used
      again. *)
@@ -229,6 +247,10 @@ module Computed = struct
        snapshot, while that snapshot may be resumed from: valid while none
        changed after [started_at]. *)
     tentative : option[array[ptr[Node_meta.t]]];
+    (* It is in its state's [released] list. *)
+    release_queued : bool;
+    (* Its running computation was restarted by [Config.replay_every]. *)
+    replayed : bool;
     (* The read the current (or last) computation started from (-1: its
        start). *)
     started_from : int;
@@ -304,12 +326,19 @@ module Config = struct
     max_checkpoint_frame_bytes : int;
     (* Snapshots kept per node, the oldest dropped first (0: none). *)
     max_checkpoints_per_node : int;
+    (* For tests of bodies (0: off): every [replay_every]th suspension of
+       a body restarts its computation from its start, at most once per
+       computation, as a cancel or a cycle can. A body that follows the
+       body contract gives the same results; one with effects a restart
+       doesn't undo shows them twice. *)
+    replay_every : int;
   }
 
   let default : t = {
     min_checkpoint_work = 8;
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
+    replay_every = 0;
   }
 
   let is_valid (c : t) =
@@ -318,7 +347,10 @@ module Config = struct
     | true ->
       match Int.ge c.max_checkpoint_frame_bytes 0 with
       | false -> false
-      | true -> Int.ge c.max_checkpoints_per_node 0
+      | true ->
+        match Int.ge c.max_checkpoints_per_node 0 with
+        | false -> false
+        | true -> Int.ge c.replay_every 0
 end
 
 (* How a slice of a stabilization ended: finished, out of fuel (paused), or
@@ -419,6 +451,8 @@ module State_data = struct
     cancel_requested : bool;
     (* A [stabilize_with_fuel] call is running. *)
     in_slice : bool;
+    (* The node whose body (or function) is running a step. *)
+    current : option[ptr[Node_meta.t]];
     next_id : int;
     next_stamp : int;
     (* The recompute heap: necessary stale nodes, bucketed by height. *)
@@ -443,6 +477,11 @@ module State_data = struct
        for the handlers to run at the end of the stabilization. *)
     changed : array[ptr[Node_meta.t]];
     changed_epoch : int;
+    (* Nodes made unnecessary, whose snapshots are freed at the end of the
+       stabilization if they still are. *)
+    released : array[ptr[Node_meta.t]];
+    (* Suspensions of bodies, for [Config.replay_every]. *)
+    suspensions : int;
     scratch : Scratch.t;
     stats : Stats.t;
   }
@@ -674,6 +713,8 @@ let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
              forced = false;
              owed = Core.Int.max_value;
              tentative = None;
+             release_queued = false;
+             replayed = false;
              started_from = -1;
              started_at = -1;
              at_poll = false;

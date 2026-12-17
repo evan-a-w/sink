@@ -9,7 +9,9 @@ let attempt (what : string) (f : unit -> unit) =
 
 (* A node of [b] reading [x], a node of [a]. *)
 let reader (b : I.State.t) (x : I.t[int]) : I.t[int] =
-  I.node b (fun (_ : unit) => let v = yield_from (I.read x) () in Int.add v 1)
+  I.node
+    b
+    (fun (r : I.Reader.t) => let v = yield_from (I.read x) r in Int.add v 1)
 
 let%expect_test "nodes of two states share ids, not edges" =
   let a = I.State.create () in
@@ -98,26 +100,54 @@ let%expect_test "a bind whose right-hand side is of another state" =
     back = 1
     |}]
 
+(* A reader is only valid while its node runs a step: one kept (or, while
+   [Reader]'s field is visible, made) and used outside raises. *)
 let%expect_test "a read outside any computation" =
   let st = I.State.create () in
   let x = I.Var.watch (I.Var.create st 1) in
   let _ = I.Observer.create x in
   I.State.stabilize st;
+  let r = {I.Reader.node = Sink.Handle.meta x} in
   let p = Ptr.make (I.read x) in
   attempt
     "resuming a read by hand"
     (fun _ ->
-       match resume p () with
+       match resume p r with
        | Yield _ -> U.log "suspended"
        | Return v -> U.log (Int.to_string v));
   let q = Ptr.make (I.read_result x) in
   attempt
     "read_result by hand"
     (fun _ ->
-       match resume q () with
+       match resume q r with
        | Yield _ -> U.log "suspended"
        | Return _ -> U.log "returned");
   [%expect {|
     resuming a read by hand: Usage_error.Outside_computation
     read_result by hand: Usage_error.Outside_computation
     |}]
+
+let%expect_test "a reader smuggled out of its node's body" =
+  let st = I.State.create () in
+  let x = I.Var.watch (I.Var.create st 1) in
+  let kept : Shared.t[option[I.Reader.t]] = Shared.make None in
+  let a =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         Shared.set kept (Some r);
+         yield_from (I.read x) r)
+  in
+  let b =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let _ = yield_from (I.read a) r in
+         match Shared.get kept with
+         | Some other -> yield_from (I.read x) other
+         | None -> 0)
+  in
+  let o = I.Observer.create b in
+  I.State.stabilize st;
+  U.print_obs "b" o;
+  [%expect {| b = Error: Outside_computation |}]

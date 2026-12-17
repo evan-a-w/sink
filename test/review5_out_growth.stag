@@ -22,23 +22,23 @@ let%expect_test "a cycle's out list grows with every recomputation" =
   let a =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wv) () in
-         let y = yield_from (I.read (Shared.get shared).[0]) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wv) r in
+         let y = yield_from (I.read (Shared.get shared).[0]) r in
          Int.add x y)
   in
   let e = I.map a (fun y -> Int.add y 1) in
   let b =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wv) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wv) r in
          let z =
-           match yield_from (I.read wf) () with
-           | true -> yield_from (I.read e) ()
+           match yield_from (I.read wf) r with
+           | true -> yield_from (I.read e) r
            | false -> 0
          in
-         let y = yield_from (I.read a) () in
+         let y = yield_from (I.read a) r in
          Int.add x (Int.add y z))
   in
   Array.push cell b;

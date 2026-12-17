@@ -14,9 +14,9 @@ let a = I.Var.create st 1
 let b = I.Var.create st 2
 let wa = I.Var.watch a
 let wb = I.Var.watch b
-let sum = I.node st (fun (_ : unit) =>
-  let x = yield_from (I.read wa) () in
-  let y = yield_from (I.read wb) () in
+let sum = I.node st (fun (r : I.Reader.t) =>
+  let x = yield_from (I.read wa) r in
+  let y = yield_from (I.read wb) r in
   Int.add x y)
 let o = I.Observer.create sum
 (* I.State.stabilize st; I.Observer.value_exn o = 3 *)

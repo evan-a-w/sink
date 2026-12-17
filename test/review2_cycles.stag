@@ -18,15 +18,15 @@ let cycle_through_read_result (observe_d_first : bool) =
   let m =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read_result sheet.[0]) () with
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read_result sheet.[0]) r with
          | I.Value.Value x -> x
          | I.Value.Error _ | I.Value.Cycle -> 5)
   in
   let d =
     I.node
       st
-      (fun (_ : unit) => let x = yield_from (I.read m) () in Int.add x 1)
+      (fun (r : I.Reader.t) => let x = yield_from (I.read m) r in Int.add x 1)
   in
   Array.push sheet d;
   let first =
@@ -76,9 +76,9 @@ let%expect_test "review2: heights on a recomputing cycle stay bounded" =
   let a =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wv) () in
-         match yield_from (I.read_result sheet.[0]) () with
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wv) r in
+         match yield_from (I.read_result sheet.[0]) r with
          | I.Value.Value y -> Int.add x y
          | I.Value.Error _ | I.Value.Cycle -> x)
   in
@@ -123,8 +123,8 @@ let static_cycle_or_error (observe_b_first : bool) =
   let b =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read sheet.[0]) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read sheet.[0]) r in
          Int.add x 1)
   in
   let d = I.map2 e b (fun x y -> Int.div x y) in

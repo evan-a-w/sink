@@ -16,12 +16,12 @@ let%expect_test "dynamic dependencies follow the branch taken" =
   let c1 =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "C1";
-         let a = yield_from (I.read wa) () in
+         let a = yield_from (I.read wa) r in
          match Int.gt a 0 with
-         | true -> yield_from (I.read b_plus) ()
-         | false -> yield_from (I.read d_plus) ())
+         | true -> yield_from (I.read b_plus) r
+         | false -> yield_from (I.read d_plus) r)
   in
   let o = I.Observer.create c1 in
   I.State.stabilize st;
@@ -83,14 +83,14 @@ let%expect_test "reads in a loop: a dynamic number of dependencies" =
   let total =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "total";
-         let count = yield_from (I.read wn) () in
+         let count = yield_from (I.read wn) r in
          let loop (i : int) (acc : int) =
            match Int.lt i count with
            | false -> acc
            | true ->
-             let x = yield_from (I.read watched.[i]) () in
+             let x = yield_from (I.read watched.[i]) r in
              loop (Int.add i 1) (Int.add acc x)
          in
          loop 0 0)
@@ -124,9 +124,9 @@ let%expect_test "the same node read twice" =
   let sq =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wa) () in
-         let y = yield_from (I.read wa) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wa) r in
+         let y = yield_from (I.read wa) r in
          Int.mul x y)
   in
   let o = I.Observer.create sq in
@@ -143,7 +143,7 @@ let%expect_test "read_with lends a dependency's value in place" =
   let total_length =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          yield_from
            (I.read_with
               wn
@@ -152,7 +152,7 @@ let%expect_test "read_with lends a dependency's value in place" =
                    (fun acc (s : string) -> Int.add acc (String.length s))
                    0
                    a))
-           ())
+           r)
   in
   let o = I.Observer.create total_length in
   I.State.stabilize st;

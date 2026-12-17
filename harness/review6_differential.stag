@@ -358,7 +358,7 @@ let pick (inputs : int) (w : array[I.t[int]]) (ns : array[I.t[int]]) (j : int) =
   | false -> ns.[Int.sub j inputs]
 
 let mk
-    {C : Copy with type t = (unit =[I.req]=> int)['k]}
+    {C : Copy with type t = (I.Reader.t =[I.req]=> int)['k]}
     (st : I.State.t)
     (mode : I.Checkpoint_mode.t)
     (body : C.t) : I.t[int] =
@@ -409,37 +409,37 @@ let build
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
-                let y = yield_from (I.read (pick inputs watched nodes b)) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
+                let y = yield_from (I.read (pick inputs watched nodes b)) r in
                 Int.rem (Int.add x y) 1000)
          | Formula.Bomb_add (a, b) ->
            let bomb = {Bomb.x = 0; armed = armed} in
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
-                let y = yield_from (I.read (pick inputs watched nodes b)) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
+                let y = yield_from (I.read (pick inputs watched nodes b)) r in
                 Int.rem (Int.add bomb.x (Int.add x y)) 1000)
          | Formula.Sum_n (p, base) ->
            let np = node_of p in
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
-                let x = yield_from (I.read np) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read np) r in
                 let n = Int.rem x 4 in
                 let loop (k : int) (acc : int) =
                   match Int.lt k n with
                   | false -> acc
                   | true ->
-                    yield_from (I.checkpoint ()) ();
+                    yield_from (I.checkpoint ()) r;
                     let j = Int.rem (Int.add base k) total in
                     let y =
                       yield_from
                         (I.read (pick inputs watched (Shared.get shared) j))
-                        ()
+                        r
                     in
                     loop (Int.add k 1) (Int.rem (Int.add acc y) 1000)
                 in
@@ -448,9 +448,9 @@ let build
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
+             (fun (r : I.Reader.t) =>
                 match
-                  yield_from (I.read_result (pick inputs watched nodes a)) ()
+                  yield_from (I.read_result (pick inputs watched nodes a)) r
                 with
                 | I.Value.Value v -> v
                 | I.Value.Error _ | I.Value.Cycle -> k)
@@ -458,32 +458,32 @@ let build
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
+             (fun (r : I.Reader.t) =>
                 Shared.get pk ();
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
                 Shared.get pk ();
                 x)
          | Formula.Chk_add (a, b) ->
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
-                yield_from (I.checkpoint ()) ();
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
-                yield_from (I.checkpoint ()) ();
-                let y = yield_from (I.read (pick inputs watched nodes b)) () in
-                yield_from (I.checkpoint ()) ();
+             (fun (r : I.Reader.t) =>
+                yield_from (I.checkpoint ()) r;
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
+                yield_from (I.checkpoint ()) r;
+                let y = yield_from (I.read (pick inputs watched nodes b)) r in
+                yield_from (I.checkpoint ()) r;
                 Int.rem (Int.add x y) 1000)
          | Formula.If (c, a, b) ->
            let nc = node_of c in
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
-                let x = yield_from (I.read nc) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read nc) r in
                 match odd x with
-                | true -> yield_from (I.read (pick inputs watched nodes a)) ()
-                | false -> yield_from (I.read (pick inputs watched nodes b)) ())
+                | true -> yield_from (I.read (pick inputs watched nodes a)) r
+                | false -> yield_from (I.read (pick inputs watched nodes b)) r)
          | Formula.Bind_pick (c, a, b) ->
            I.bind
              (node_of c)
@@ -506,10 +506,10 @@ let build
            mk
              st
              (pick_mode r)
-             (fun (_ : unit) =>
-                let x = yield_from (I.read (pick inputs watched nodes a)) () in
-                let y = yield_from (I.read (pick inputs watched nodes b)) () in
-                let z = yield_from (I.read (pick inputs watched nodes a)) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read (pick inputs watched nodes a)) r in
+                let y = yield_from (I.read (pick inputs watched nodes b)) r in
+                let z = yield_from (I.read (pick inputs watched nodes a)) r in
                 Int.rem (Int.add x (Int.add y z)) 1000)
          | Formula.Bind_deep (p, a) ->
            I.bind
@@ -1135,6 +1135,7 @@ let config
   min_checkpoint_work = work;
   max_checkpoint_frame_bytes = bytes;
   max_checkpoints_per_node = cap;
+  replay_every = 0;
 }
 
 let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =

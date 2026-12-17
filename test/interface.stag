@@ -12,6 +12,7 @@ let%expect_test "checkpointing through the sealed interface" =
         I.State.Config.min_checkpoint_work = 1;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 8;
+        replay_every = 0;
       }
   in
   let vars = Array.init 3 (fun (i : int) -> I.Var.create st (Int.add i 1)) in
@@ -19,13 +20,13 @@ let%expect_test "checkpointing through the sealed interface" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          let loop (i : int) (acc : int) =
            match Int.lt i (Array.length inputs) with
            | false -> acc
            | true ->
-             let mut r = I.read inputs.[i] in
-             let x = yield_from &r () in
+             let mut rd = I.read inputs.[i] in
+             let x = yield_from &rd r in
              U.log (Core.String.concat "" ["read "; Int.to_string i]);
              loop (Int.add i 1) (Int.add (Int.mul acc 10) x)
          in

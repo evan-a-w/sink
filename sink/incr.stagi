@@ -6,6 +6,12 @@
 module Req = Graph.Req
 
 type req = Req.t
+
+(* The capability a body reads with: its node's, given to it each time it
+   is resumed, so a body reads as [yield_from (read n) r]. A read through a
+   reader whose node isn't running raises [Outside_computation]. Its field
+   is visible only as [req] can't be abstract yet (compiler-gaps.md G3). *)
+module Reader = Graph.Reader
 type t['a] = Handle.t['a]
 
 (* [Foreign_state]: a node read by, or made to depend on, a node of another
@@ -101,18 +107,18 @@ module Observer : sig
   val disallow_future_use : t['a] -> unit
 end
 
-val read : t['a] -> (unit =[req]=> 'a)[_ : Copy]
-val read_result : t['a] -> (unit =[req]=> Value.t['a])[_ : Copy]
+val read : t['a] -> (Reader.t =[req]=> 'a)[_ : Copy]
+val read_result : t['a] -> (Reader.t =[req]=> Value.t['a])[_ : Copy]
 
 (* Applies the function to the value in place, before the body's next
    suspension: the value is lent for the call only, read-only. *)
-val read_with : t['a] -> ('a @ local read_only -> 'b) -> (unit =[req]=> 'b)[_ : Copy]
-val checkpoint : unit -> (unit =[req]=> unit)[_ : Copy]
+val read_with : t['a] -> ('a @ local read_only -> 'b) -> (Reader.t =[req]=> 'b)[_ : Copy]
+val checkpoint : unit -> (Reader.t =[req]=> unit)[_ : Copy]
 
 (* Yields to the scheduler: costs a unit of fuel, so a stabilization can
    pause (or be cancelled) within a long body; it counts as work towards an
    adaptive checkpoint. *)
-val poll : unit -> (unit =[req]=> unit)[_ : Copy]
+val poll : unit -> (Reader.t =[req]=> unit)[_ : Copy]
 
 (* Where a recomputation may resume instead of restarting: [node]s default
    to [Adaptive], [Expert.node]s to [Explicit]. *)
@@ -134,14 +140,14 @@ end
    writes to shared state except through a [Trail] it rewinds). Effects
    belong in observers' handlers, which run once per stabilization. *)
 val node_with_options
-  :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
+  :  {C : Copy with type t = (Reader.t =[req]=> 'a)['k]}
   -> State.t
   -> Node_options.t['a]
   -> C.t
   -> t['a]
 
 val node
-  :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
+  :  {C : Copy with type t = (Reader.t =[req]=> 'a)['k]}
   -> State.t
   -> C.t
   -> t['a]
@@ -192,7 +198,7 @@ module Signal : sig
      [Shared.t] data changed through a [Trail], costs nothing to copy. *)
   val scan_with_cutoff
     :  {S : Copy with type t = 's}
-    -> {C : Copy with type t = (unit =[req]=> 's * 'd)['k]}
+    -> {C : Copy with type t = (Reader.t =[req]=> 's * 'd)['k]}
     -> State.t
     -> Cutoff.t['d]
     -> 's
@@ -201,7 +207,7 @@ module Signal : sig
 
   val scan
     :  {S : Copy with type t = 's}
-    -> {C : Copy with type t = (unit =[req]=> 's * 'd)['k]}
+    -> {C : Copy with type t = (Reader.t =[req]=> 's * 'd)['k]}
     -> State.t
     -> 's
     -> ('s -> C.t)
@@ -213,20 +219,20 @@ module Signal : sig
 
   (* Ends the operator's epoch, with this output. Raises outside the
      operator the emitter was given to. *)
-  val emit : emitter['a] -> 'a -> (unit =[req]=> unit)[_ : Copy]
+  val emit : emitter['a] -> 'a -> (Reader.t =[req]=> unit)[_ : Copy]
 
   (* A scan whose state is its frame: the coroutine runs for the node's
      whole life, each epoch until it [emit]s. Each epoch that emits costs a
      copy of the frame (its restart point). *)
   val scan_frame_with_cutoff
-    :  {C : Copy with type t = (unit =[req]=> never)['k]}
+    :  {C : Copy with type t = (Reader.t =[req]=> never)['k]}
     -> State.t
     -> Cutoff.t['d]
     -> (emitter['d] -> C.t)
     -> Handle.t['d]
 
   val scan_frame
-    :  {C : Copy with type t = (unit =[req]=> never)['k]}
+    :  {C : Copy with type t = (Reader.t =[req]=> never)['k]}
     -> State.t
     -> (emitter['d] -> C.t)
     -> Handle.t['d]
@@ -262,7 +268,7 @@ module Expert : sig
      came before need not be replayed ([Checkpoint_mode.Explicit]; other
      modes through [node_with_options]). *)
   val node
-    :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
+    :  {C : Copy with type t = (Reader.t =[req]=> 'a)['k]}
     -> State.t
     -> C.t
     -> Handle.t['a]
@@ -300,7 +306,7 @@ module Expert : sig
     type t['a]
 
     val create
-      :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
+      :  {C : Copy with type t = (Reader.t =[req]=> 'a)['k]}
       -> State.t
       -> Node_options.t['a]
       -> C.t
@@ -311,7 +317,7 @@ module Expert : sig
     (* From the next stabilization; the old body's frame and checkpoints are
        freed. *)
     val replace_body
-      :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
+      :  {C : Copy with type t = (Reader.t =[req]=> 'a)['k]}
       -> t['a]
       -> C.t
       -> unit
@@ -330,9 +336,21 @@ module Debug : sig
   val is_clean : t['a] -> bool
 
   (* The words of the blocks a node owns (with their headers; its share of
-     its component; arrays counted by length), not those of its value. *)
+     its component; arrays by capacity), not those of its value. *)
   val words : t['a] -> int
 
   (* Its value, even during a stabilization (None before it has one). *)
   val value : t['a] -> option[Value.t['a]]
+
+  (* How many nodes the state keeps reachable: those its observers need,
+     and those in its internal lists. A node it doesn't keep is garbage
+     once no handle (or pending change) refers to it. *)
+  val retained_nodes : State.t -> int
+
+  (* Whether the node holds a snapshot of its body. Snapshots of a node
+     made unnecessary are freed at the end of the stabilization. *)
+  val has_snapshots : t['a] -> bool
+
+  (* The node's id, unique in its state. *)
+  val id : t['a] -> int
 end

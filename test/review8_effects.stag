@@ -12,13 +12,13 @@ let%expect_test "a scan cancelled at a poll resumes there" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (total : int) =
-             let v = yield_from (I.read wx) () in
+             let v = yield_from (I.read wx) r in
              let nonrec total = Int.add total v in
              U.log (Core.String.concat "" ["saw "; Int.to_string v]);
-             yield_from (I.poll ()) ();
-             yield_from (I.Signal.emit e total) ();
+             yield_from (I.poll ()) r;
+             yield_from (I.Signal.emit e total) r;
              loop total
            in
            loop 0)
@@ -46,14 +46,20 @@ let inputs (st : I.State.t) =
   let x = I.Var.create st 0 in
   let y = I.Var.create st 1 in
   let d =
-    I.map (I.Var.watch y) (fun v ->
-      match Int.equal v 0 with
-      | true -> raise (Failure "zero")
-      | false -> v)
+    I.map
+      (I.Var.watch y)
+      (fun v ->
+         match Int.equal v 0 with
+         | true -> raise (Failure "zero")
+         | false -> v)
   in
   (x, y, d)
 
-let drive (st : I.State.t) (x : I.Var.t[int]) (y : I.Var.t[int]) (o : I.Observer.t[int]) =
+let drive
+    (st : I.State.t)
+    (x : I.Var.t[int])
+    (y : I.Var.t[int])
+    (o : I.Observer.t[int]) =
   U.stabilize st;
   U.print_obs "s" o;
   I.Var.set x 5;
@@ -71,24 +77,24 @@ let%expect_test "a scan with shared state and no trail double-counts a failed ep
   let st = I.State.create () in
   match inputs st with
   | x, y, d ->
-  let wx = I.Var.watch x in
-  let total = Shared.make 0 in
-  let s =
-    I.Signal.scan_frame
-      st
-      (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
-           let loop (_ : unit) =
-             let v = yield_from (I.read wx) () in
-             Shared.set total (Int.add (Shared.get total) v);
-             let _ = yield_from (I.read d) () in
-             yield_from (I.Signal.emit e (Shared.get total)) ();
-             loop ()
-           in
-           loop ())
-  in
-  drive st x y (I.Observer.create s);
-  [%expect {|
+    let wx = I.Var.watch x in
+    let total = Shared.make 0 in
+    let s =
+      I.Signal.scan_frame
+        st
+        (fun (e : I.Signal.emitter[int]) ->
+           fun (r : I.Reader.t) =>
+             let loop (_ : unit) =
+               let v = yield_from (I.read wx) r in
+               Shared.set total (Int.add (Shared.get total) v);
+               let _ = yield_from (I.read d) r in
+               yield_from (I.Signal.emit e (Shared.get total)) r;
+               loop ()
+             in
+             loop ())
+    in
+    drive st x y (I.Observer.create s);
+    [%expect {|
     s = 0
     s = Error: zero
     s = 10
@@ -101,31 +107,33 @@ let%expect_test "a frame scan with shared state and a trail counts each input on
   let st = I.State.create () in
   match inputs st with
   | x, y, d ->
-  let wx = I.Var.watch x in
-  let total = Shared.make 0 in
-  let trail : I.Trail.t[int] = I.Trail.create () in
-  let s =
-    I.Signal.scan_frame
-      st
-      (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
-           let loop (mark : int) =
-             I.Trail.rewind trail mark (fun d ->
-               Shared.set total (Int.sub (Shared.get total) d));
-             let v = yield_from (I.read wx) () in
-             Shared.set total (Int.add (Shared.get total) v);
-             I.Trail.push trail v;
-             let _ = yield_from (I.read d) () in
-             (* The mark is taken before the emit: the epoch's restart
-                point is the frame suspended at its emit. *)
-             let next = I.Trail.mark trail in
-             yield_from (I.Signal.emit e (Shared.get total)) ();
-             loop next
-           in
-           loop (I.Trail.mark trail))
-  in
-  drive st x y (I.Observer.create s);
-  [%expect {|
+    let wx = I.Var.watch x in
+    let total = Shared.make 0 in
+    let trail : I.Trail.t[int] = I.Trail.create () in
+    let s =
+      I.Signal.scan_frame
+        st
+        (fun (e : I.Signal.emitter[int]) ->
+           fun (r : I.Reader.t) =>
+             let loop (mark : int) =
+               I.Trail.rewind
+                 trail
+                 mark
+                 (fun d -> Shared.set total (Int.sub (Shared.get total) d));
+               let v = yield_from (I.read wx) r in
+               Shared.set total (Int.add (Shared.get total) v);
+               I.Trail.push trail v;
+               let _ = yield_from (I.read d) r in
+               (* The mark is taken before the emit: the epoch's restart
+                  point is the frame suspended at its emit. *)
+               let next = I.Trail.mark trail in
+               yield_from (I.Signal.emit e (Shared.get total)) r;
+               loop next
+             in
+             loop (I.Trail.mark trail))
+    in
+    drive st x y (I.Observer.create s);
+    [%expect {|
     s = 0
     s = Error: zero
     s = 5
@@ -151,26 +159,29 @@ let%expect_test "a state scan with shared state and a trail counts each input on
   let st = I.State.create () in
   match inputs st with
   | x, y, d ->
-  let wx = I.Var.watch x in
-  let total = Shared.make 0 in
-  let trail : I.Trail.t[int] = I.Trail.create () in
-  let s =
-    I.Signal.scan
-      st
-      {Sum.mark = 0; before = 0}
-      (fun (s : Sum.t) ->
-         fun (_ : unit) =>
-           I.Trail.rewind trail s.mark (fun d ->
-             Shared.set total (Int.sub (Shared.get total) d));
-           I.Trail.forget_before trail s.before;
-           let v = yield_from (I.read wx) () in
-           Shared.set total (Int.add (Shared.get total) v);
-           I.Trail.push trail v;
-           let _ = yield_from (I.read d) () in
-           ({Sum.mark = I.Trail.mark trail; before = s.mark}, Shared.get total))
-  in
-  drive st x y (I.Observer.create s);
-  [%expect {|
+    let wx = I.Var.watch x in
+    let total = Shared.make 0 in
+    let trail : I.Trail.t[int] = I.Trail.create () in
+    let s =
+      I.Signal.scan
+        st
+        {Sum.mark = 0; before = 0}
+        (fun (s : Sum.t) ->
+           fun (r : I.Reader.t) =>
+             I.Trail.rewind
+               trail
+               s.mark
+               (fun d -> Shared.set total (Int.sub (Shared.get total) d));
+             I.Trail.forget_before trail s.before;
+             let v = yield_from (I.read wx) r in
+             Shared.set total (Int.add (Shared.get total) v);
+             I.Trail.push trail v;
+             let _ = yield_from (I.read d) r in
+             ({Sum.mark = I.Trail.mark trail; before = s.mark},
+              Shared.get total))
+    in
+    drive st x y (I.Observer.create s);
+    [%expect {|
     s = 0
     s = Error: zero
     s = 5

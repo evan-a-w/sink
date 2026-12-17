@@ -24,21 +24,21 @@ let attempt (fuel : int) =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let v = yield_from (I.read wf) () in
+             let v = yield_from (I.read wf) r in
              let out =
                match v with
                | false -> 0
                | true ->
                  match (Shared.get hl).* with
                  | Some n ->
-                   (match yield_from (I.read_result n) () with
+                   (match yield_from (I.read_result n) r with
                     | I.Value.Value k -> k
                     | I.Value.Error _ | I.Value.Cycle -> -1)
                  | None -> -2
              in
-             yield_from (I.Signal.emit e out) ();
+             yield_from (I.Signal.emit e out) r;
              loop ()
            in
            loop ())
@@ -47,10 +47,10 @@ let attempt (fuel : int) =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let a = yield_from (I.read wx) () in
-         yield_from (I.poll ()) ();
-         let b = yield_from (I.read m) () in
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read wx) r in
+         yield_from (I.poll ()) r;
+         let b = yield_from (I.read m) r in
          Int.add a b)
   in
   later.* <- Some n;

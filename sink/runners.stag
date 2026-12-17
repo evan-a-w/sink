@@ -158,9 +158,7 @@ module Snaps = struct
 end
 
 (* The result of a step of a body returning [v] through [cell]. *)
-let step_value
-    (cell : ptr[Node_cell.t['a]])
-    (r : step[Req.t, 'a]) : Run.t =
+let step_value (cell : ptr[Node_cell.t['a]]) (r : step[Req.t, 'a]) : Run.t =
   match r with
   | Yield (Req.Need m) -> Run.Need m
   | Yield (Req.Poisoned _) -> Run.Done (Handle.set_cache cell Node_value.Cycle)
@@ -183,13 +181,14 @@ let failed (cell : ptr[Node_cell.t['a]]) (e : exn) : Run.t =
    recomputation restarts the body from a copy of its initial frame, or from
    a checkpoint. *)
 let value_runner
-    {C : Copy with type t = (unit =[Req.t]=> 'a)['k]}
+    {C : Copy with type t = (Graph.Reader.t =[Req.t]=> 'a)['k]}
     (cell : ptr[Node_cell.t['a]])
     (body : C.t) : (module RUNNER) =
   (module struct
             type k = C.t
 
             let mut co = C.copy body
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
             let frame_bytes = Handle.size_behind &co
             let snaps : Snaps.t[C.t] = Snaps.create ()
 
@@ -202,7 +201,7 @@ let value_runner
                 (fun (p : ptr[C.t] @ local) -> replace {C} p (C.copy body))
 
             let step (p : ptr[C.t] @ local) : Run.t =
-              match resume p () with
+              match resume p reader with
               | r -> step_value cell r
               | exception e -> failed cell e
 
@@ -217,6 +216,7 @@ let value_runner
               Snaps.take {C} snaps p index pending max
 
             let last_snapshot (_ : ptr[C.t] @ local) = Snaps.last snaps
+            let release (_ : ptr[C.t] @ local) = Snaps.drop_from {C} snaps 0
 
             let dispose (p : ptr[C.t] @ local) =
               Snaps.drop_from {C} snaps 0;
@@ -232,8 +232,8 @@ module Static = struct
   let initial : t = {stage = 0; cycle = false}
 
   (* After asking for [d], notes the scheduler's answer. *)
-  let note (p : ptr[t] @ local) (d : ptr[Node_meta.t]) =
-    match Scheduler.answer d with
+  let note (p : ptr[t] @ local) (r : Graph.Reader.t) (d : ptr[Node_meta.t]) =
+    match Scheduler.answer r d with
     | Answer.Cycle -> p.*.cycle <- true
     | Answer.Ready -> ()
 
@@ -241,6 +241,7 @@ module Static = struct
      date in place, suspending on the first that isn't. *)
   let advance
       (p : ptr[t] @ local)
+      (r : Graph.Reader.t)
       (n : int)
       (dep : int -> ptr[Node_meta.t])
       (compute : bool -> bool) : Run.t =
@@ -250,8 +251,8 @@ module Static = struct
     | true ->
       let d = dep stage in
       p.*.stage <- Int.add stage 1;
-      match Scheduler.try_read_now d with
-      | true -> advance p n dep compute
+      match Scheduler.try_read_now r d with
+      | true -> advance p r n dep compute
       | false -> Run.Need d
 end
 
@@ -264,6 +265,7 @@ let static_runner
             type k = Static.t
 
             let mut co = Static.initial
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
             let frame_bytes = 0
 
             let start
@@ -275,9 +277,9 @@ let static_runner
 
             let step (p : ptr[Static.t] @ local) : Run.t =
               (match Int.gt p.*.stage 0 with
-               | true -> Static.note p (dep (Int.sub p.*.stage 1))
+               | true -> Static.note p reader (dep (Int.sub p.*.stage 1))
                | false -> ());
-              Static.advance p (count ()) dep compute
+              Static.advance p reader (count ()) dep compute
 
             let fail (_ : ptr[Static.t] @ local) (e : exn) : bool =
               Handle.set_cache cell (Node_value.Error e)
@@ -290,6 +292,7 @@ let static_runner
               false
 
             let last_snapshot (_ : ptr[Static.t] @ local) = -1
+            let release (_ : ptr[Static.t] @ local) = ()
 
             let dispose (_ : ptr[Static.t] @ local) = ()
           end : RUNNER)
@@ -335,6 +338,7 @@ let bind_runner
 
             let mut co =
               {Bind_frame.stage = 0; cycle = false; rhs = None; lhs_at = -1}
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
             let frame_bytes = 0
 
             (* Unless its left-hand side changed since [f] made the
@@ -356,7 +360,7 @@ let bind_runner
                 Start.Fresh
 
             let note (p : ptr[k] @ local) (d : ptr[Node_meta.t]) =
-              match Scheduler.answer d with
+              match Scheduler.answer reader d with
               | Answer.Cycle -> p.*.cycle <- true
               | Answer.Ready -> ()
 
@@ -418,6 +422,7 @@ let bind_runner
               false
 
             let last_snapshot (_ : ptr[k] @ local) = -1
+            let release (_ : ptr[k] @ local) = ()
 
             let dispose (p : ptr[k] @ local) = B.free p.*
           end : RUNNER)
@@ -429,7 +434,7 @@ let bind_runner
    restarts from there like any computation; a redo of the last emitted
    epoch starts from [prev], the base before it. *)
 let scan_runner
-    {C : Copy with type t = (unit =[Req.t]=> never)['k]}
+    {C : Copy with type t = (Graph.Reader.t =[Req.t]=> never)['k]}
     (cell : ptr[Node_cell.t['d]])
     (slot : ptr[option['d]])
     (body : C.t) : (module RUNNER) =
@@ -437,6 +442,7 @@ let scan_runner
             type k = C.t
 
             let mut co = C.copy body
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
             let frame_bytes = Handle.size_behind &co
             let base : ptr[C.t] = Ptr.make body
             let prev : ptr[option[C.t]] = Ptr.make None
@@ -509,7 +515,7 @@ let scan_runner
 
             let step (p : ptr[k] @ local) : Run.t =
               at_base <- false;
-              match resume p () with
+              match resume p reader with
               | Yield Req.Emit ->
                 (match slot.* with
                  | Some d ->
@@ -544,6 +550,10 @@ let scan_runner
               | true -> -1
               | false -> Snaps.last snaps
 
+            let release (_ : ptr[k] @ local) =
+              empty {C} trash;
+              Snaps.drop_from {C} snaps 0
+
             let dispose (p : ptr[k] @ local) =
               empty {C} trash;
               Snaps.drop_from {C} snaps 0;
@@ -560,7 +570,7 @@ let scan_runner
    state before it. *)
 let fold_runner
     {S : Copy with type t = 's}
-    {C : Copy with type t = (unit =[Req.t]=> 's * 'd)['k]}
+    {C : Copy with type t = (Graph.Reader.t =[Req.t]=> 's * 'd)['k]}
     (cell : ptr[Node_cell.t['d]])
     (init : 's)
     (epoch : 's -> C.t) : (module RUNNER) =
@@ -568,6 +578,7 @@ let fold_runner
             type k = C.t
 
             let mut co = epoch (S.copy init)
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
             let frame_bytes = Handle.size_behind &co
             (* The state after the last epoch, and the one before it. *)
             let state : ptr['s] = Ptr.make init
@@ -617,7 +628,7 @@ let fold_runner
 
             let step (p : ptr[k] @ local) : Run.t =
               at_start <- false;
-              match resume p () with
+              match resume p reader with
               | Return (next, d) ->
                 (match redoing with
                  | true ->
@@ -649,6 +660,10 @@ let fold_runner
               match snaps_stale with
               | true -> -1
               | false -> Snaps.last snaps
+
+            let release (_ : ptr[k] @ local) =
+              empty {S} trash;
+              Snaps.drop_from {C} snaps 0
 
             let dispose (p : ptr[k] @ local) =
               empty {S} trash;

@@ -206,8 +206,8 @@ let classify (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) : Read.t =
 
 (* How the [Need] of [d] by the running node was answered: a cycle when [d]
    is on one with the reader, or still waits on it. *)
-let answer (d : ptr[Node_meta.t]) : Answer.t =
-  match Running.reader d with
+let answer (r : Graph.Reader.t) (d : ptr[Node_meta.t]) : Answer.t =
+  match Running.reader r d with
   | m ->
     let cycle =
       match same_cycle m d with
@@ -700,7 +700,9 @@ let became_necessary_members
                   match Int.lt j k with
                   | false -> ()
                   | true ->
-                    (match Int.lt (View.get (Graph.deps x) j).parent_index 0 with
+                    (match
+                       Int.lt (View.get (Graph.deps x) j).parent_index 0
+                     with
                      | false -> ()
                      | true ->
                        match link x j with
@@ -759,6 +761,14 @@ let drop_all (st : ptr[State_data.t]) =
                   | false -> set_stale x)
                | Node_state.Stale | Node_state.Verifying | Node_state.Running ->
                  ());
+              (match x.*.computed with
+               | Some cx ->
+                 (match cx.*.release_queued with
+                  | true -> ()
+                  | false ->
+                    cx.*.release_queued <- true;
+                    Array.push st.*.released x)
+               | None -> ());
               let k = View.length (Graph.deps x) in
               let each j =
                 match Int.lt j k with
@@ -1355,7 +1365,9 @@ let retract_new_reads (m : ptr[Node_meta.t]) : option[array[ptr[Node_meta.t]]] =
   x.*.new_reads <- None;
   log
 
-let release_option (st : ptr[State_data.t]) (log : option[array[ptr[Node_meta.t]]]) =
+let release_option
+    (st : ptr[State_data.t])
+    (log : option[array[ptr[Node_meta.t]]]) =
   match log with
   | Some a -> release_log st a
   | None -> ()
@@ -1426,8 +1438,8 @@ let wants_checkpoint (m : ptr[Node_meta.t]) =
 (* A read from the body of the running node, of a node that is already up to
    date, need not suspend it: the read is recorded directly. It does suspend
    when the node is due a checkpoint, so that the scheduler can take it. *)
-let try_read_now (d : ptr[Node_meta.t]) : bool =
-  match Running.reader d with
+let try_read_now (r : Graph.Reader.t) (d : ptr[Node_meta.t]) : bool =
+  match Running.reader r d with
   | m ->
     settle_read m d;
     match is_clean d with
@@ -1695,6 +1707,7 @@ let start_running_for (m : ptr[Node_meta.t]) (k : int) (why : Restart.t) =
   x.*.cycle_answered <- false;
   x.*.work <- 0;
   x.*.at_poll <- false;
+  x.*.replayed <- false;
   let reason =
     match x.*.forced with
     | true -> Restart.Redo
@@ -1737,24 +1750,41 @@ let start_running_for (m : ptr[Node_meta.t]) (k : int) (why : Restart.t) =
 let start_running (m : ptr[Node_meta.t]) (k : int) =
   start_running_for m k Restart.Continue
 
+(* [Config.replay_every] restarts the running computation here. *)
+let replay_now (m : ptr[Node_meta.t]) =
+  let st = m.*.st in
+  let every = st.*.config.replay_every in
+  match Int.equal every 0 with
+  | true -> false
+  | false ->
+    st.*.suspensions <- Int.add st.*.suspensions 1;
+    match (Graph.computed_exn m).*.replayed with
+    | true -> false
+    | false -> Int.equal (Int.rem st.*.suspensions every) 0
+
 let run_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
   let module R = (val runner_exn m : RUNNER) in
   let r = Running.step m (fun _ -> R.step &R.co) in
   let x = Graph.computed_exn m in
-  x.*.at_poll <-
-    (match r with
+  (x.*.at_poll <-
+     match r with
      | Run.Poll | Run.Checkpoint -> true
      | Run.Need _ | Run.Done _ -> false);
-  match r with
-  | Run.Need d -> handle_need m d true
-  | Run.Checkpoint -> snapshot m None
-  | Run.Poll ->
-    (x.*.work <- Int.add x.*.work 1;
-     match wants_checkpoint m with
-     | true -> snapshot m None
-     | false -> ())
-  | Run.Done changed -> finish_running m changed
+  match (r, replay_now m) with
+  | (Run.Need _ | Run.Checkpoint | Run.Poll), true ->
+    start_running m (-1);
+    x.*.replayed <- true
+  | _, _ ->
+    match r with
+    | Run.Need d -> handle_need m d true
+    | Run.Checkpoint -> snapshot m None
+    | Run.Poll ->
+      (x.*.work <- Int.add x.*.work 1;
+       match wants_checkpoint m with
+       | true -> snapshot m None
+       | false -> ())
+    | Run.Done changed -> finish_running m changed
 
 (* Checks [m]'s reads in order: the first that changed, or that is on the
    stack (waiting on [m]), recomputes [m] from there; one not up to date is
@@ -1882,6 +1912,28 @@ let fire_one (first : ptr[option[exn]]) (hs : array[Handler.t]) (i : int) =
     | None -> first.* <- Some e
     | Some _ -> ()
 
+(* Frees the snapshots of the nodes made unnecessary that still are (a
+   raising free is reported like a handler's exception). *)
+let release_unneeded (st : ptr[State_data.t]) (first : ptr[option[exn]]) =
+  let released = Array.copy st.*.released in
+  Array.clear st.*.released;
+  Array.iter
+    (fun (x : ptr[Node_meta.t]) ->
+       let cx = Graph.computed_exn x in
+       cx.*.release_queued <- false;
+       match (is_necessary x, x.*.on_stack) with
+       | false, false ->
+         (drop_tentative x;
+          let module R = (val cx.*.runner : RUNNER) in
+          match R.release &R.co with
+          | () -> ()
+          | exception e ->
+            match first.* with
+            | None -> first.* <- Some e
+            | Some _ -> ())
+       | _ -> ())
+    released
+
 (* The handlers of the nodes in [changed]: those of a node whose value
    changed in this stabilization, and those that never ran. Each runs
    whatever the others raise; the first exception is raised after. *)
@@ -1921,6 +1973,7 @@ let end_stabilization (st : ptr[State_data.t]) =
             each 0)
          entries)
     changed;
+  release_unneeded st first;
   st.*.status <- Status.Idle;
   match first.* with
   | None -> ()

@@ -1,16 +1,14 @@
-(* The nodes whose bodies are running, innermost last (a body may
-   stabilize another state), and the source of state ids: the only state
-   shared by all graphs. *)
+(* Which node of a state is running a step (at most one: a body may
+   stabilize another state, not its own), and the source of state ids:
+   the only state shared by all graphs. *)
 
 val fresh_state_id : unit -> int
 
-(* Runs [f] as a step of the node's body: it is the innermost running
+(* Runs [f] as a step of the node's body: it is its state's running
    node. *)
 val step : ptr[Graph.Node_meta.t] -> (unit -> 'r) -> 'r
 
-(* The node whose body is running innermost. *)
-val node : unit -> option[ptr[Graph.Node_meta.t]]
-(* The innermost running node of the state. *)
+(* The state's running node. *)
 val node_of : ptr[Graph.State_data.t] -> option[ptr[Graph.Node_meta.t]]
 
 val is_running : ptr[Graph.Node_meta.t] -> bool
@@ -18,7 +16,7 @@ val is_running : ptr[Graph.Node_meta.t] -> bool
 (* Raises [Graph.Usage_error.Foreign_state] unless the states are the same. *)
 val same_state : ptr[Graph.State_data.t] -> ptr[Graph.State_data.t] -> unit
 
-(* The node whose body reads the given node: the innermost running node.
-   Raises [Outside_computation] if none, [Foreign_state] if
-   it is of another state. *)
-val reader : ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t]
+(* The node reading [d] through the reader. Raises [Outside_computation]
+   unless that node is running a step, [Foreign_state] if [d] is of another
+   state. *)
+val reader : Graph.Reader.t -> ptr[Graph.Node_meta.t] -> ptr[Graph.Node_meta.t]

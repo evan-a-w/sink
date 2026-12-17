@@ -1,0 +1,91 @@
+module Entry = struct
+  (* [used]: when last got; [stabilization]: the stabilization number
+     then (a node made or got in it may be needed once it commits). *)
+  type t['v] = {node : Incr.t['v]; used : int; stabilization : int}
+end
+
+module Data = struct
+  type t['k, 'v] = {
+    compare : 'k @ local read_only -> 'k @ local read_only -> int;
+    get_node : 'k -> Incr.t['v];
+    st : Incr.State.t;
+    warm : int;
+    entries : Core.Map.t['k, ptr[Entry.t['v]], gc];
+    count : int;
+    clock : int;
+  }
+end
+
+type t['k, 'v] = ptr[Data.t['k, 'v]]
+
+let create
+    {O : Ord}
+    {C : Copy with type t = (Incr.Reader.t =[Incr.req]=> 'v)['c]}
+    (st : Incr.State.t)
+    (warm : int)
+    (make : O.t -> C.t) : t[O.t, 'v] =
+  Ptr.make
+    {
+      Data.compare = O.compare;
+      get_node = fun (k : O.t) -> Incr.node {C} st (make k);
+      st = st;
+      warm = warm;
+      entries = Core.Map.empty;
+      count = 0;
+      clock = 0;
+    }
+
+(* Drops the least recently got unnecessary entries beyond [warm]. *)
+let trim (m : t['k, 'v]) =
+  (* By when last got (unique stamps), so in that order. *)
+  let now = Incr.State.stabilization_num m.*.st in
+  let idle =
+    Core.Map.fold
+      (fun (k : 'k) (e : ptr[Entry.t['v]]) (acc : Core.Map.t[int, 'k, gc]) ->
+         match
+           (Incr.Debug.is_necessary e.*.node, Int.lt e.*.stabilization now)
+         with
+         | false, true -> Core.Map.add Int.compare acc e.*.used k
+         | _ -> acc)
+      m.*.entries
+      Core.Map.empty
+  in
+  let excess = Ptr.make (Int.sub (Core.Map.cardinal idle) m.*.warm) in
+  Core.Map.iter
+    (fun (_ : int) (k : 'k) ->
+       match Int.gt excess.* 0 with
+       | false -> ()
+       | true ->
+         excess.* <- Int.sub excess.* 1;
+         m.*.entries <- Core.Map.remove m.*.compare m.*.entries k;
+         m.*.count <- Int.sub m.*.count 1)
+    idle
+
+let get (m : t['k, 'v]) (k : 'k) : Incr.t['v] =
+  m.*.clock <- Int.add m.*.clock 1;
+  match Core.Map.find m.*.compare m.*.entries k with
+  | Some e ->
+    e.*.used <- m.*.clock;
+    e.*.stabilization <- Incr.State.stabilization_num m.*.st;
+    e.*.node
+  | None ->
+    let n = m.*.get_node k in
+    m.*.entries <-
+      Core.Map.add
+        m.*.compare
+        m.*.entries
+        k
+        (Ptr.make
+           {
+             Entry.node = n;
+             used = m.*.clock;
+             stabilization = Incr.State.stabilization_num m.*.st;
+           });
+    m.*.count <- Int.add m.*.count 1;
+    (* Amortized: a trim at each doubling past [warm]. *)
+    (match Int.gt m.*.count (Int.mul 2 (Int.add m.*.warm 1)) with
+     | true -> trim m
+     | false -> ());
+    n
+
+let length (m : t['k, 'v]) = m.*.count

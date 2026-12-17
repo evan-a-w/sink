@@ -13,12 +13,14 @@ differs from that document, and why.
 | `graph.stag` | Shared types: `Node_meta` (per-node metadata), `Node_cell` (metadata and typed cache in one block), `Component` (inline per node; cycles carry `Cycle_data`), `Computed` (a computed node's runner and computation state), `Dep`/`Parent` (indexed edges), `Node_value`, `Req`, `Run`, `Start`, `Answer`, the `RUNNER` existential, `State_data`, `Config`, `Stats`, `Handler`, `Violation`, `Cycle_error`. |
 | `recompute_heap` | The recompute heap: necessary stale nodes in buckets indexed by height, each node knowing its position (`.stagi`). |
 | `scheduler` | Stabilization: the stack of suspended computations, components (cycles), reference-counted necessity, dependency diffing, the adjust-heights heap, fuel and checkpoint decisions (`.stagi`). |
-| `running` | The stack of nodes whose bodies are running (innermost last; the single source of "the running node") and the state id counter: how a read finds its reader and checks its state (`.stagi`). |
+| `running` | Each state's running node (`State_data.current`), the check of a body's `Reader.t` against it, and the state id counter (`.stagi`). |
 | `scc` | Tarjan's strongly connected components over a component's members and edges, for splits (`.stagi`). |
 | `oracle` | The invariant oracle (`Incr.Debug.invariant_violations`), checking every invariant from scratch over every reachable node (`.stagi`). |
 | `handle` | `Incr.t['a]`, a nominal one-word handle with an aliasing `Copy`, plus the cell helpers (`.stagi`). |
 | `runners` | Runners for body, static (`map`/`map2`/expert), bind and stream nodes, with checkpoints and rollback (`.stagi`). A static runner reads its dependencies that are already up to date in place (`Scheduler.try_read_now`), suspending only on one that isn't, so a recompute of a `map` over a clean node is one step, not a `Need` and a resume per dependency. |
+| `view` | `View.t`, a read-only view of the arrays `Graph`'s accessors return (`.stagi`). |
 | `incr` | The public API. |
+| `memo` | `Memo.t`, keyed queries sharing a node per key (`.stagi`). |
 
 ## The model
 
@@ -414,6 +416,38 @@ runs and restores then agree, and a snapshot costs a pointer, so
 deep size of a copy) would need compiler support, as a frame's `Copy` is
 opaque to the library.
 
+### Node lifetime
+
+The state keeps reachable only what its observers need, plus its own
+transient lists (`Debug.retained_nodes`, `test/lifetime.stag`): an
+unnecessary node is referenced only by user handles (and its own
+dependents), so it is garbage once those go, with no weak references or
+finalizers. A bind's old right-hand sides, unobserved nodes and the nodes
+of a disallowed observer are not retained across 10,000 bind changes.
+A node made unnecessary frees its snapshots (and tentative reads) at the
+end of the stabilization if it still is (`RUNNER.release`): needed again,
+it recomputes from its start. A scan keeps its state. Frames' `Free` runs
+only through `replace_body` and release: a node that becomes garbage with
+a frame owning a resource leaks it, as Stag has no finalizers.
+
+`Memo.t` (`sink/memo.stagi`) is the keyed-query layer: one node per key
+(by `Ord`), kept while necessary or among the `warm` most recently got,
+so bodies get stable identities by key rather than from global counters.
+
+### Testing bodies
+
+`Config.replay_every` (0: off) restarts a body from its start at every
+`n`th suspension, at most once per computation, as a cancel, an
+exception or a cycle can: a body keeping the contract (`incr.stagi`, at
+`node_with_options`) gives the same results, one with effects shows them
+(`test/replay.stag`).
+
+Neither the library nor its tests use `Stag.Code.run`: the test stanzas
+have no `(runtime_codegen)`, so the compiled build rejects any use. A
+staged `GRAPH` must keep its dynamic and compile-time-staged forms free
+of it (for the JS bootstrap); only the run-time-staged form may need it,
+in its own library.
+
 ### Known gaps
 
 - **Abandonment invalidates globally.** `abandon_stack` bumps `stale_at`
@@ -586,14 +620,15 @@ without checkpointing.
     through, including a persistent operator's pending one on its next
     run): one to another state's node ends the computation with
     `Usage_error.Foreign_state`. `map2`/`both` and
-    `Expert.Node.add_dependency` raise it at once. Reads find their reader
-    through `Running`, the stack of nodes whose bodies are running,
-    innermost last (a body may stabilize another state): a read of a node
-    of a state other than the innermost raises `Foreign_state`, and one
-    with nothing running `Usage_error.Outside_computation`, also for a
-    read frame resumed by hand (`test/ownership.stag`,
-    `test/review5_ownership.stag`). `Running` and the id counter are the
-    only state shared by all graphs (to become per thread). Branding with a
+    `Expert.Node.add_dependency` raise it at once. Reads name their reader:
+    a body is resumed with its node's `Reader.t` and reads as
+    `yield_from (read n) r`. A read checks that the reader's node is its
+    state's running node (`State_data.current`; else
+    `Usage_error.Outside_computation`, also for a reader smuggled out of
+    its body or a read frame resumed by hand) and that `n` is of its
+    state (else `Foreign_state`): `test/ownership.stag`,
+    `test/review5_ownership.stag`. There is no global stack of running
+    nodes; the state id counter is the only state shared by all graphs. Branding with a
     generative `Make ()` (zero run-time cost, mixed graphs a type error) is
     future work, once Stag has generative functors.
 17. **`Req`'s constructors are visible** in `incr.stagi`: making `req`

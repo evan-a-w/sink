@@ -1,0 +1,70 @@
+module I = Sink.Incr
+
+module M = Sink.Memo
+
+module U = Incr_harness.Util
+
+(* Keyed queries: [fib k] reads the queries for [k - 1] and [k - 2]
+   through the memo, so each key's node is made once and shared. *)
+let%expect_test "a memo shares a key's node" =
+  let st = I.State.create () in
+  let base = I.Var.create st 1 in
+  let wb = I.Var.watch base in
+  let made = Shared.make 0 in
+  let memo : ptr[option[M.t[int, int]]] = Ptr.make None in
+  let get (k : int) =
+    match memo.* with
+    | Some m -> M.get m k
+    | None -> raise (Failure "no memo")
+  in
+  let sget = Shared.make get in
+  memo.* <-
+    Some
+      (M.create
+         st
+         4
+         (fun (k : int) ->
+            Shared.set made (Int.add (Shared.get made) 1);
+            fun (r : I.Reader.t) =>
+              match Int.lt k 2 with
+              | true -> yield_from (I.read wb) r
+              | false ->
+                let a = yield_from (I.read (Shared.get sget (Int.sub k 1))) r in
+                let b = yield_from (I.read (Shared.get sget (Int.sub k 2))) r in
+                Int.add a b));
+  let o = I.Observer.create (get 30) in
+  I.State.stabilize st;
+  U.print_obs "fib 30" o;
+  print_endline (String.concat "" ["made "; Int.to_string (Shared.get made)]);
+  I.Var.set base 2;
+  I.State.stabilize st;
+  U.print_obs "fib 30" o;
+  print_endline (String.concat "" ["made "; Int.to_string (Shared.get made)]);
+  (match memo.* with
+   | Some m ->
+     print_endline
+       (String.concat
+          ""
+          [
+            "same node: ";
+            (match Int.equal (I.Debug.id (get 10)) (I.Debug.id (get 10)) with
+             | true -> "yes"
+             | false -> "no");
+          ]);
+     I.Observer.disallow_future_use o;
+     I.State.stabilize st;
+     let _ = get 100 in
+     print_endline
+       (String.concat
+          ""
+          ["kept after unobserving: "; Int.to_string (M.length m)])
+   | None -> ());
+  U.check_invariants st;
+  [%expect {|
+    fib 30 = 1346269
+    made 31
+    fib 30 = 2692538
+    made 31
+    same node: yes
+    kept after unobserving: 5
+    |}]

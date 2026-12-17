@@ -58,6 +58,7 @@ let%expect_test "bind with checkpoints and fuel" =
         I.State.Config.min_checkpoint_work = 1;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 8;
+        replay_every = 0;
       }
   in
   let which = I.Var.create st true in
@@ -76,9 +77,9 @@ let%expect_test "bind with checkpoints and fuel" =
   let n =
     I.node
       st
-      (fun (_ : unit) =>
-         let x = yield_from (I.read wa) () in
-         let p = yield_from (I.read picked) () in
+      (fun (r : I.Reader.t) =>
+         let x = yield_from (I.read wa) r in
+         let p = yield_from (I.read picked) r in
          U.log "n";
          Int.add (Int.mul x 100) p)
   in
@@ -189,11 +190,11 @@ let%expect_test "streams and expert nodes under fuel" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (acc : int) =
-             let x = yield_from (I.read wi) () in
+             let x = yield_from (I.read wi) r in
              let nonrec acc = Int.add acc x in
-             yield_from (I.Signal.emit e acc) ();
+             yield_from (I.Signal.emit e acc) r;
              loop acc
            in
            loop 0)
@@ -281,10 +282,10 @@ let%expect_test "a stream recovers when its cycle is broken" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (n : int) =
-             let x = yield_from (I.read picked) () in
-             yield_from (I.Signal.emit e (Int.add x n)) ();
+             let x = yield_from (I.read picked) r in
+             yield_from (I.Signal.emit e (Int.add x n)) r;
              loop (Int.add n 1)
            in
            loop 0)

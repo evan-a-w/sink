@@ -1,0 +1,105 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let show (name : string) (v : int) =
+  print_endline (String.concat "" [name; ": "; Int.to_string v])
+
+(* The state keeps reachable only what its observers need: a bind's old
+   right-hand sides, unobserved nodes and the nodes of a disallowed
+   observer are garbage once the user drops them, however much churn. *)
+let%expect_test "the state retains only what is needed" =
+  let st = I.State.create () in
+  let x = I.Var.create st 0 in
+  let b =
+    I.bind
+      (I.Var.watch x)
+      (fun (v : int) ->
+         I.map
+           (I.map (I.return st v) (fun y -> Int.add y 1))
+           (fun y -> Int.mul y 2))
+  in
+  let o = I.Observer.create b in
+  I.State.stabilize st;
+  let before = I.Debug.retained_nodes st in
+  show "retained" before;
+  let loop i =
+    match Int.lt i 10000 with
+    | false -> ()
+    | true ->
+      I.Var.set x i;
+      I.State.stabilize st;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  U.print_obs "b" o;
+  show "retained after 10000 bind changes" (I.Debug.retained_nodes st);
+  let unobserved =
+    Array.init 1000 (fun (i : int) -> I.map b (fun y -> Int.add y i))
+  in
+  let _ = unobserved in
+  I.State.stabilize st;
+  show "with 1000 unobserved maps" (I.Debug.retained_nodes st);
+  let os =
+    Array.init
+      100
+      (fun (i : int) -> I.Observer.create (I.map b (fun y -> Int.add y i)))
+  in
+  I.State.stabilize st;
+  show "with 100 more observed maps" (I.Debug.retained_nodes st);
+  Array.iter
+    (fun (o : I.Observer.t[int]) -> I.Observer.disallow_future_use o)
+    os;
+  I.State.stabilize st;
+  show "after disallowing them" (I.Debug.retained_nodes st);
+  U.check_invariants st;
+  [%expect {|
+    retained: 5
+    b = 20000
+    retained after 10000 bind changes: 5
+    with 1000 unobserved maps: 5
+    with 100 more observed maps: 105
+    after disallowing them: 5
+    |}]
+
+(* A node made unnecessary frees its snapshots at the end of the
+   stabilization; needed again, it recomputes from its start. *)
+let%expect_test "an unnecessary node frees its snapshots" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 2 in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let n =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read wx) r in
+         yield_from (I.checkpoint ()) r;
+         let b = yield_from (I.read wy) r in
+         Int.add a b)
+  in
+  let o = I.Observer.create n in
+  I.State.stabilize st;
+  print_endline
+    (match I.Debug.has_snapshots n with
+     | true -> "snapshots"
+     | false -> "none");
+  I.Observer.disallow_future_use o;
+  I.State.stabilize st;
+  print_endline
+    (match I.Debug.has_snapshots n with
+     | true -> "snapshots"
+     | false -> "none");
+  let o = I.Observer.create n in
+  I.Var.set y 10;
+  I.State.stabilize st;
+  U.print_obs "n" o;
+  U.print_stats st;
+  U.check_invariants st;
+  [%expect {|
+    snapshots
+    none
+    n = 11
+    recomputes=2 restores=0 snapshots=2 cycles=0
+    |}]

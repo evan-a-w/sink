@@ -54,4 +54,4 @@ let%expect_test "review7 promotion churn" =
   H.no_cancel.* <- false;
   H.slice_limit.* <- 100000;
   H.sweep {H.Params.inputs = 2; cells = 14; forward = 85} 100 109 10;
-  [%expect {| checks=1562 non-values=1076 cycles=484 aborts=74 paused clean checks=11092 pokes=367 refused=9 cancels=729 body cancels=9 failing seeds=0 |}]
+  [%expect {| checks=1563 non-values=1083 cycles=502 aborts=75 paused clean checks=11460 pokes=377 refused=11 cancels=734 body cancels=11 failing seeds=0 |}]

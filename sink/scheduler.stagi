@@ -27,10 +27,10 @@ val height : ptr[Graph.Node_meta.t] -> int
 
 (* From the running node's body: whether a node it reads can be read at once,
    with no suspension (the read is then recorded). *)
-val try_read_now : ptr[Graph.Node_meta.t] -> bool
+val try_read_now : Graph.Reader.t -> ptr[Graph.Node_meta.t] -> bool
 
 (* How a [Need] of the node, by the running node, was answered. *)
-val answer : ptr[Graph.Node_meta.t] -> Graph.Answer.t
+val answer : Graph.Reader.t -> ptr[Graph.Node_meta.t] -> Graph.Answer.t
 
 (* For the oracle. *)
 val count_support : ptr[Graph.Component.t] -> int

@@ -19,12 +19,12 @@ let%expect_test "stabilizing with fuel pauses and resumes" =
   let total =
     I.node
       st
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          let loop (i : int) (acc : int) =
            match Int.lt i 5 with
            | false -> acc
            | true ->
-             let x = yield_from (I.read nodes.[i]) () in
+             let x = yield_from (I.read nodes.[i]) r in
              loop (Int.add i 1) (Int.add acc x)
          in
          loop 0 0)

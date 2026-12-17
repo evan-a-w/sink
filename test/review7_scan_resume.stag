@@ -24,18 +24,18 @@ let%expect_test "scan resumed after a cycle uses a stale earlier read" =
     I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
-         fun (_ : unit) =>
+         fun (r : I.Reader.t) =>
            let loop (_ : unit) =
-             let a = yield_from (I.read wx) () in
+             let a = yield_from (I.read wx) r in
              let b =
                match (Shared.get hl).* with
                | Some c ->
-                 (match yield_from (I.read_result c) () with
+                 (match yield_from (I.read_result c) r with
                   | I.Value.Value v -> v
                   | I.Value.Error _ | I.Value.Cycle -> 0)
                | None -> -1
              in
-             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) ();
+             yield_from (I.Signal.emit e (Int.add (Int.mul a 10) b)) r;
              loop ()
            in
            loop ())
@@ -44,9 +44,9 @@ let%expect_test "scan resumed after a cycle uses a stale earlier read" =
   let c =
     I.node
       st
-      (fun (_ : unit) =>
-         match yield_from (I.read wf) () with
-         | true -> yield_from (I.read m) ()
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read wf) r with
+         | true -> yield_from (I.read m) r
          | false -> 5)
   in
   later.* <- Some c;

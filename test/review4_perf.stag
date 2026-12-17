@@ -68,8 +68,8 @@ let fan_reads (n : int) : int =
   let m =
     I.node
       st
-      (fun (_ : unit) =>
-         let k = yield_from (I.read ws) () in
+      (fun (r : I.Reader.t) =>
+         let k = yield_from (I.read ws) r in
          match Int.equal k 0 with
          | true -> 0
          | false ->
@@ -82,7 +82,7 @@ let fan_reads (n : int) : int =
                  (Int.rem
                     (Int.add
                        acc
-                       (yield_from (I.read (Shared.get shared).[j]) ()))
+                       (yield_from (I.read (Shared.get shared).[j]) r))
                     1000)
            in
            each 0 0)
@@ -111,8 +111,8 @@ let alternating (n : int) : int =
   let m =
     I.node
       st
-      (fun (_ : unit) =>
-         let k = yield_from (I.read ws) () in
+      (fun (r : I.Reader.t) =>
+         let k = yield_from (I.read ws) r in
          match Int.equal k 0 with
          | true -> 0
          | false ->
@@ -120,8 +120,8 @@ let alternating (n : int) : int =
              match Int.lt j n with
              | false -> acc
              | true ->
-               let a = yield_from (I.read top) () in
-               let b = yield_from (I.read q) () in
+               let a = yield_from (I.read top) r in
+               let b = yield_from (I.read q) r in
                each (Int.add j 1) (Int.rem (Int.add acc (Int.add a b)) 1000)
            in
            each 0 0)

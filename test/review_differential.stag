@@ -9,11 +9,13 @@ let%expect_test "review: random graphs with binds, cutoffs, fuel and churn" =
     I.State.Config.min_checkpoint_work = 1;
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
+    replay_every = 0;
   } in
   let plain = {
     I.State.Config.min_checkpoint_work = 1000000;
     max_checkpoint_frame_bytes = 4096;
     max_checkpoints_per_node = 4;
+    replay_every = 0;
   } in
   let loop (seed : int) =
     match Int.le seed 2 with

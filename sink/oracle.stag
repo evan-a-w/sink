@@ -42,10 +42,12 @@ let iteri (f : int -> 'a -> unit) (xs : array['a]) =
    necessity), Tarjan's strongly connected components (for components and
    heights), the reads (for the dependencies), the stack and heap (for the
    states). *)
-(* Every node the scheduler can reach: from the observers, the stack and
-   the heaps, over dependencies (committed and new), parents and component
-   members. Others are only referenced by user handles, and hold no edges
-   to these. Each gets its position in [slot]. *)
+(* Every node the state can reach: from the observers, the stack, the
+   heaps, the running node and the state's lists, over dependencies
+   (committed, new and tentative), parents, component members and cycles'
+   out-lists. Others are only referenced by user handles (or by pending
+   changes, as closures), and hold no edges to these: they are garbage once
+   those go. Each gets its position in [slot]. *)
 let known_nodes (st : ptr[State_data.t]) : array[ptr[Node_meta.t]] =
   let stamp = Graph.fresh_stamp st in
   let out : array[ptr[Node_meta.t]] = [||] in
@@ -64,6 +66,23 @@ let known_nodes (st : ptr[State_data.t]) : array[ptr[Node_meta.t]] =
     (fun (b : array[ptr[Component.t]]) ->
        Array.iter (fun (c : ptr[Component.t]) -> Array.iter add c.*.members) b)
     st.*.adjust;
+  Array.iter add st.*.changed;
+  Array.iter add st.*.released;
+  Array.iter add st.*.scratch.scc_stack;
+  Array.iter add st.*.scratch.scc_work;
+  Array.iter
+    (fun (l : array[ptr[Node_meta.t]]) -> Array.iter add l)
+    st.*.scratch.logs;
+  Array.iter
+    (fun (c : ptr[Component.t]) -> Array.iter add c.*.members)
+    st.*.scratch.comps;
+  Array.iter
+    (fun (c : ptr[Component.t]) -> Array.iter add c.*.members)
+    st.*.scratch.dropped;
+  Array.iter add st.*.unregistered.*.members;
+  (match st.*.current with
+   | Some m -> add m
+   | None -> ());
   let loop i =
     match Int.lt i (Array.length out) with
     | false -> ()
@@ -74,10 +93,22 @@ let known_nodes (st : ptr[State_data.t]) : array[ptr[Node_meta.t]] =
       View.iter add (Graph.reads m);
       Array.iter (fun (p : Parent.t) -> add p.node) m.*.parents;
       Array.iter add m.*.comp.*.members;
+      (match m.*.comp.*.cycle with
+       | Some y -> Array.iter add y.*.out
+       | None -> ());
+      (match m.*.computed with
+       | Some x ->
+         (match x.*.tentative with
+          | Some t -> Array.iter add t
+          | None -> ())
+       | None -> ());
       loop (Int.add i 1)
   in
   loop 0;
   out
+
+let retained_nodes (st : ptr[State_data.t]) : int =
+  Array.length (known_nodes st)
 
 let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
   let out : array[Violation.t] = [||] in
@@ -330,7 +361,7 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
                 match Int.lt p.dep_index (View.length (Graph.deps p.node)) with
                 | false -> false
                 | true ->
-                  let d = (View.get (Graph.deps p.node) p.dep_index) in
+                  let d = View.get (Graph.deps p.node) p.dep_index in
                   match same d.node m with
                   | false -> false
                   | true -> Int.equal d.parent_index i
@@ -439,7 +470,7 @@ let invariant_violations (st : ptr[State_data.t]) : array[Violation.t] =
              match Int.lt i k with
              | false -> true
              | true ->
-               let e = (View.get (Graph.observer_entries m) i) in
+               let e = View.get (Graph.observer_entries m) i in
                match
                  (Int.equal e.*.node_index i, same e.*.meta m, e.*.active)
                with
@@ -527,9 +558,4 @@ let words_besides_cell (m : ptr[Node_meta.t]) : int =
   Array.fold_left
     (fun acc (w : int) -> Int.add acc w)
     0
-    [|
-      comp;
-      computed;
-      observers;
-      array_words m.*.parents parent_bytes;
-    |]
+    [|comp; computed; observers; array_words m.*.parents parent_bytes|]

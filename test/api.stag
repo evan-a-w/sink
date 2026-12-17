@@ -48,7 +48,7 @@ let%expect_test "with_value, cutoffs, stabilization numbers" =
 let%expect_test "value_exn of a cycle" =
   let st = I.State.create () in
   let sheet : array[I.t[int]] = [||] in
-  let n = I.node st (fun (_ : unit) => yield_from (I.read sheet.[0]) ()) in
+  let n = I.node st (fun (r : I.Reader.t) => yield_from (I.read sheet.[0]) r) in
   Array.push sheet n;
   let o = I.Observer.create n in
   I.State.stabilize st;
@@ -64,6 +64,7 @@ let%expect_test "node_with_options sets the checkpoint mode" =
         I.State.Config.min_checkpoint_work = 1;
         max_checkpoint_frame_bytes = 4096;
         max_checkpoints_per_node = 8;
+        replay_every = 0;
       }
   in
   let a = I.Var.create st 1 in
@@ -74,10 +75,10 @@ let%expect_test "node_with_options sets the checkpoint mode" =
     I.node_with_options
       st
       {(I.Node_options.default ()) with checkpoint = I.Checkpoint_mode.Adaptive}
-      (fun (_ : unit) =>
+      (fun (r : I.Reader.t) =>
          U.log "start";
-         let x = yield_from (I.read wa) () in
-         let y = yield_from (I.read wb) () in
+         let x = yield_from (I.read wa) r in
+         let y = yield_from (I.read wb) r in
          Int.add x y)
   in
   let o = I.Observer.create n in

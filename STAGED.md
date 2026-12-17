@@ -40,12 +40,16 @@ Status: planned, not started (waits for the scheduler rework and the
 
 1. Node lifetime: free nodes that are unnecessary and unreachable from any
    handle (long-running LSP / spreadsheet / SQL server must not leak).
+   Done: the state retains only needed nodes (`Debug.retained_nodes`), and
+   unnecessary nodes free their snapshots (DESIGN.md "Node lifetime").
 2. Run-time staging via `Code.run` alongside compile-time staging.
 3. `Incr_map` / Z-set delta collections (SQL operators: filter, map, join,
    group_by, top_k, indexes; spreadsheet range aggregates in O(1)/O(log n)
    per edit instead of re-reading the range).
 4. Keyed memoised queries, `Memo.Make (K)` (compiler/LSP query style),
-   entries dropped when unnecessary.
+   entries dropped when unnecessary. A first `Memo.t` (by `Ord`, warm
+   LRU of unnecessary entries; pin by observing) is in; durability and
+   per-family revisions remain.
 5. Code sharing per formula shape (R1C1-relative) for spreadsheets: compile
    once per distinct shape, reuse across filled ranges.
 6. Benchmarks per workload: LSP-like query graph, 100k-cell sheet with
@@ -90,11 +94,10 @@ operators in SQL pipelines, parallel queries in an LSP). Until then, avoid
 designs that would block it: no hidden global mutable state outside
 `State.t`, per-node state reachable only through the scheduler, and
 height-level / component structure that a parallel scheduler could exploit.
-Decided: the reader is an explicit token, not ambient state. Node bodies
-become `(Reader.t =[req]=> 'a)` and reads `yield_from (read n) r`; the token
-carries the state and running node, ownership is checked as
-`r.state == n.state`, and the `Running` global stack goes away (the
-`[%body]` macro hides the token).
+Done: the reader is an explicit token, not ambient state. Node bodies are
+`(Reader.t =[req]=> 'a)` and reads `yield_from (read n) r`; the token
+carries the running node, checked against its state's `current`, and the
+global `Running` stack is gone (the `[%body]` macro will hide the token).
 Planned shape: replace `State.current` / shared scratch with task-local logs,
 immutable revisions and deterministic single-writer publication; serialise
 topology / SCC / effects; parallelise pure regions and partitioned batches

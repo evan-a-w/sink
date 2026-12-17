@@ -127,9 +127,9 @@ let build
            let nb = node_of b in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read na) () in
-                let y = yield_from (I.read nb) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read na) r in
+                let y = yield_from (I.read nb) r in
                 Int.rem (Int.add x y) 1000)
          | Formula.If (c, a, b) ->
            let nc = node_of c in
@@ -137,24 +137,24 @@ let build
            let nb = node_of b in
            I.node
              st
-             (fun (_ : unit) =>
-                let x = yield_from (I.read nc) () in
+             (fun (r : I.Reader.t) =>
+                let x = yield_from (I.read nc) r in
                 match Int.gt (Int.rem x 2) 0 with
-                | true -> yield_from (I.read na) ()
-                | false -> yield_from (I.read nb) ())
+                | true -> yield_from (I.read na) r
+                | false -> yield_from (I.read nb) r)
          | Formula.Sum_first (n, upto) ->
            let nn = node_of n in
            let prefix = Array.init upto (fun (j : int) -> node_of j) in
            I.node
              st
-             (fun (_ : unit) =>
-                let k = yield_from (I.read nn) () in
+             (fun (r : I.Reader.t) =>
+                let k = yield_from (I.read nn) r in
                 let count = Int.rem (Core.Int.abs k) (Int.add upto 1) in
                 let loop (j : int) (s : int) =
                   match Int.lt j count with
                   | false -> s
                   | true ->
-                    let x = yield_from (I.read prefix.[j]) () in
+                    let x = yield_from (I.read prefix.[j]) r in
                     loop (Int.add j 1) (Int.rem (Int.add s x) 1000)
                 in
                 loop 0 0)

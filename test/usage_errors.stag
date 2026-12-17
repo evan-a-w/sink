@@ -15,6 +15,7 @@ let%expect_test "configs are validated" =
           I.State.Config.min_checkpoint_work = work;
           max_checkpoint_frame_bytes = bytes;
           max_checkpoints_per_node = cap;
+          replay_every = 0;
         }
     in
     ()

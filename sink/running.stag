@@ -1,12 +1,12 @@
-(* The nodes whose bodies are running, innermost last (a body may
-   stabilize another state), and the source of state ids: the only state
-   shared by all graphs (to become per thread). *)
+(* Which node of a state is running a step, and the source of state ids:
+   the only state shared by all graphs (to become per thread). *)
 
 module Node_meta = Graph.Node_meta
 
 module State_data = Graph.State_data
 
-let nodes : array[ptr[Node_meta.t]] = [||]
+module Reader = Graph.Reader
+
 let last_state_id = Ptr.make 0
 
 let fresh_state_id (_ : unit) =
@@ -14,53 +14,33 @@ let fresh_state_id (_ : unit) =
   last_state_id.*
 
 let step (m : ptr[Node_meta.t]) (f : unit -> 'r) : 'r =
-  Array.push nodes m;
-  let leave _ =
-    let _ = Array.pop nodes in
-    ()
-  in
+  let st = m.*.st in
+  let outer = st.*.current in
+  st.*.current <- Some m;
   match f () with
   | r ->
-    leave ();
+    st.*.current <- outer;
     r
   | exception e ->
-    leave ();
+    st.*.current <- outer;
     raise e
 
-let node (_ : unit) : option[ptr[Node_meta.t]] =
-  match Array.length nodes with
-  | 0 -> None
-  | n -> Some nodes.[Int.sub n 1]
-
-let node_of (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] =
-  let loop i =
-    match Int.lt i 0 with
-    | true -> None
-    | false ->
-      let m = nodes.[i] in
-      match Int.equal m.*.st.*.id st.*.id with
-      | true -> Some m
-      | false -> loop (Int.sub i 1)
-  in
-  loop (Int.sub (Array.length nodes) 1)
+let node_of (st : ptr[State_data.t]) : option[ptr[Node_meta.t]] = st.*.current
 
 let is_running (m : ptr[Node_meta.t]) =
-  match node () with
+  match m.*.st.*.current with
   | None -> false
-  | Some r ->
-    match Int.equal r.*.st.*.id m.*.st.*.id with
-    | false -> false
-    | true -> Int.equal r.*.id m.*.id
+  | Some r -> Int.equal r.*.id m.*.id
 
 let same_state (a : ptr[State_data.t]) (b : ptr[State_data.t]) =
   match Int.equal a.*.id b.*.id with
   | true -> ()
   | false -> raise (Graph.Usage_error.Raised Graph.Usage_error.Foreign_state)
 
-let reader (d : ptr[Node_meta.t]) : ptr[Node_meta.t] =
-  match node () with
-  | None ->
+let reader (r : Reader.t) (d : ptr[Node_meta.t]) : ptr[Node_meta.t] =
+  match is_running r.node with
+  | false ->
     raise (Graph.Usage_error.Raised Graph.Usage_error.Outside_computation)
-  | Some m ->
-    same_state m.*.st d.*.st;
-    m
+  | true ->
+    same_state r.node.*.st d.*.st;
+    r.node

@@ -95,7 +95,9 @@ let%expect_test "a node reading a bind" =
   let plus =
     I.node
       st
-      (fun (_ : unit) => let s = yield_from (I.read squares) () in Int.add s 1)
+      (fun (r : I.Reader.t) =>
+         let s = yield_from (I.read squares) r in
+         Int.add s 1)
   in
   let o = I.Observer.create plus in
   I.State.stabilize st;
