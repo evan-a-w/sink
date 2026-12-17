@@ -1,0 +1,27 @@
+module I = Sink.Incr
+
+let main =
+  let st = I.State.create () in
+  let vars = Array.init 512 (fun (i : int) -> I.Var.create st i) in
+  let tree (lo : int) (hi : int) : I.t[int] =
+    match Int.equal (Int.sub hi lo) 1 with
+    | true -> I.Var.watch vars.[lo]
+    | false ->
+      let mid = Int.div (Int.add lo hi) 2 in
+      I.map2
+        (tree lo mid)
+        (tree mid hi)
+        (fun (a : int) (b : int) -> Int.rem (Int.add a b) 1000003)
+  in
+  let o = I.Observer.create (tree 0 512) in
+  let loop (i : int) (seed : int) =
+    match Int.lt i 4000 with
+    | false -> ()
+    | true ->
+      let s = Int.band (Int.add (Int.mul seed 1103515245) 12345) 2147483647 in
+      I.Var.set vars.[Int.rem (Int.div s 16) 512] i;
+      I.State.stabilize st;
+      loop (Int.add i 1) s
+  in
+  loop 0 1;
+  print_endline (Int.to_string (I.Observer.value_exn o))

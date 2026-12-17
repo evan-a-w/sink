@@ -1,0 +1,124 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let config : I.State.Config.t = {
+  min_checkpoint_work = 4;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+  replay_every = 0;
+}
+
+(* Review 11. A trail scan cancelled mid-epoch (after it added x and y to
+   its shared state), then made unnecessary and released at the end of a
+   completed stabilization. Releasing drops every restart point after the
+   last emitted epoch, so nothing can resume the partial epoch: release
+   rewinds its trail entries. The shared state is the last emitted
+   epoch's (11), as the scan's value says (it was 22). *)
+let%expect_test "review11: a released scan undoes its abandoned epoch's effects" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 10 in
+  let sel = I.Var.create st false in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let wsel = I.Var.watch sel in
+  let slow_started = Shared.make false in
+  let slow_a =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         Shared.set slow_started true;
+         yield_from (I.poll ()) r;
+         yield_from (I.poll ()) r;
+         0)
+  in
+  let slow_b = I.return st 0 in
+  let total = Shared.make 0 in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           let w = yield_from (I.read wy) r in
+           Shared.set total (Int.add (Shared.get total) w);
+           I.Trail.push trail w;
+           let b = yield_from (I.read wsel) r in
+           let _ =
+             match b with
+             | true -> yield_from (I.read slow_a) r
+             | false -> yield_from (I.read slow_b) r
+           in
+           ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set sel true;
+  let drive _ =
+    match Shared.get slow_started with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      drive ()
+  in
+  drive ();
+  I.State.cancel st;
+  I.Observer.disallow_future_use o;
+  U.stabilize st;
+  print_endline
+    (String.concat
+       ""
+       ["shared total after release: "; Int.to_string (Shared.get total)]);
+  U.check_invariants st;
+  [%expect {|
+    s = 11
+    shared total after release: 11
+    |}]
+
+(* A trail leaked from its scan and pushed to outside the scan's step
+   (here between stabilizations) is refused with [Outside_computation], as
+   a read, poll or emit would be: the scan's next restart would otherwise
+   undo a change it didn't make. *)
+let%expect_test "review11: a trail pushed to outside its scan" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let leaked : Shared.t[option[I.Trail.t[int]]] = Shared.make None in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         Shared.set leaked (Some trail);
+         fun (r : I.Reader.t) => let v = yield_from (I.read wx) r in ((), v))
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  (match Shared.get leaked with
+   | Some t ->
+     (match (Shared.set total 100; I.Trail.push t 100) with
+      | () -> print_endline "pushed outside the scan"
+      | exception I.Usage_error.Raised _ -> print_endline "refused")
+   | None -> ());
+  I.Var.set x 2;
+  U.stabilize st;
+  U.print_obs "s" o;
+  print_endline
+    (String.concat "" ["outside state: "; Int.to_string (Shared.get total)]);
+  [%expect {|
+    refused
+    s = 2
+    outside state: 100
+    |}]

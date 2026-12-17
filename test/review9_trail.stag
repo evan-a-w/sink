@@ -40,7 +40,6 @@ let%expect_test "a scan's trail is rewound when it resumes from a mid-epoch snap
   let s =
     I.Signal.scan_with_trail
       st
-      I.Cutoff.never
       (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
       ()
       (fun (trail : I.Trail.t[int]) (_ : unit) ->
@@ -105,7 +104,6 @@ let%expect_test "a failed epoch's trail entries are undone" =
   let s =
     I.Signal.scan_with_trail
       st
-      I.Cutoff.never
       (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
       ()
       (fun (trail : I.Trail.t[int]) (_ : unit) ->

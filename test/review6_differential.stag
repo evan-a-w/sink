@@ -6,17 +6,15 @@ module H = Incr_harness.Review6_differential
    [Nested] cells stabilizing the other state from within a body, per-node
    checkpoint modes, explicit checkpoints and small snapshot caps. *)
 let%expect_test "review6 two states, fresh oracle" =
-  H.no_expert.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 6; forward = 50} 1 8 6;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 4 8;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = true} in
+  H.sweep opts {H.Params.inputs = 2; cells = 6; forward = 50} 1 8 6;
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 4 8;
   [%expect {|
-    checks=277 non-values=51 cycles=35 aborts=15 paused clean checks=427 pokes=114 refused=12 failing seeds=0
-    checks=307 non-values=82 cycles=30 aborts=18 paused clean checks=714 pokes=83 refused=6 failing seeds=0
+    checks=286 non-values=50 cycles=32 aborts=14 paused clean checks=538 pokes=108 refused=9 failing seeds=0
+    checks=321 non-values=86 cycles=28 aborts=18 paused clean checks=768 pokes=82 refused=5 failing seeds=0
     |}]
 
 let%expect_test "review6 two states, experts" =
-  H.no_expert.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 40} 1 4 8;
-  [%expect {| checks=299 non-values=44 cycles=14 aborts=7 paused clean checks=606 pokes=99 refused=5 failing seeds=0 |}]
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = false} in
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 40} 1 4 8;
+  [%expect {| checks=303 non-values=45 cycles=16 aborts=7 paused clean checks=605 pokes=94 refused=2 failing seeds=0 |}]

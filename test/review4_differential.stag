@@ -7,43 +7,40 @@ module H = Incr_harness.Review4_differential
    observed cell's value, with Error and Cycle told apart (the model
    above merges them), is compared with a fresh State's. *)
 let%expect_test "review4 fresh oracle, small sheets" =
-  H.no_expert.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 6; forward = 50} 1 10 6;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 70} 1 5 10;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = true} in
+  H.sweep opts {H.Params.inputs = 2; cells = 6; forward = 50} 1 10 6;
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 70} 1 5 10;
   [%expect {|
     checks=385 non-values=86 cycles=46 aborts=3 paused clean checks=425 failing seeds=0
     checks=544 non-values=205 cycles=70 aborts=32 paused clean checks=1082 failing seeds=0
     |}]
 
 let%expect_test "review4 fresh oracle, wider sheets" =
-  H.no_expert.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 1 2 20;
-  H.sweep {H.Params.inputs = 6; cells = 40; forward = 5} 1 1 20;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = true} in
+  H.sweep opts {H.Params.inputs = 4; cells = 16; forward = 40} 1 2 20;
+  H.sweep opts {H.Params.inputs = 6; cells = 40; forward = 5} 1 1 20;
   [%expect {|
     checks=665 non-values=168 cycles=51 aborts=50 paused clean checks=4379 failing seeds=0
     checks=937 non-values=66 cycles=0 aborts=232 paused clean checks=28377 failing seeds=0
     |}]
 
-(* Fuel slices (1..6 steps each) needed over a deep-sheet H.sweep, as a
+(* Fuel slices (1..6 steps each) needed over a deep-sheet sweep, as a
    progress metric (over seeds 1..2 before cancels were added: cc695dd
    needed 211130, inflated by its livelocks; e01d6e8 20935). A cancel
    discards the work in progress, so cancels raise the count. *)
 let%expect_test "review4 fuel slices" =
-  H.no_expert.* <- false;
-  H.slice_limit.* <- 100000;
-  H.total_slices.* <- 0;
-  H.cancels.* <- 0;
-  H.sweep {H.Params.inputs = 6; cells = 40; forward = 5} 1 1 20;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = false} in
+  let t =
+    H.sweep_totals opts {H.Params.inputs = 6; cells = 40; forward = 5} 1 1 20
+  in
   print_endline
     (Core.String.concat
        ""
        [
          "total slices ";
-         Int.to_string H.total_slices.*;
+         Int.to_string t.slices;
          ", cancels ";
-         Int.to_string H.cancels.*;
+         Int.to_string t.cancels;
        ]);
   [%expect {|
     checks=1044 non-values=19 cycles=0 aborts=318 paused clean checks=57257 failing seeds=0

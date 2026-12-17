@@ -531,7 +531,7 @@ end
    checkpoint: it must not have effects outside its own state, except
    ones it undoes on a restart (see [Trail]). *)
 module Signal = struct
-  let scan_with_trail
+  let scan_with_trail_and_cutoff
       {S : Copy with type t = 's}
       {C : Copy with type t = (Reader.t =[Req.t]=> 's * 'd)['k]}
       (st : State.t)
@@ -540,11 +540,20 @@ module Signal = struct
       (init : 's)
       (epoch : .Sink.Trail.t['u] -> 's -> C.t) : .Sink.Incr.t['d] =
     let cell = Handle.computed_cell st cutoff in
-    let trail = .Sink.Trail.create undo in
+    let trail = .Sink.Trail.create (Ptr.at cell (.meta)) undo in
     Handle.install_with_mode
       Checkpoint_mode.Adaptive
       cell
       (Runners.fold_runner {S} {C} cell trail init (epoch trail))
+
+  let scan_with_trail
+      {S : Copy with type t = 's}
+      {C : Copy with type t = (Reader.t =[Req.t]=> 's * 'd)['k]}
+      (st : State.t)
+      (undo : 'u -> unit)
+      (init : 's)
+      (epoch : .Sink.Trail.t['u] -> 's -> C.t) : .Sink.Incr.t['d] =
+    scan_with_trail_and_cutoff {S} {C} st Cutoff.never undo init epoch
 
   let scan_with_cutoff
       {S : Copy with type t = 's}
@@ -561,7 +570,7 @@ module Signal = struct
          {S}
          {C}
          cell
-         (.Sink.Trail.create (fun (_ : unit) -> ()))
+         (.Sink.Trail.create (Ptr.at cell (.meta)) (fun (_ : unit) -> ()))
          init
          epoch)
 
@@ -597,7 +606,7 @@ module Signal = struct
      node's whole life, each epoch until it [emit]s. An epoch starts from a
      copy of the frame taken when the last one emitted: one copy of the
      frame per epoch. *)
-  let scan_frame_with_trail
+  let scan_frame_with_trail_and_cutoff
       {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
@@ -606,18 +615,25 @@ module Signal = struct
     let cell = Handle.computed_cell st cutoff in
     let slot : ptr[option['d]] = Ptr.make None in
     let e = {owner = Ptr.at cell (.meta); slot = slot} in
-    let trail = .Sink.Trail.create undo in
+    let trail = .Sink.Trail.create (Ptr.at cell (.meta)) undo in
     Handle.install_with_mode
       Checkpoint_mode.Adaptive
       cell
       (Runners.scan_runner {C} cell slot trail (make trail e))
+
+  let scan_frame_with_trail
+      {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
+      (st : State.t)
+      (undo : 'u -> unit)
+      (make : .Sink.Trail.t['u] -> emitter['d] -> C.t) : .Sink.Incr.t['d] =
+    scan_frame_with_trail_and_cutoff {C} st Cutoff.never undo make
 
   let scan_frame_with_cutoff
       {C : Copy with type t = (Reader.t =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
       (make : emitter['d] -> C.t) : .Sink.Incr.t['d] =
-    scan_frame_with_trail
+    scan_frame_with_trail_and_cutoff
       {C}
       st
       cutoff

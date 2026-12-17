@@ -15,14 +15,18 @@ module U = Incr_harness.Util
    Violations of the settled state are counted (the [settled] bug of
    review3_oracle.stag): none. *)
 
-let mut slice_limit = Ptr.make 200
-let total_slices = Ptr.make 0
-let cancels = Ptr.make 0
-let body_cancels = Ptr.make 0
-let scans = Ptr.make 0
-let no_scan = Ptr.make false
-let no_cancel = Ptr.make false
-let no_expert = Ptr.make false
+module Sweep_config = struct
+  type t = {
+    slice_limit : int;
+    no_expert : bool;
+    no_scan : bool;
+    no_cancel : bool;
+    (* Scans keep an accumulator in shared state through a trail, checked
+       against their own count of it at every step. *)
+    trail_scans : bool;
+    replay : int;
+  }
+end
 
 module Rng = struct
   type t = {seed : int}
@@ -99,14 +103,17 @@ let ref_any (ps : Params.t) (r : ptr[Rng.t]) (i : int) : int =
 let ref_earlier (ps : Params.t) (r : ptr[Rng.t]) (i : int) : int =
   Rng.next r (Int.add ps.inputs i)
 
-let make_formulas (ps : Params.t) (r : ptr[Rng.t]) : array[Formula.t] =
+let make_formulas
+    (opts : Sweep_config.t)
+    (ps : Params.t)
+    (r : ptr[Rng.t]) : array[Formula.t] =
   Array.init
     ps.cells
     (fun (i : int) ->
        match Rng.next r 29 with
        | 23 | 24 -> Formula.Poll_add (ref_any ps r i, ref_any ps r i)
        | 25 | 26 ->
-         (match no_scan.* with
+         (match opts.no_scan with
           | true -> Formula.Poll_add (ref_any ps r i, ref_any ps r i)
           | false -> Formula.Scan_add (ref_any ps r i, ref_any ps r i))
        | 27 | 28 -> Formula.Cancel_add (ref_any ps r i, ref_any ps r i)
@@ -122,7 +129,7 @@ let make_formulas (ps : Params.t) (r : ptr[Rng.t]) : array[Formula.t] =
        | 17 | 18 -> Formula.Bind_deep (ref_earlier ps r i, ref_any ps r i)
        | 6 -> Formula.Div (ref_earlier ps r i, ref_earlier ps r i)
        | 7 ->
-         (match no_expert.* with
+         (match opts.no_expert with
           | true -> Formula.Add (ref_any ps r i, ref_any ps r i)
           | false -> Formula.Expert)
        | 9 | 10 -> Formula.Iferror (ref_any ps r i, Rng.next r 100)
@@ -411,6 +418,7 @@ let build
     (armed : ptr[bool])
     (poke : unit -> unit)
     (cancel_own : unit -> unit)
+    (trail_mismatch : option[unit -> unit])
     (formulas : array[Formula.t])
     (vars : array[I.Var.t[int]]) : Sheet.t =
   let total = Int.add ps.inputs ps.cells in
@@ -516,38 +524,150 @@ let build
                 Int.rem (Int.add x y) 1000)
          | Formula.Scan_add (a, b) ->
            let s =
-             I.Signal.scan_frame
-               st
-               (fun (e : I.Signal.emitter[int]) ->
-                  fun (r : I.Reader.t) =>
-                    let loop (_ : unit) =
-                      let x =
-                        match
-                          yield_from
-                            (I.read_result (pick inputs watched nodes a))
-                            r
-                        with
-                        | I.Value.Value x -> x
-                        | I.Value.Error _ | I.Value.Cycle -> -1
+             match trail_mismatch with
+             | None ->
+               I.Signal.scan_frame
+                 st
+                 (fun (e : I.Signal.emitter[int]) ->
+                    fun (r : I.Reader.t) =>
+                      let loop (_ : unit) =
+                        let x =
+                          match
+                            yield_from
+                              (I.read_result (pick inputs watched nodes a))
+                              r
+                          with
+                          | I.Value.Value x -> x
+                          | I.Value.Error _ | I.Value.Cycle -> -1
+                        in
+                        yield_from (I.poll ()) r;
+                        let v =
+                          match Int.ge x 0 with
+                          | true ->
+                            (match
+                               yield_from
+                                 (I.read_result (pick inputs watched nodes b))
+                                 r
+                             with
+                             | I.Value.Value y -> Int.rem (Int.add x y) 1000
+                             | I.Value.Error _ | I.Value.Cycle -> -1)
+                          | false -> -1
+                        in
+                        yield_from (I.poll ()) r;
+                        yield_from (I.Signal.emit e v) r;
+                        loop ()
                       in
-                      yield_from (I.poll ()) r;
-                      let v =
-                        match Int.ge x 0 with
-                        | true ->
-                          (match
-                             yield_from
-                               (I.read_result (pick inputs watched nodes b))
-                               r
-                           with
-                           | I.Value.Value y -> Int.rem (Int.add x y) 1000
-                           | I.Value.Error _ | I.Value.Cycle -> -1)
-                        | false -> -1
-                      in
-                      yield_from (I.poll ()) r;
-                      yield_from (I.Signal.emit e v) r;
-                      loop ()
-                    in
-                    loop ())
+                      loop ())
+             | Some mismatch ->
+               let acc = Shared.make 0 in
+               let ck =
+                 Shared.make
+                   (fun (mine : int) ->
+                      match Int.equal (Shared.get acc) mine with
+                      | true -> ()
+                      | false -> mismatch ())
+               in
+               let add =
+                 Shared.make
+                   (fun (trail : I.Trail.t[int]) (d : int) ->
+                      Shared.set acc (Int.add (Shared.get acc) d);
+                      I.Trail.push trail d)
+               in
+               let undo (d : int) =
+                 Shared.set acc (Int.sub (Shared.get acc) d)
+               in
+               (* An epoch adds to [acc] between a snapshot (a poll) and
+                  the following read, so a restore that doesn't rewind is
+                  caught. *)
+               match odd (Int.add a b) with
+               | true ->
+                 I.Signal.scan_frame_with_trail
+                   st
+                   undo
+                   (fun (trail : I.Trail.t[int]) (e : I.Signal.emitter[int]) ->
+                      fun (r : I.Reader.t) =>
+                        let loop (mine : int) =
+                          Shared.get ck mine;
+                          let x =
+                            match
+                              yield_from
+                                (I.read_result (pick inputs watched nodes a))
+                                r
+                            with
+                            | I.Value.Value x -> x
+                            | I.Value.Error _ | I.Value.Cycle -> -1
+                          in
+                          yield_from (I.poll ()) r;
+                          Shared.get add trail (Int.add x 3);
+                          let mine2 = Int.add mine (Int.add x 3) in
+                          Shared.get ck mine2;
+                          let v =
+                            match Int.ge x 0 with
+                            | true ->
+                              (match
+                                 yield_from
+                                   (I.read_result (pick inputs watched nodes b))
+                                   r
+                               with
+                               | I.Value.Value y -> Int.rem (Int.add x y) 1000
+                               | I.Value.Error _ | I.Value.Cycle -> -1)
+                            | false -> -1
+                          in
+                          Shared.get ck mine2;
+                          Shared.get add trail 1;
+                          let mine3 = Int.add mine2 1 in
+                          Shared.get ck mine3;
+                          yield_from (I.poll ()) r;
+                          Shared.get ck mine3;
+                          yield_from (I.poll ()) r;
+                          yield_from (I.Signal.emit e v) r;
+                          Shared.get ck mine3;
+                          loop mine3
+                        in
+                        loop 0)
+               | false ->
+                 I.Signal.scan_with_trail
+                   st
+                   undo
+                   0
+                   (fun (trail : I.Trail.t[int]) (mine : int) ->
+                      fun (r : I.Reader.t) =>
+                        Shared.get ck mine;
+                        let x =
+                          match
+                            yield_from
+                              (I.read_result (pick inputs watched nodes a))
+                              r
+                          with
+                          | I.Value.Value x -> x
+                          | I.Value.Error _ | I.Value.Cycle -> -1
+                        in
+                        yield_from (I.poll ()) r;
+                        Shared.get add trail (Int.add x 3);
+                        let mine2 = Int.add mine (Int.add x 3) in
+                        Shared.get ck mine2;
+                        let v =
+                          match Int.ge x 0 with
+                          | true ->
+                            (match
+                               yield_from
+                                 (I.read_result (pick inputs watched nodes b))
+                                 r
+                             with
+                             | I.Value.Value y -> Int.rem (Int.add x y) 1000
+                             | I.Value.Error _ | I.Value.Cycle -> -1)
+                          | false -> -1
+                        in
+                        Shared.get ck mine2;
+                        Shared.get add trail 1;
+                        let mine3 = Int.add mine2 1 in
+                        Shared.get ck mine3;
+                        yield_from (I.poll ()) r;
+                        Shared.get ck mine3;
+                        yield_from (I.poll ()) r;
+                        yield_from (I.poll ()) r;
+                        Shared.get ck mine3;
+                        (mine3, v))
            in
            I.map
              s
@@ -691,6 +811,12 @@ module Totals = struct
     aborts : int;
     failures : int;
     clean_checks : int;
+    trail_mismatches : int;
+    slices : int;
+    cancels : int;
+    pokes : int;
+    refused : int;
+    body_cancels : int;
   }
 end
 
@@ -716,18 +842,16 @@ module World = struct
   }
 end
 
-let pokes = Ptr.make 0
-let refused = Ptr.make 0
-
 let make_world
     (totals : ptr[Totals.t])
+    (opts : Sweep_config.t)
     (label : string)
     (ps : Params.t)
     (seed : int)
     (config : I.State.Config.t)
     (other : ptr[unit -> unit]) : World.t =
   let r = Ptr.make {Rng.seed = seed} in
-  let formulas = make_formulas ps r in
+  let formulas = make_formulas opts ps r in
   let st = I.State.create_with_config config in
   let armed = Ptr.make false in
   let values = Array.init ps.inputs (fun (_ : int) -> Rng.next r 100) in
@@ -741,16 +865,29 @@ let make_world
       match Rng.next r 3 with
       | 0 ->
         cancel_budget.* <- Int.sub cancel_budget.* 1;
-        body_cancels.* <- Int.add body_cancels.* 1;
+        totals.*.body_cancels <- Int.add totals.*.body_cancels 1;
         I.State.cancel st
       | _ -> ()
   in
-  let sheet = build ps st r armed poke_other cancel_own formulas vars in
+  let problems = Ptr.make 0 in
+  (* A trail scan's shared state disagreeing with its own count fails the
+     seed. *)
+  let trail_mismatch =
+    match opts.trail_scans with
+    | true ->
+      Some
+        (fun (_ : unit) ->
+           problems.* <- Int.add problems.* 1;
+           totals.*.trail_mismatches <- Int.add totals.*.trail_mismatches 1)
+    | false -> None
+  in
+  let sheet =
+    build ps st r armed poke_other cancel_own trail_mismatch formulas vars
+  in
   let observers : array[option[I.Observer.t[int]]] =
     Array.init ps.cells (fun (_ : int) -> None)
   in
   let reads : array[array[int]] = Array.init ps.cells (fun (_ : int) -> [||]) in
-  let problems = Ptr.make 0 in
   let round_no = Ptr.make 0 in
   let report (what : list[string]) =
     problems.* <- Int.add problems.* 1;
@@ -962,7 +1099,7 @@ let make_world
   in
   (* From the other world's body. *)
   let poke (_ : unit) =
-    pokes.* <- Int.add pokes.* 1;
+    totals.*.pokes <- Int.add totals.*.pokes 1;
     note_start ();
     match I.State.stabilize_with_fuel st (Int.add 1 (Rng.next r 8)) with
     | _ -> ()
@@ -972,7 +1109,7 @@ let make_world
        | "handler" -> ()
        | _ -> report ["exception (poke): "; m])
     | exception I.Usage_error.Raised I.Usage_error.Stabilize_during_stabilization ->
-      refused.* <- Int.add refused.* 1
+      totals.*.refused <- Int.add totals.*.refused 1
     | exception e ->
       report ["unexpected exception (poke): "; Util.exn_message e]
   in
@@ -1001,7 +1138,7 @@ let make_world
     | I.Value.Cycle -> "Cycle"
   in
   let fresh_check (_ : unit) =
-    match no_expert.* with
+    match opts.no_expert with
     | false -> ()
     | true ->
       let st2 = I.State.create () in
@@ -1015,6 +1152,7 @@ let make_world
           (Ptr.make false)
           (fun (_ : unit) -> ())
           (fun (_ : unit) -> ())
+          trail_mismatch
           formulas
           vars2
       in
@@ -1060,7 +1198,7 @@ let make_world
   in
   let prep (_ : unit) =
     (cancel_budget.* <-
-       match no_cancel.* with
+       match opts.no_cancel with
        | true -> 0
        | false -> 2);
     (match Rng.next r 3 with
@@ -1080,7 +1218,7 @@ let make_world
       check_clean ()
   in
   let slice (_ : unit) : bool =
-    total_slices.* <- Int.add total_slices.* 1;
+    totals.*.slices <- Int.add totals.*.slices 1;
     note_start ();
     let done_ =
       guarded
@@ -1103,10 +1241,10 @@ let make_world
           | Some e -> I.Expert.Node.make_stale e
           | None -> ())
        | 5 ->
-         (match no_cancel.* with
+         (match opts.no_cancel with
           | true -> ()
           | false ->
-            cancels.* <- Int.add cancels.* 1;
+            totals.*.cancels <- Int.add totals.*.cancels 1;
             I.State.cancel st;
             check_invariants "cancelled")
        | _ -> ());
@@ -1233,6 +1371,7 @@ let make_world
 
 let run
     (totals : ptr[Totals.t])
+    (opts : Sweep_config.t)
     (ps : Params.t)
     (seed : int)
     (config_a : I.State.Config.t)
@@ -1240,8 +1379,8 @@ let run
     (rounds : int) =
   let to_a : ptr[unit -> unit] = Ptr.make (fun (_ : unit) -> ()) in
   let to_b : ptr[unit -> unit] = Ptr.make (fun (_ : unit) -> ()) in
-  let a = make_world totals "A" ps seed config_a to_b in
-  let b = make_world totals "B" ps (Int.add seed 7919) config_b to_a in
+  let a = make_world totals opts "A" ps seed config_a to_b in
+  let b = make_world totals opts "B" ps (Int.add seed 7919) config_b to_a in
   to_a.* <- a.poke;
   to_b.* <- b.poke;
   let r = Ptr.make {Rng.seed = Int.add seed 31} in
@@ -1258,7 +1397,7 @@ let run
          match (da, db) with
          | true, true -> ()
          | _ ->
-           match Int.gt k slice_limit.* with
+           match Int.gt k opts.slice_limit with
            | true -> ()
            | false ->
              let pick_a =
@@ -1304,20 +1443,26 @@ let run
 let config
     (work : int)
     (bytes : int)
-    (cap : int) : I.State.Config.t = {I.State.Config.default with
+    (cap : int)
+    (replay : int) : I.State.Config.t = {I.State.Config.default with
   min_checkpoint_work = work;
   max_checkpoint_frame_bytes = bytes;
   max_checkpoints_per_node = cap;
-  replay_every = 0;
+  replay_every = replay;
 }
 
-let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
+let sweep
+    (opts : Sweep_config.t)
+    (ps : Params.t)
+    (first : int)
+    (last : int)
+    (rounds : int) =
   let configs = [|
-    config 1 4096 1;
-    config 1 4096 2;
-    config 1 4096 0;
-    config 2 128 3;
-    config 1000000 4096 4;
+    config 1 4096 1 opts.replay;
+    config 1 4096 2 opts.replay;
+    config 1 4096 0 opts.replay;
+    config 2 128 3 opts.replay;
+    config 1000000 4096 4 opts.replay;
   |] in
   let totals =
     Ptr.make
@@ -1328,12 +1473,14 @@ let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
         aborts = 0;
         failures = 0;
         clean_checks = 0;
+        trail_mismatches = 0;
+        slices = 0;
+        cancels = 0;
+        pokes = 0;
+        refused = 0;
+        body_cancels = 0;
       }
   in
-  pokes.* <- 0;
-  refused.* <- 0;
-  cancels.* <- 0;
-  body_cancels.* <- 0;
   let n = Array.length configs in
   let loop (seed : int) =
     match Int.le seed last with
@@ -1341,6 +1488,7 @@ let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
     | true ->
       run
         totals
+        opts
         ps
         seed
         configs.[Int.rem seed n]
@@ -1364,13 +1512,19 @@ let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
          " paused clean checks=";
          Int.to_string totals.*.clean_checks;
          " pokes=";
-         Int.to_string pokes.*;
+         Int.to_string totals.*.pokes;
          " refused=";
-         Int.to_string refused.*;
+         Int.to_string totals.*.refused;
          " cancels=";
-         Int.to_string cancels.*;
+         Int.to_string totals.*.cancels;
          " body cancels=";
-         Int.to_string body_cancels.*;
+         Int.to_string totals.*.body_cancels;
+         (match opts.trail_scans with
+          | true ->
+            String.append
+              " trail mismatches="
+              (Int.to_string totals.*.trail_mismatches)
+          | false -> "");
          " failing seeds=";
          Int.to_string totals.*.failures;
        ])

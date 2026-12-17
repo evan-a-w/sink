@@ -11,11 +11,15 @@ let go
     (a : int)
     (b : int)
     (rounds : int) =
-  H.no_expert.* <- Bool.not e;
-  H.no_scan.* <- Bool.not scan;
-  H.no_cancel.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep ps a b rounds
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = Bool.not e;
+    no_scan = Bool.not scan;
+    no_cancel = false;
+    trail_scans = false;
+    replay = 0;
+  } in
+  H.sweep opts ps a b rounds
 
 let%expect_test "cancels, churn, no scans" =
   go true false {H.Params.inputs = 2; cells = 14; forward = 85} 400 600 10;

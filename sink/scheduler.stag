@@ -1750,17 +1750,14 @@ let start_running_for (m : ptr[Node_meta.t]) (k : int) (why : Restart.t) =
 let start_running (m : ptr[Node_meta.t]) (k : int) =
   start_running_for m k Restart.Continue
 
-(* [Config.replay_every] restarts the running computation here. *)
+(* [Config.replay_every] (non-zero) restarts the running computation
+   here. *)
 let replay_now (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  let every = st.*.config.replay_every in
-  match Int.equal every 0 with
+  st.*.suspensions <- Int.add st.*.suspensions 1;
+  match (Graph.computed_exn m).*.replayed with
   | true -> false
-  | false ->
-    st.*.suspensions <- Int.add st.*.suspensions 1;
-    match (Graph.computed_exn m).*.replayed with
-    | true -> false
-    | false -> Int.equal (Int.rem st.*.suspensions every) 0
+  | false -> Int.equal (Int.rem st.*.suspensions st.*.config.replay_every) 0
 
 let run_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
@@ -1771,7 +1768,12 @@ let run_step (m : ptr[Node_meta.t]) =
      match r with
      | Run.Poll | Run.Checkpoint -> true
      | Run.Need _ | Run.Done _ -> false);
-  match (r, replay_now m) with
+  match
+    (r,
+     match Int.equal st.*.config.replay_every 0 with
+     | true -> false
+     | false -> replay_now m)
+  with
   | (Run.Need _ | Run.Checkpoint | Run.Poll), true ->
     start_running m (-1);
     x.*.replayed <- true

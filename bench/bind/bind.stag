@@ -1,0 +1,32 @@
+module I = Sink.Incr
+
+let main =
+  let st = I.State.create () in
+  let sel = I.Var.create st 0 in
+  let x = I.Var.create st 1 in
+  let chain (n : int) (h : I.t[int]) : I.t[int] =
+    match Int.equal n 0 with
+    | true -> h
+    | false -> chain (Int.sub n 1) (I.map h (fun (y : int) -> Int.add y 1))
+  in
+  let b =
+    I.bind
+      (I.Var.watch sel)
+      (fun (k : int) ->
+         match Int.equal (Int.rem k 2) 0 with
+         | true -> chain 30 (I.Var.watch x)
+         | false ->
+           chain 20 (I.map (I.Var.watch x) (fun (y : int) -> Int.mul y 2)))
+  in
+  let o = I.Observer.create b in
+  let loop (i : int) =
+    match Int.lt i 2000 with
+    | false -> ()
+    | true ->
+      I.Var.set sel i;
+      I.Var.set x (Int.rem i 97);
+      I.State.stabilize st;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  print_endline (Int.to_string (I.Observer.value_exn o))

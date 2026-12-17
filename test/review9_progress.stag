@@ -70,17 +70,17 @@ let%expect_test "a cancelled expert node restarts from its start" =
     recomputes=2 restores=0 snapshots=0 cycles=0
     |}]
 
-(* [total_slices] picks the slices that cancel: reset, so that these replay
-   the failing schedules whatever ran before. A first computation's
-   tentative read of a pending node: resuming rather
+(* A first computation's tentative read of a pending node: resuming rather
    than waiting on the non-edge keeps components equal to the strongly
    connected components (a cycle used to be merged through the tentative
    read). *)
 let%expect_test "tentative reads are not waited on (review5 seed 764)" =
-  Incr_harness.Review4_differential.total_slices.* <- 0;
-  Incr_harness.Review4_differential.no_expert.* <- false;
-  Incr_harness.Review4_differential.slice_limit.* <- 100000;
+  let opts = {
+    Incr_harness.Review4_differential.Sweep_config.slice_limit = 100000;
+    no_expert = false;
+  } in
   Incr_harness.Review4_differential.sweep
+    opts
     {
       Incr_harness.Review4_differential.Params.inputs = 2;
       cells = 6;
@@ -92,10 +92,12 @@ let%expect_test "tentative reads are not waited on (review5 seed 764)" =
   [%expect {| checks=52 non-values=48 cycles=16 aborts=0 paused clean checks=37 failing seeds=0 |}]
 
 let%expect_test "tentative reads are not waited on (review6 seed 257)" =
-  Incr_harness.Review6_differential.total_slices.* <- 0;
-  Incr_harness.Review6_differential.no_expert.* <- true;
-  Incr_harness.Review6_differential.slice_limit.* <- 100000;
+  let opts = {
+    Incr_harness.Review6_differential.Sweep_config.slice_limit = 100000;
+    no_expert = true;
+  } in
   Incr_harness.Review6_differential.sweep
+    opts
     {
       Incr_harness.Review6_differential.Params.inputs = 2;
       cells = 8;

@@ -5,12 +5,11 @@ module H = Incr_harness.Review4_differential
 (* Review 5: the review4 generator over many more seeds and shapes
    (compiled only). *)
 let%expect_test "review5 wide seed sweep, fresh oracle" =
-  H.no_expert.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 5; forward = 60} 100 1100 8;
-  H.sweep {H.Params.inputs = 2; cells = 8; forward = 80} 100 700 8;
-  H.sweep {H.Params.inputs = 3; cells = 12; forward = 50} 100 400 12;
-  H.sweep {H.Params.inputs = 5; cells = 24; forward = 30} 100 200 15;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = true} in
+  H.sweep opts {H.Params.inputs = 2; cells = 5; forward = 60} 100 1100 8;
+  H.sweep opts {H.Params.inputs = 2; cells = 8; forward = 80} 100 700 8;
+  H.sweep opts {H.Params.inputs = 3; cells = 12; forward = 50} 100 400 12;
+  H.sweep opts {H.Params.inputs = 5; cells = 24; forward = 30} 100 200 15;
   [%expect {|
     checks=44323 non-values=17243 cycles=9004 aborts=2137 paused clean checks=51746 failing seeds=0
     checks=41124 non-values=21447 cycles=9793 aborts=2679 paused clean checks=87743 failing seeds=0
@@ -19,10 +18,9 @@ let%expect_test "review5 wide seed sweep, fresh oracle" =
     |}]
 
 let%expect_test "review5 wide seed sweep, experts" =
-  H.no_expert.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 6; forward = 60} 100 800 8;
-  H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 100 250 15;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = false} in
+  H.sweep opts {H.Params.inputs = 2; cells = 6; forward = 60} 100 800 8;
+  H.sweep opts {H.Params.inputs = 4; cells = 16; forward = 40} 100 250 15;
   [%expect {|
     checks=37011 non-values=14456 cycles=7314 aborts=2190 paused clean checks=58011 failing seeds=0
     checks=40416 non-values=12107 cycles=4143 aborts=3836 paused clean checks=238559 failing seeds=0

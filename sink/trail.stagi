@@ -6,15 +6,19 @@ type t['u]
 
 implicit module Copy ['u] : Copy with type t = t['u]
 
-val create : ('u -> unit) -> t['u]
+(* The trail of the scan [owner]. *)
+val create : ptr[Graph.Node_meta.t] -> ('u -> unit) -> t['u]
 
 (* The position after the entries pushed so far. *)
 val mark : t['u] -> int
+(* Raises [Outside_computation] unless the owner is running the innermost
+   step. *)
 val push : t['u] -> 'u -> unit
 
 (* Undoes (newest first) and removes the entries pushed since [mark]. Each
    entry is removed before it is undone, so an undo that raises is not
-   applied again. *)
+   applied again. A [mark] before a forgotten entry is an internal error
+   ([Failure]). *)
 val rewind : t['u] -> int -> unit
 
 (* Frees the entries before [mark]: nothing rewinds past it any more. *)

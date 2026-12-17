@@ -195,6 +195,8 @@ module Trail : sig
 
   implicit module Copy ['u] : Copy with type t = t['u]
 
+  (* Raises [Usage_error.Raised Outside_computation] outside a step of its
+     scan's body. *)
   val push : t['u] -> 'u -> unit
 end
 
@@ -222,11 +224,20 @@ module Signal : sig
 
   (* The same, for a scan changing shared state in place: each change is
      [Trail.push]ed with what [undo] needs to undo it. *)
-  val scan_with_trail
+  val scan_with_trail_and_cutoff
     :  {S : Copy with type t = 's}
     -> {C : Copy with type t = (Reader.t =[req]=> 's * 'd)['k]}
     -> State.t
     -> Cutoff.t['d]
+    -> ('u -> unit)
+    -> 's
+    -> (Trail.t['u] -> 's -> C.t)
+    -> Handle.t['d]
+
+  val scan_with_trail
+    :  {S : Copy with type t = 's}
+    -> {C : Copy with type t = (Reader.t =[req]=> 's * 'd)['k]}
+    -> State.t
     -> ('u -> unit)
     -> 's
     -> (Trail.t['u] -> 's -> C.t)
@@ -258,10 +269,17 @@ module Signal : sig
     -> (emitter['d] -> C.t)
     -> Handle.t['d]
 
-  val scan_frame_with_trail
+  val scan_frame_with_trail_and_cutoff
     :  {C : Copy with type t = (Reader.t =[req]=> never)['k]}
     -> State.t
     -> Cutoff.t['d]
+    -> ('u -> unit)
+    -> (Trail.t['u] -> emitter['d] -> C.t)
+    -> Handle.t['d]
+
+  val scan_frame_with_trail
+    :  {C : Copy with type t = (Reader.t =[req]=> never)['k]}
+    -> State.t
     -> ('u -> unit)
     -> (Trail.t['u] -> emitter['d] -> C.t)
     -> Handle.t['d]

@@ -2,6 +2,7 @@
    forgotten, and are compacted away once they're half. [dropped] counts
    the entries compacted away. *)
 type t['u] = {
+  owner : ptr[Graph.Node_meta.t];
   entries : array['u];
   first : ptr[int];
   dropped : ptr[int];
@@ -15,21 +16,33 @@ implicit module Copy ['u] : Copy with type t = t['u] = struct
   let copy (x : t) = x
 end
 
-let create (undo : 'u -> unit) : t['u] =
-  {entries = [||]; first = Ptr.make 0; dropped = Ptr.make 0; undo = undo}
+let create (owner : ptr[Graph.Node_meta.t]) (undo : 'u -> unit) : t['u] = {
+  owner = owner;
+  entries = [||];
+  first = Ptr.make 0;
+  dropped = Ptr.make 0;
+  undo = undo;
+}
 
 let mark (t : t['u]) : int = Int.add t.dropped.* (Array.length t.entries)
 
-let push (t : t['u]) (u : 'u) = Array.push t.entries u
+let push (t : t['u]) (u : 'u) =
+  match Running.is_running t.owner with
+  | true -> Array.push t.entries u
+  | false ->
+    raise (Graph.Usage_error.Raised Graph.Usage_error.Outside_computation)
+
 let length (t : t['u]) = Int.sub (Array.length t.entries) t.first.*
 
 let rewind (t : t['u]) (mark : int) =
+  let target = Int.sub mark t.dropped.* in
+  (match Int.lt target t.first.* with
+   | true ->
+     raise
+       (Failure "Incr: internal error: trail rewound past a forgotten entry")
+   | false -> ());
   let loop _ =
-    match
-      Int.gt
-        (Array.length t.entries)
-        (Core.Int.max t.first.* (Int.sub mark t.dropped.*))
-    with
+    match Int.gt (Array.length t.entries) target with
     | false -> ()
     | true ->
       match Array.pop t.entries with

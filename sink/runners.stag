@@ -22,8 +22,8 @@ module Snap = struct
   type t['k] = {
     index : int;
     pending : option[ptr[Node_meta.t]];
-    (* The trail's mark when it was taken (scans'). *)
-    mark : int;
+    (* A scan's: its trail's mark when it was taken. *)
+    mark : option[int];
     frame : box['k];
   }
 end
@@ -113,7 +113,10 @@ module Snaps = struct
   (* The latest snapshot's trail mark (after a [restart] that restored
      one, that one's). *)
   let last_mark (s : t['k]) : int =
-    s.items.[Int.sub (Array.length s.items) 1].mark
+    match s.items.[Int.sub (Array.length s.items) 1].mark with
+    | Some m -> m
+    | None ->
+      raise (Failure "Incr: internal error: a scan's snapshot without a mark")
 
   let last (s : t['k]) : int =
     match Int.gt (Array.length s.items) s.first.* with
@@ -147,7 +150,7 @@ module Snaps = struct
       (p : ptr['k] @ local)
       (index : int)
       (pending : option[ptr[Node_meta.t]])
-      (mark : int)
+      (mark : option[int])
       (max : int) : bool =
     match Int.le max 0 with
     | true -> false
@@ -223,7 +226,7 @@ let value_runner
                 (index : int)
                 (pending : option[ptr[Node_meta.t]])
                 (max : int) =
-              Snaps.take {C} snaps p index pending 0 max
+              Snaps.take {C} snaps p index pending None max
 
             let last_snapshot (_ : ptr[C.t] @ local) = Snaps.last snaps
             let release (_ : ptr[C.t] @ local) = Snaps.drop_from {C} snaps 0
@@ -437,26 +440,10 @@ let bind_runner
             let dispose (p : ptr[k] @ local) = B.free p.*
           end : RUNNER)
 
-(* The trail's marks of a scan's restart points: the state (or frame) the
-   next epoch starts from, the one before it (a redo's), and whether runs
-   redo the last epoch from the one before. *)
-module Points = struct
-  type t['u] = {trail : Trail.t['u]; base_mark : ptr[int]; prev_mark : ptr[int]}
-
-  let create (trail : Trail.t['u]) : t['u] = {
-    trail = trail;
-    base_mark = Ptr.make (Trail.mark trail);
-    prev_mark = Ptr.make 0;
-  }
-
-  (* An epoch ended: the state it started from is the one before. *)
-  let advance (t : t['u]) =
-    t.prev_mark.* <- t.base_mark.*;
-    Trail.forget_before t.trail t.prev_mark.*;
-    t.base_mark.* <- Trail.mark t.trail
-
-  (* A redone epoch ended: the state before is unchanged. *)
-  let redone (t : t['u]) = t.base_mark.* <- Trail.mark t.trail
+(* A scan's restart point: the frame (or state) an epoch starts from, and
+   its trail's mark then, which restarting from it rewinds to. *)
+module Restart_point = struct
+  type t['p] = {point : 'p; mark : int}
 end
 
 (* A scan whose state is its frame, run each epoch until it emits. Restart
@@ -475,9 +462,11 @@ let scan_runner
             let mut co = C.copy body
             let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
             let frame_bytes = Handle.size_behind &co
-            let points = Points.create trail
-            let base : ptr[C.t] = Ptr.make body
-            let prev : ptr[option[C.t]] = Ptr.make None
+
+            let base : ptr[Restart_point.t[C.t]] =
+              Ptr.make {Restart_point.point = body; mark = Trail.mark trail}
+
+            let prev : ptr[option[Restart_point.t[C.t]]] = Ptr.make None
             (* Frames no longer needed, freed at the next start, where a
                free that raises changes nothing. *)
             let trash : array[C.t] = [||]
@@ -496,20 +485,18 @@ let scan_runner
             let mut redoing = false
 
             let fresh (p : ptr[C.t] @ local) =
-              match redoing with
-              | true ->
-                (match prev.* with
-                 | Some f -> replace {C} p (C.copy f)
-                 | None -> ());
-                Trail.rewind trail points.prev_mark.*;
+              match (redoing, prev.*) with
+              | true, Some from ->
+                replace {C} p (C.copy from.point);
+                Trail.rewind trail from.mark;
                 at_base <- false
-              | false ->
+              | _ ->
                 (match at_base with
                  | true -> ()
                  | false ->
-                   replace {C} p (C.copy base.*);
+                   replace {C} p (C.copy base.*.point);
                    at_base <- true);
-                Trail.rewind trail points.base_mark.*
+                Trail.rewind trail base.*.mark
 
             let start (p : ptr[k] @ local) (k : int) (why : Restart.t) =
               empty {C} trash;
@@ -534,18 +521,19 @@ let scan_runner
 
             (* The epoch emitted: the next starts from here. *)
             let advance (p : ptr[k] @ local) =
-              let next = C.copy p.* in
+              let next =
+                {Restart_point.point = C.copy p.*; mark = Trail.mark trail}
+              in
               (match redoing with
                | true ->
-                 Array.push trash base.*;
-                 redoing <- false;
-                 Points.redone points
+                 Array.push trash base.*.point;
+                 redoing <- false
                | false ->
                  (match prev.* with
-                  | Some f -> Array.push trash f
+                  | Some f -> Array.push trash f.point
                   | None -> ());
                  prev.* <- Some base.*;
-                 Points.advance points);
+                 Trail.forget_before trail base.*.mark);
               base.* <- next;
               at_base <- true;
               emitted <- true;
@@ -584,24 +572,28 @@ let scan_runner
                 (index : int)
                 (pending : Pending.t)
                 (max : int) =
-              Snaps.take {C} snaps p index pending (Trail.mark trail) max
+              Snaps.take {C} snaps p index pending (Some (Trail.mark trail)) max
 
             let last_snapshot (_ : ptr[k] @ local) =
               match snaps_stale with
               | true -> -1
               | false -> Snaps.last snaps
 
-            let release (_ : ptr[k] @ local) =
+            (* No restart point after the last epoch is kept, so the
+               frame and the trail are back at the point the next start
+               starts from. *)
+            let release (p : ptr[k] @ local) =
               empty {C} trash;
-              Snaps.drop_from {C} snaps 0
+              Snaps.drop_from {C} snaps 0;
+              fresh p
 
             let dispose (p : ptr[k] @ local) =
               empty {C} trash;
               Snaps.drop_from {C} snaps 0;
               C.free p.*;
-              C.free base.*;
+              C.free base.*.point;
               match prev.* with
-              | Some f -> C.free f
+              | Some f -> C.free f.point
               | None -> ()
           end : RUNNER)
 
@@ -623,10 +615,12 @@ let fold_runner
             let mut co = epoch (S.copy init)
             let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
             let frame_bytes = Handle.size_behind &co
-            let points = Points.create trail
+
             (* The state after the last epoch, and the one before it. *)
-            let state : ptr['s] = Ptr.make init
-            let prev : ptr[option['s]] = Ptr.make None
+            let state : ptr[Restart_point.t['s]] =
+              Ptr.make {Restart_point.point = init; mark = Trail.mark trail}
+
+            let prev : ptr[option[Restart_point.t['s]]] = Ptr.make None
             (* States no longer needed, freed at the next start. *)
             let trash : array['s] = [||]
             let snaps : Snaps.t[C.t] = Snaps.create ()
@@ -639,21 +633,17 @@ let fold_runner
             let mut redoing = false
 
             let fresh (p : ptr[C.t] @ local) =
+              let from =
+                match (redoing, prev.*) with
+                | true, Some s -> s
+                | _ -> state.*
+              in
               (match at_start with
                | true -> ()
                | false ->
-                 let from =
-                   match (redoing, prev.*) with
-                   | true, Some s -> s
-                   | _ -> state.*
-                 in
-                 replace {C} p (epoch (S.copy from));
+                 replace {C} p (epoch (S.copy from.point));
                  at_start <- true);
-              Trail.rewind
-                trail
-                (match redoing with
-                 | true -> points.prev_mark.*
-                 | false -> points.base_mark.*)
+              Trail.rewind trail from.mark
 
             let start (p : ptr[k] @ local) (k : int) (why : Restart.t) =
               empty {S} trash;
@@ -683,16 +673,16 @@ let fold_runner
               | Return (next, d) ->
                 (match redoing with
                  | true ->
-                   Array.push trash state.*;
-                   redoing <- false;
-                   Points.redone points
+                   Array.push trash state.*.point;
+                   redoing <- false
                  | false ->
                    (match prev.* with
-                    | Some s -> Array.push trash s
+                    | Some s -> Array.push trash s.point
                     | None -> ());
                    prev.* <- Some state.*;
-                   Points.advance points);
-                state.* <- next;
+                   Trail.forget_before trail state.*.mark);
+                state.* <-
+                  {Restart_point.point = next; mark = Trail.mark trail};
                 emitted <- true;
                 snaps_stale <- true;
                 Run.Done (Handle.set_cache cell (Node_value.Value d))
@@ -710,23 +700,25 @@ let fold_runner
                 (index : int)
                 (pending : Pending.t)
                 (max : int) =
-              Snaps.take {C} snaps p index pending (Trail.mark trail) max
+              Snaps.take {C} snaps p index pending (Some (Trail.mark trail)) max
 
             let last_snapshot (_ : ptr[k] @ local) =
               match snaps_stale with
               | true -> -1
               | false -> Snaps.last snaps
 
-            let release (_ : ptr[k] @ local) =
+            (* As [scan_runner]'s. *)
+            let release (p : ptr[k] @ local) =
               empty {S} trash;
-              Snaps.drop_from {C} snaps 0
+              Snaps.drop_from {C} snaps 0;
+              fresh p
 
             let dispose (p : ptr[k] @ local) =
               empty {S} trash;
               Snaps.drop_from {C} snaps 0;
               C.free p.*;
-              S.free state.*;
+              S.free state.*.point;
               match prev.* with
-              | Some s -> S.free s
+              | Some s -> S.free s.point
               | None -> ()
           end : RUNNER)

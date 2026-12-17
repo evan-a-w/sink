@@ -112,7 +112,6 @@ let%expect_test "a frame scan with shared state and a trail counts each input on
     let s =
       I.Signal.scan_frame_with_trail
         st
-        I.Cutoff.never
         (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
         (fun (trail : I.Trail.t[int]) (e : I.Signal.emitter[int]) ->
            fun (r : I.Reader.t) =>
@@ -143,7 +142,6 @@ let%expect_test "a state scan with shared state and a trail counts each input on
     let s =
       I.Signal.scan_with_trail
         st
-        I.Cutoff.never
         (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
         ()
         (fun (trail : I.Trail.t[int]) (_ : unit) ->

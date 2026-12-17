@@ -3,25 +3,23 @@ module I = Sink.Incr
 module H = Incr_harness.Review6_differential
 
 let%expect_test "review6 sweep, fresh oracle" =
-  H.no_expert.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 5; forward = 60} 100 1300 8;
-  H.sweep {H.Params.inputs = 2; cells = 8; forward = 80} 100 500 8;
-  H.sweep {H.Params.inputs = 3; cells = 12; forward = 50} 100 300 12;
-  H.sweep {H.Params.inputs = 5; cells = 24; forward = 30} 100 260 15;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = true} in
+  H.sweep opts {H.Params.inputs = 2; cells = 5; forward = 60} 100 1300 8;
+  H.sweep opts {H.Params.inputs = 2; cells = 8; forward = 80} 100 500 8;
+  H.sweep opts {H.Params.inputs = 3; cells = 12; forward = 50} 100 300 12;
+  H.sweep opts {H.Params.inputs = 5; cells = 24; forward = 30} 100 260 15;
   [%expect {|
-    checks=52957 non-values=20390 cycles=9521 aborts=1918 paused clean checks=70991 pokes=11289 refused=754 failing seeds=0
-    checks=27369 non-values=15080 cycles=5616 aborts=1122 paused clean checks=60941 pokes=5466 refused=324 failing seeds=0
-    checks=31778 non-values=11961 cycles=3652 aborts=1657 paused clean checks=142743 pokes=7421 refused=494 failing seeds=0
-    checks=62673 non-values=16211 cycles=4067 aborts=6522 paused clean checks=929224 pokes=17864 refused=1261 failing seeds=0
+    checks=53121 non-values=20480 cycles=9569 aborts=1888 paused clean checks=71049 pokes=11548 refused=744 failing seeds=0
+    checks=27289 non-values=15012 cycles=5621 aborts=1112 paused clean checks=60991 pokes=5602 refused=341 failing seeds=0
+    checks=31546 non-values=11892 cycles=3702 aborts=1571 paused clean checks=137092 pokes=7335 refused=457 failing seeds=0
+    checks=62784 non-values=15930 cycles=4043 aborts=6747 paused clean checks=903101 pokes=17718 refused=1093 failing seeds=0
     |}]
 
 let%expect_test "review6 sweep, experts" =
-  H.no_expert.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 6; forward = 60} 100 500 8;
-  H.sweep {H.Params.inputs = 4; cells = 16; forward = 40} 100 200 15;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = false} in
+  H.sweep opts {H.Params.inputs = 2; cells = 6; forward = 60} 100 500 8;
+  H.sweep opts {H.Params.inputs = 4; cells = 16; forward = 40} 100 200 15;
   [%expect {|
-    checks=21217 non-values=8635 cycles=4025 aborts=850 paused clean checks=38143 pokes=5010 refused=304 failing seeds=0
-    checks=26969 non-values=8770 cycles=2176 aborts=1745 paused clean checks=170213 pokes=5790 refused=334 failing seeds=0
+    checks=21124 non-values=8630 cycles=4018 aborts=826 paused clean checks=39436 pokes=4926 refused=288 failing seeds=0
+    checks=26785 non-values=8951 cycles=2212 aborts=1682 paused clean checks=178423 pokes=5896 refused=370 failing seeds=0
     |}]

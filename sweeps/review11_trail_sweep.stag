@@ -1,0 +1,41 @@
+module H = Incr_harness.Review7_differential
+
+(* Review 11 (compiled): review7's sheets with every scan keeping an
+   accumulator in shared state through a trail, adding to it between a
+   snapshot (a poll) and the following read, and checking it against its
+   own count at every step. A restore that doesn't rewind the trail fails
+   these (271 mismatches over 200 seeds). *)
+let go
+    (e : bool)
+    (replay : int)
+    (ps : H.Params.t)
+    (a : int)
+    (b : int)
+    (rounds : int) =
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = Bool.not e;
+    no_scan = false;
+    no_cancel = false;
+    trail_scans = true;
+    replay = replay;
+  } in
+  H.sweep opts ps a b rounds
+
+let%expect_test "trail scans, cancels, churn" =
+  go true 0 {H.Params.inputs = 3; cells = 10; forward = 40} 1000 1300 8;
+  go true 0 {H.Params.inputs = 2; cells = 14; forward = 85} 1300 1500 10;
+  go false 0 {H.Params.inputs = 4; cells = 16; forward = 60} 1500 1650 10;
+  [%expect {|
+    checks=25112 non-values=8408 cycles=4346 aborts=2565 paused clean checks=127947 pokes=6204 refused=259 cancels=11369 body cancels=716 trail mismatches=0 failing seeds=0
+    checks=31340 non-values=22401 cycles=10853 aborts=4563 paused clean checks=242972 pokes=7477 refused=258 cancels=19956 body cancels=616 trail mismatches=0 failing seeds=0
+    checks=26269 non-values=13746 cycles=5001 aborts=5023 paused clean checks=260452 pokes=6584 refused=155 cancels=18704 body cancels=623 trail mismatches=0 failing seeds=0
+    |}]
+
+let%expect_test "trail scans, replay" =
+  go true 5 {H.Params.inputs = 3; cells = 10; forward = 40} 2000 2200 8;
+  go false 3 {H.Params.inputs = 2; cells = 14; forward = 85} 2200 2350 10;
+  [%expect {|
+    checks=16927 non-values=5861 cycles=2967 aborts=2130 paused clean checks=100539 pokes=4905 refused=220 cancels=9445 body cancels=536 trail mismatches=0 failing seeds=0
+    checks=23590 non-values=17727 cycles=8048 aborts=4034 paused clean checks=186777 pokes=5961 refused=120 cancels=16938 body cancels=564 trail mismatches=0 failing seeds=0
+    |}]

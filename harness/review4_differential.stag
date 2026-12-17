@@ -15,10 +15,9 @@ module U = Incr_harness.Util
    Violations of the settled state are counted (the [settled] bug of
    review3_oracle.stag): none. *)
 
-let mut slice_limit = Ptr.make 200
-let total_slices = Ptr.make 0
-let cancels = Ptr.make 0
-let no_expert = Ptr.make false
+module Sweep_config = struct
+  type t = {slice_limit : int; no_expert : bool}
+end
 
 module Rng = struct
   type t = {seed : int}
@@ -81,7 +80,10 @@ let ref_any (ps : Params.t) (r : ptr[Rng.t]) (i : int) : int =
 let ref_earlier (ps : Params.t) (r : ptr[Rng.t]) (i : int) : int =
   Rng.next r (Int.add ps.inputs i)
 
-let make_formulas (ps : Params.t) (r : ptr[Rng.t]) : array[Formula.t] =
+let make_formulas
+    (opts : Sweep_config.t)
+    (ps : Params.t)
+    (r : ptr[Rng.t]) : array[Formula.t] =
   Array.init
     ps.cells
     (fun (i : int) ->
@@ -98,7 +100,7 @@ let make_formulas (ps : Params.t) (r : ptr[Rng.t]) : array[Formula.t] =
        | 17 | 18 -> Formula.Bind_deep (ref_earlier ps r i, ref_any ps r i)
        | 6 -> Formula.Div (ref_earlier ps r i, ref_earlier ps r i)
        | 7 ->
-         (match no_expert.* with
+         (match opts.no_expert with
           | true -> Formula.Add (ref_any ps r i, ref_any ps r i)
           | false -> Formula.Expert)
        | 9 | 10 -> Formula.Iferror (ref_any ps r i, Rng.next r 100)
@@ -542,17 +544,20 @@ module Totals = struct
     aborts : int;
     failures : int;
     clean_checks : int;
+    slices : int;
+    cancels : int;
   }
 end
 
 let run
     (totals : ptr[Totals.t])
+    (opts : Sweep_config.t)
     (ps : Params.t)
     (seed : int)
     (config : I.State.Config.t)
     (rounds : int) =
   let r = Ptr.make {Rng.seed = seed} in
-  let formulas = make_formulas ps r in
+  let formulas = make_formulas opts ps r in
   let st = I.State.create_with_config config in
   let armed = Ptr.make false in
   let values = Array.init ps.inputs (fun (_ : int) -> Rng.next r 100) in
@@ -735,7 +740,7 @@ let run
     | I.Value.Cycle -> "Cycle"
   in
   let fresh_check (_ : unit) =
-    match no_expert.* with
+    match opts.no_expert with
     | false -> ()
     | true ->
       let st2 = I.State.create () in
@@ -794,8 +799,8 @@ let run
      | _ -> ());
     let slices (_ : unit) =
       let loop (k : int) =
-        total_slices.* <- Int.add total_slices.* 1;
-        match Int.gt k slice_limit.* with
+        totals.*.slices <- Int.add totals.*.slices 1;
+        match Int.gt k opts.slice_limit with
         | true -> report ["too many slices"]
         | false ->
           (match I.State.is_stabilizing st with
@@ -829,7 +834,7 @@ let run
              | 5 ->
                (match Int.rem k 4 with
                 | 1 ->
-                  cancels.* <- Int.add cancels.* 1;
+                  totals.*.cancels <- Int.add totals.*.cancels 1;
                   I.State.cancel st;
                   check_invariants "cancelled"
                 | _ -> ())
@@ -952,7 +957,12 @@ let run
            " problems";
          ])
 
-let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
+let sweep_totals
+    (opts : Sweep_config.t)
+    (ps : Params.t)
+    (first : int)
+    (last : int)
+    (rounds : int) : Totals.t =
   let checkpointing = {
     I.State.Config.min_checkpoint_work = 1;
     max_checkpoint_frame_bytes = 4096;
@@ -974,14 +984,16 @@ let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
         aborts = 0;
         failures = 0;
         clean_checks = 0;
+        slices = 0;
+        cancels = 0;
       }
   in
   let loop (seed : int) =
     match Int.le seed last with
     | false -> ()
     | true ->
-      run totals ps seed checkpointing rounds;
-      run totals ps seed plain rounds;
+      run totals opts ps seed checkpointing rounds;
+      run totals opts ps seed plain rounds;
       loop (Int.add seed 1)
   in
   loop first;
@@ -1001,4 +1013,14 @@ let sweep (ps : Params.t) (first : int) (last : int) (rounds : int) =
          Int.to_string totals.*.clean_checks;
          " failing seeds=";
          Int.to_string totals.*.failures;
-       ])
+       ]);
+  totals.*
+
+let sweep
+    (opts : Sweep_config.t)
+    (ps : Params.t)
+    (first : int)
+    (last : int)
+    (rounds : int) =
+  let _ = sweep_totals opts ps first last rounds in
+  ()

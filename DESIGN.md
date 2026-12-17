@@ -472,6 +472,29 @@ staged `GRAPH` must keep its dynamic and compile-time-staged forms free
 of it (for the JS bootstrap); only the run-time-staged form may need it,
 in its own library.
 
+### Performance profile
+
+`bench/` holds fixed benchmarks, measured in instructions (callgrind).
+Instructions, by commit:
+
+| bench | a0cd889 (milestone 1) | a4a603d | 6861a8e | this |
+|---|---|---|---|---|
+| chain | 20.60G | 21.21G | 21.63G | 21.49G |
+| fan   |  9.89G | 10.20G | 10.44G | 10.39G |
+| bind  | 22.99G | 24.14G | 24.61G | 24.40G |
+
+From milestone 1 to round 9, about 5-7% more: per read and per step,
+the reader-token checks (`Running.reader`, `is_running`), saving the
+innermost step in `Running.step`, and `replay_now` (now skipped when
+`replay_every` is 0). These are a few loads each; their cost is the
+calls. About 60% of all instructions are the compiled runtime's per-call
+work (`stag_rt_shadow_push_frame`: header validation, zeroing the frame,
+indexing each slot; its memset; block-header validation): about 200k
+instructions per recomputed map, of which the scheduler's own logic is a
+small part. Inlining by hand doesn't help (a bigger function has a bigger
+frame, which costs per word): the fix is in the compiler (smaller frames,
+no per-call validation in optimized builds, inlining small functions).
+
 ### Known gaps
 
 - **Abandonment invalidates globally.** `abandon_stack` bumps `stale_at`
@@ -603,15 +626,21 @@ without checkpointing.
     operator the emitter was given to (raising otherwise), puts `d` in the
     emitter's slot and yields `Req.Emit`. incr.md's `emit_type :
     Stag.Type.t` argument isn't needed: the cell is typed by `'d`.
-    `Signal.scan_with_trail`/`scan_frame_with_trail` are the same for a
-    scan keeping large mutable state in `Shared.t` (which copies in O(1)):
-    its epochs `Trail.push` how to undo each change. The trail is the
-    runner's: every restart point (the state or frame after the last
-    epoch, the one before it, each snapshot) records the trail's mark when
-    it was taken, every restart rewinds to its restart point's mark, and
-    entries older than the state before the last epoch (the oldest restart
-    point) are forgotten. A failed epoch's snapshots are dropped: it
-    restarts from the epoch's start.
+    `Signal.scan_with_trail`/`scan_frame_with_trail` (and their
+    `_and_cutoff` forms) are the same for a scan keeping large mutable
+    state in `Shared.t` (which copies in O(1)): its epochs `Trail.push` how
+    to undo each change. The trail is the runner's, and only its scan's
+    body may push to it (`push` raises `Outside_computation` outside a
+    step of its owner). Every restart point (a `Restart_point.t`: the state
+    or frame after the last epoch, the one before it; and each snapshot)
+    records the trail's mark when it was taken, every restart rewinds to
+    its restart point's mark, and entries older than the state before the
+    last epoch (the oldest restart point) are forgotten: a rewind past them
+    is an internal error, not clamped. A failed epoch's snapshots are
+    dropped: it restarts from the epoch's start. A scan made unnecessary
+    (`release`) drops its snapshots and goes back to its next start's
+    restart point at once, rewinding its trail, so an abandoned epoch's
+    effects don't outlive it while the scan is unobserved.
     The deviations from incr.md, so: a frame scan's frame needs `Copy`
     (not only `Free`), as its restart point is a copy of it; and the
     explicit-state scan is new, for state too big to copy per epoch.

@@ -5,7 +5,6 @@ module H = Incr_harness.Review4_differential
    up to date by readers outside the cycle (and by Debug.is_clean) until the
    cycle settled. Found by the review5 sweep once cancels were added. *)
 let%expect_test "a cycle's members aren't clean while one is unsettled" =
-  H.no_expert.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 8; forward = 80} 215 215 8;
+  let opts = {H.Sweep_config.slice_limit = 100000; no_expert = true} in
+  H.sweep opts {H.Params.inputs = 2; cells = 8; forward = 80} 215 215 8;
   [%expect {| checks=74 non-values=27 cycles=24 aborts=13 paused clean checks=351 failing seeds=0 |}]

@@ -7,51 +7,89 @@ module H = Incr_harness.Review7_differential
    cells cancelling their own state's stabilization from their body, and a
    cancel at every paused slice that draws it. *)
 let%expect_test "review7 no scans, no cancels (polls only)" =
-  H.no_expert.* <- true;
-  H.no_scan.* <- true;
-  H.no_cancel.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = true;
+    no_scan = true;
+    no_cancel = true;
+    trail_scans = false;
+    replay = 0;
+  } in
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
   [%expect {| checks=604 non-values=327 cycles=76 aborts=21 paused clean checks=1764 pokes=62 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
 
 let%expect_test "review7 cancels, no scans" =
-  H.no_expert.* <- true;
-  H.no_scan.* <- true;
-  H.no_cancel.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = true;
+    no_scan = true;
+    no_cancel = false;
+    trail_scans = false;
+    replay = 0;
+  } in
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
   [%expect {| checks=667 non-values=345 cycles=100 aborts=50 paused clean checks=1933 pokes=64 refused=2 cancels=159 body cancels=15 failing seeds=0 |}]
 
 let%expect_test "review7 scans, no cancels" =
-  H.no_expert.* <- true;
-  H.no_scan.* <- false;
-  H.no_cancel.* <- true;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = true;
+    no_scan = false;
+    no_cancel = true;
+    trail_scans = false;
+    replay = 0;
+  } in
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
   [%expect {| checks=646 non-values=312 cycles=83 aborts=21 paused clean checks=2143 pokes=67 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
 
 let%expect_test "review7 everything" =
-  H.no_expert.* <- true;
-  H.no_scan.* <- false;
-  H.no_cancel.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = true;
+    no_scan = false;
+    no_cancel = false;
+    trail_scans = false;
+    replay = 0;
+  } in
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
   [%expect {| checks=658 non-values=334 cycles=91 aborts=48 paused clean checks=1625 pokes=71 refused=1 cancels=182 body cancels=9 failing seeds=0 |}]
 
 let%expect_test "review7 experts, everything" =
-  H.no_expert.* <- false;
-  H.no_scan.* <- false;
-  H.no_cancel.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 3; cells = 10; forward = 40} 1 8 8;
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = false;
+    no_scan = false;
+    no_cancel = false;
+    trail_scans = false;
+    replay = 0;
+  } in
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 40} 1 8 8;
   [%expect {| checks=711 non-values=364 cycles=191 aborts=70 paused clean checks=2889 pokes=75 refused=4 cancels=335 body cancels=23 failing seeds=0 |}]
 
 (* Cycle churn: few inputs, many cells, mostly forward references, so
    components are promoted to cycles, merged and split often. *)
 let%expect_test "review7 promotion churn" =
-  H.no_expert.* <- false;
-  H.no_scan.* <- false;
-  H.no_cancel.* <- false;
-  H.slice_limit.* <- 100000;
-  H.sweep {H.Params.inputs = 2; cells = 14; forward = 85} 100 109 10;
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = false;
+    no_scan = false;
+    no_cancel = false;
+    trail_scans = false;
+    replay = 0;
+  } in
+  H.sweep opts {H.Params.inputs = 2; cells = 14; forward = 85} 100 109 10;
   [%expect {| checks=1563 non-values=1083 cycles=502 aborts=75 paused clean checks=11460 pokes=377 refused=11 cancels=734 body cancels=11 failing seeds=0 |}]
+
+(* Review 11: scans keeping an accumulator in shared state through a
+   trail (see sweeps/review11_trail_sweep.stag). *)
+let%expect_test "review11 trail scans" =
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = true;
+    no_scan = false;
+    no_cancel = false;
+    trail_scans = true;
+    replay = 0;
+  } in
+  H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 40} 1 20 8;
+  [%expect {| checks=1709 non-values=742 cycles=376 aborts=163 paused clean checks=8212 pokes=245 refused=5 cancels=790 body cancels=29 trail mismatches=0 failing seeds=0 |}]

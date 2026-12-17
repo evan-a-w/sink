@@ -1,0 +1,25 @@
+module I = Sink.Incr
+
+let main =
+  let st = I.State.create () in
+  let v = I.Var.create st 0 in
+  let build (n : int) (x : I.t[int]) : I.t[int] =
+    match Int.equal n 0 with
+    | true -> x
+    | false ->
+      build
+        (Int.sub n 1)
+        (I.map x (fun (y : int) -> Int.rem (Int.add y 1) 1000003))
+  in
+  let top = build 1000 (I.Var.watch v) in
+  let o = I.Observer.create top in
+  let loop (i : int) =
+    match Int.lt i 100 with
+    | false -> ()
+    | true ->
+      I.Var.set v i;
+      I.State.stabilize st;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  print_endline (Int.to_string (I.Observer.value_exn o))
