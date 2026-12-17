@@ -1,0 +1,14 @@
+(* A read-only view of an array: [Graph]'s accessors return views, so the
+   arrays are changed only through the records holding them. Unlike
+   [read_only], which is deep, the elements are as mutable as ever (a view
+   of nodes reaches writable nodes). *)
+type t['a]
+
+val of_array : array['a] -> t['a]
+val length : t['a] -> int
+val get : t['a] -> int -> 'a
+val iter : ('a -> unit) -> t['a] -> unit
+val fold_left : ('b -> 'a -> 'b) -> 'b -> t['a] -> 'b
+
+(* A fresh array of its elements. *)
+val copy : t['a] -> array['a]

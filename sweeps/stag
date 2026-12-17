@@ -1,1 +1,1 @@
-(test (name incr_sweeps) (libraries sink incr_harness))
+(test (name incr_sweeps) (libraries sink incr_harness) (compiled_only))

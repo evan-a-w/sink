@@ -20,6 +20,10 @@ module Answer = Graph.Answer
 
 module Start = Graph.Start
 
+module Restart = Graph.Restart
+
+module Computed = Graph.Computed
+
 module Run = Graph.Run
 
 module Status = Graph.Status
@@ -273,13 +277,12 @@ let parents_stale (m : ptr[Node_meta.t]) =
            | None -> (Graph.computed_exn x).*.rerun <- true)
     m.*.parents
 
-(* Forces [m] to run from its start at its next step. *)
+(* Forces [m] to redo its last computation at its next step. *)
 let force_stale (m : ptr[Node_meta.t]) =
   match m.*.computed with
   | None -> ()
   | Some x ->
-    x.*.must_run <- true;
-    x.*.owed <- -1;
+    x.*.forced <- true;
     invalidated m.*.st;
     mark_stale m
 
@@ -349,7 +352,7 @@ let required_height_of
     (least : int) : int =
   Array.fold_left
     (fun acc (m : ptr[Node_meta.t]) ->
-       Array.fold_left
+       View.fold_left
          (fun acc (d : Dep.t) ->
             match Int.equal d.node.*.comp.*.id c.*.id with
             | true -> acc
@@ -450,7 +453,7 @@ let rebuild_heights (st : ptr[State_data.t]) =
            c.*.mark <- expanded;
            Array.iter
              (fun (m : ptr[Node_meta.t]) ->
-                Array.iter
+                View.iter
                   (fun (d : Dep.t) -> visit d.node.*.comp)
                   (Graph.deps m))
              c.*.members);
@@ -544,7 +547,7 @@ let adjust_heights (st : ptr[State_data.t]) (seeds : array[ptr[Component.t]]) =
    dependency's component if that made it necessary. *)
 let link (m : ptr[Node_meta.t]) (j : int) : option[ptr[Component.t]] =
   tick m.*.st;
-  let d = (Graph.deps m).[j].node in
+  let d = (View.get (Graph.deps m) j).node in
   let ps = d.*.parents in
   (Graph.computed_exn m).*.deps.[j] <-
     {Dep.node = d; parent_index = Array.length ps};
@@ -638,7 +641,7 @@ let became_necessary_members
          | true -> ()
          | false ->
            let stale_dep =
-             Array.fold_left
+             View.fold_left
                (fun acc (d : Dep.t) ->
                   match acc with
                   | true -> true
@@ -692,18 +695,18 @@ let became_necessary_members
               pushed again, so that it is finished before [t]. *)
            Array.iter
              (fun (x : ptr[Node_meta.t]) ->
-                let k = Array.length (Graph.deps x) in
+                let k = View.length (Graph.deps x) in
                 let each j =
                   match Int.lt j k with
                   | false -> ()
                   | true ->
-                    (match Int.lt (Graph.deps x).[j].parent_index 0 with
+                    (match Int.lt (View.get (Graph.deps x) j).parent_index 0 with
                      | false -> ()
                      | true ->
                        match link x j with
                        | Some dc -> dc.*.mark <- pushed
                        | None -> ());
-                    let dc = (Graph.deps x).[j].node.*.comp in
+                    let dc = (View.get (Graph.deps x) j).node.*.comp in
                     (match Int.equal dc.*.mark pushed with
                      | true -> Array.push work dc
                      | false -> ());
@@ -756,15 +759,15 @@ let drop_all (st : ptr[State_data.t]) =
                   | false -> set_stale x)
                | Node_state.Stale | Node_state.Verifying | Node_state.Running ->
                  ());
-              let k = Array.length (Graph.deps x) in
+              let k = View.length (Graph.deps x) in
               let each j =
                 match Int.lt j k with
                 | false -> ()
                 | true ->
-                  (match Int.ge (Graph.deps x).[j].parent_index 0 with
+                  (match Int.ge (View.get (Graph.deps x) j).parent_index 0 with
                    | false -> ()
                    | true ->
-                     match unlink x (Graph.deps x) j with
+                     match unlink x (Graph.computed_exn x).*.deps j with
                      | Some dc -> Array.push work dc
                      | None -> ());
                   each (Int.add j 1)
@@ -1126,7 +1129,7 @@ let merge_comps (st : ptr[State_data.t]) (comps : array[ptr[Component.t]]) =
                    | true -> support.* <- Int.sub support.* 1
                    | false -> ())
               x.*.parents;
-            Array.iter
+            View.iter
               (fun (d : Dep.t) ->
                  match
                    (Int.ge d.parent_index 0,
@@ -1249,8 +1252,8 @@ let note_read_out (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
 
 (* Splits [c] into the strongly connected components of its edges (with
    the running members' new reads), if they're several. Members computed as
-   if on a cycle run again (persistent operators are resumed; a running one
-   once it's done), and nodes verified against them in this stabilization
+   if on a cycle redo their computation (a running one once it's done),
+   and nodes verified against them in this stabilization
    are verified again. *)
 let split_comp (st : ptr[State_data.t]) (c : ptr[Component.t]) =
   Graph.set_needs_split c false;
@@ -1331,10 +1334,10 @@ let release_log (st : ptr[State_data.t]) (a : array[ptr[Node_meta.t]]) =
   Array.clear a;
   Array.push st.*.scratch.logs a
 
-(* [m]'s uncommitted reads are dropped. *)
-let drop_new_reads (m : ptr[Node_meta.t]) =
+(* [m]'s uncommitted reads are no longer edges: they are taken from it. *)
+let retract_new_reads (m : ptr[Node_meta.t]) : option[array[ptr[Node_meta.t]]] =
   (match
-     Array.fold_left
+     View.fold_left
        (fun acc (d : ptr[Node_meta.t]) ->
           match acc with
           | true -> true
@@ -1344,21 +1347,36 @@ let drop_new_reads (m : ptr[Node_meta.t]) =
    with
    | true -> want_split m.*.st m.*.comp
    | false -> ());
-  (match Int.gt (Array.length (Graph.new_reads m)) 0 with
+  (match Int.gt (View.length (Graph.new_reads m)) 0 with
    | true -> Graph.invalidate_out m.*.comp
    | false -> ());
   let x = Graph.computed_exn m in
-  match x.*.new_reads with
-  | Some a ->
-    x.*.new_reads <- None;
-    release_log m.*.st a
+  let log = x.*.new_reads in
+  x.*.new_reads <- None;
+  log
+
+let release_option (st : ptr[State_data.t]) (log : option[array[ptr[Node_meta.t]]]) =
+  match log with
+  | Some a -> release_log st a
+  | None -> ()
+
+(* [m]'s uncommitted reads are dropped. *)
+let drop_new_reads (m : ptr[Node_meta.t]) =
+  release_option m.*.st (retract_new_reads m)
+
+let drop_tentative (m : ptr[Node_meta.t]) =
+  let x = Graph.computed_exn m in
+  match x.*.tentative with
+  | Some t ->
+    x.*.tentative <- None;
+    release_log m.*.st t
   | None -> ()
 
 (* Puts [m] in the list of nodes whose handlers may run at the end of the
    stabilization. *)
 let note_changed (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  match Int.equal (Array.length (Graph.observer_entries m)) 0 with
+  match Int.equal (View.length (Graph.observer_entries m)) 0 with
   | true -> ()
   | false ->
     match Int.equal m.*.changed_mark st.*.changed_epoch with
@@ -1433,7 +1451,7 @@ let snapshot (m : ptr[Node_meta.t]) (pending : option[ptr[Node_meta.t]]) =
     match
       R.snapshot
         &R.co
-        (Array.length (Graph.new_reads m))
+        (View.length (Graph.new_reads m))
         pending
         st.*.config.max_checkpoints_per_node
     with
@@ -1475,7 +1493,7 @@ let pop (st : ptr[State_data.t]) =
    old ones if [m] is necessary, and raising its height if needed. *)
 let commit (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  let old = Graph.deps m in
+  let old = (Graph.computed_exn m).*.deps in
   let x = Graph.computed_exn m in
   let reads = log_of m in
   let old_reads = x.*.reads in
@@ -1587,10 +1605,10 @@ let become_clean (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
   set_state m Node_state.Clean;
   pop st;
   let stale =
-    match (Graph.computed_exn m).*.must_run with
+    match (Graph.computed_exn m).*.forced with
     | true -> true
     | false ->
-      Array.fold_left
+      View.fold_left
         (fun acc (d : Dep.t) ->
            match acc with
            | true -> true
@@ -1629,21 +1647,8 @@ let finish_running (m : ptr[Node_meta.t]) (changed : bool) =
 
 (* The running node [m] needs [d], whose read is recorded: [d] is brought up
    to date first if it isn't. If [d] waits on [m], that is a cycle, which
-   the reader learns by [answer]. *)
-let need_read (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) =
-  settle_read m d;
-  match is_clean d with
-  | true -> ()
-  | false ->
-    match classify m d with
-    | Read.Ready -> ()
-    | Read.Cycle -> found_cycle m.*.st d
-    | Read.Pending ->
-      set_stale d;
-      push m.*.st d
-
-(* Every edge is made here: one to a node of another state ends [m] with
-   [Foreign_state] instead. *)
+   the reader learns by [answer]. Every edge is made here: one to a node of
+   another state ends [m] with [Foreign_state] instead. *)
 let handle_need (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) (fresh : bool) =
   let st = m.*.st in
   match Int.equal d.*.st.*.id st.*.id with
@@ -1660,27 +1665,55 @@ let handle_need (m : ptr[Node_meta.t]) (d : ptr[Node_meta.t]) (fresh : bool) =
         | false -> ())
      | false -> ());
     record_read m d;
-    need_read m d
+    settle_read m d;
+    match is_clean d with
+    | true -> ()
+    | false ->
+      match classify m d with
+      | Read.Ready -> ()
+      | Read.Cycle -> found_cycle st d
+      | Read.Pending ->
+        set_stale d;
+        push st d
+
+(* The reads [m]'s verification walks: those of its abandoned computation
+   if it may resume after them, else its committed ones. *)
+let verified_reads (x : ptr[Computed.t]) : array[ptr[Node_meta.t]] =
+  match x.*.tentative with
+  | Some t -> t
+  | None -> x.*.reads
 
 (* Starts (re)computing [m], from its latest checkpoint taken before its
-   [k]th read (the first that changed), or from its start. A persistent
-   operator resumes where it is suspended, keeping the reads it made since
-   its epoch began (its committed reads, the last of which is the pending
-   [Need]). *)
-let start_running (m : ptr[Node_meta.t]) (k : int) =
+   [k]th read (the first that changed), or from its start; a forced one
+   redoes its last computation, from its start. *)
+let start_running_for (m : ptr[Node_meta.t]) (k : int) (why : Restart.t) =
   let st = m.*.st in
   st.*.stats.recomputes <- Int.add st.*.stats.recomputes 1;
   set_state m Node_state.Running;
-  (Graph.computed_exn m).*.cycle_answered <- false;
-  (Graph.computed_exn m).*.work <- 0;
   drop_new_reads m;
   let x = Graph.computed_exn m in
-  let nonrec k = Core.Int.min k x.*.owed in
-  x.*.must_run <- false;
+  x.*.cycle_answered <- false;
+  x.*.work <- 0;
+  x.*.at_poll <- false;
+  let reason =
+    match x.*.forced with
+    | true -> Restart.Redo
+    | false -> why
+  in
+  (* Verifying its tentative reads up to [k] checked those the abandoned
+     computation made after [owed]: it may resume after them. *)
+  let nonrec k =
+    match (x.*.forced, x.*.tentative) with
+    | true, _ -> -1
+    | false, Some _ -> k
+    | false, None -> Core.Int.min k x.*.owed
+  in
+  x.*.forced <- false;
   x.*.owed <- Core.Int.max_value;
   x.*.started_from <- k;
+  x.*.started_at <- Graph.fresh_stamp st;
   let copy_reads (n : int) =
-    let old = (Graph.computed_exn m).*.reads in
+    let old = verified_reads x in
     let loop i =
       match Int.lt i n with
       | false -> ()
@@ -1691,24 +1724,33 @@ let start_running (m : ptr[Node_meta.t]) (k : int) =
     loop 0
   in
   let module R = (val runner_exn m : RUNNER) in
-  match R.start &R.co k with
-  | Start.Fresh -> ()
+  match R.start &R.co k reason with
+  | Start.Fresh -> drop_tentative m
   | Start.Restored (prefix, pending) ->
     st.*.stats.restores <- Int.add st.*.stats.restores 1;
     copy_reads prefix;
+    drop_tentative m;
     match pending with
     | Some d -> handle_need m d false
     | None -> ()
 
+let start_running (m : ptr[Node_meta.t]) (k : int) =
+  start_running_for m k Restart.Continue
+
 let run_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
   let module R = (val runner_exn m : RUNNER) in
-  match Running.step m (fun _ -> R.step &R.co) with
+  let r = Running.step m (fun _ -> R.step &R.co) in
+  let x = Graph.computed_exn m in
+  x.*.at_poll <-
+    (match r with
+     | Run.Poll | Run.Checkpoint -> true
+     | Run.Need _ | Run.Done _ -> false);
+  match r with
   | Run.Need d -> handle_need m d true
   | Run.Checkpoint -> snapshot m None
   | Run.Poll ->
-    (let x = Graph.computed_exn m in
-     x.*.work <- Int.add x.*.work 1;
+    (x.*.work <- Int.add x.*.work 1;
      match wants_checkpoint m with
      | true -> snapshot m None
      | false -> ())
@@ -1719,14 +1761,23 @@ let run_step (m : ptr[Node_meta.t]) =
    brought up to date first. *)
 let verify_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
-  let i = (Graph.computed_exn m).*.verify_index in
-  let reads = (Graph.computed_exn m).*.reads in
-  match Int.ge i (Graph.computed_exn m).*.owed with
+  let x = Graph.computed_exn m in
+  let i = x.*.verify_index in
+  let reads = verified_reads x in
+  let past_owed =
+    match x.*.forced with
+    | true -> true
+    | false ->
+      match x.*.tentative with
+      | Some _ -> Int.ge i (Array.length reads)
+      | None -> Int.ge i x.*.owed
+  in
+  match past_owed with
   | true -> start_running m i
   | false ->
     match Int.lt i (Array.length reads) with
     | false ->
-      (Graph.computed_exn m).*.verified_at <- st.*.verify_epoch;
+      x.*.verified_at <- st.*.verify_epoch;
       become_clean st m
     | true ->
       let c = reads.[i] in
@@ -1735,21 +1786,34 @@ let verify_step (m : ptr[Node_meta.t]) =
       match classify m c with
       | Read.Ready ->
         (note_read_out m c;
+         (* A changed read continues; a cycle formed around it since
+            redoes. *)
          let changed =
-           match
-             Int.gt c.*.changed_at (Graph.computed_exn m).*.recomputed_at
-           with
-           | true -> true
-           | false ->
-             (* [m] joined [c]'s cycle since it ran. *)
-             match same_cycle m c with
-             | true -> Bool.not (Graph.computed_exn m).*.cycle_answered
-             | false -> false
+           match x.*.tentative with
+           | Some _ ->
+             (* Read by the abandoned computation (its prefix verified
+                unchanged before it started). *)
+             (match Int.gt c.*.changed_at x.*.started_at with
+              | true -> Some Restart.Continue
+              | false ->
+                match same_cycle m c with
+                | true -> Some Restart.Redo
+                | false -> None)
+           | None ->
+             match Int.gt c.*.changed_at x.*.recomputed_at with
+             | true -> Some Restart.Continue
+             | false ->
+               match same_cycle m c with
+               | true ->
+                 (match x.*.cycle_answered with
+                  | true -> None
+                  | false -> Some Restart.Redo)
+               | false -> None
          in
          match changed with
-         | true -> start_running m i
-         | false -> (Graph.computed_exn m).*.verify_index <- Int.add i 1)
-      | Read.Cycle -> start_running m i
+         | Some why -> start_running_for m i why
+         | None -> (Graph.computed_exn m).*.verify_index <- Int.add i 1)
+      | Read.Cycle -> start_running_for m i Restart.Redo
       | Read.Pending ->
         set_stale c;
         push st c
@@ -1764,9 +1828,8 @@ let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
        match Int.lt (Graph.computed_exn m).*.recomputed_at 0 with
        | true -> start_running m (-1)
        | false ->
-         let x = Graph.computed_exn m in
-         match x.*.must_run with
-         | true -> start_running m x.*.owed
+         match (Graph.computed_exn m).*.forced with
+         | true -> start_running m (-1)
          | false ->
            set_state m Node_state.Verifying;
            (Graph.computed_exn m).*.verify_index <- 0)
@@ -1834,7 +1897,7 @@ let end_stabilization (st : ptr[State_data.t]) =
   Array.iter
     (fun (m : ptr[Node_meta.t]) ->
        let now = Int.gt m.*.changed_at since in
-       let entries = Array.copy (Graph.observer_entries m) in
+       let entries = View.copy (Graph.observer_entries m) in
        Array.iter
          (fun (e : ptr[Observer_entry.t]) ->
             let hs = e.*.handlers in
@@ -1864,10 +1927,10 @@ let end_stabilization (st : ptr[State_data.t]) =
   | Some e -> raise e
 
 (* Abandons the computations on the stack, leaving the graph at a
-   consistent point. A computation that can rewind forgets its uncommitted
-   reads and the snapshots taken after the read it started from, and owes a
-   rerun from there; a persistent operator keeps the reads it made,
-   committed, and is resumed. *)
+   consistent point. A running computation's uncommitted reads are
+   dropped, and it owes a rerun from the read it started from. If it took
+   snapshots since, its reads up to the last are kept as tentative: its
+   next verification checks them too, and resumes there if none changed. *)
 let abandon_stack (st : ptr[State_data.t]) =
   st.*.verify_epoch <- Graph.fresh_stamp st;
   invalidated st;
@@ -1880,9 +1943,40 @@ let abandon_stack (st : ptr[State_data.t]) =
       (match m.*.state with
        | Node_state.Running ->
          let x = Graph.computed_exn m in
-         drop_new_reads m;
+         (* Its progress since its last snapshot is kept for the next
+            stabilization, if it is suspended where it may be taken. *)
+         (match (x.*.at_poll, x.*.rerun, Int.gt x.*.work 0) with
+          | true, false, true -> snapshot m None
+          | _ -> ());
+         let log = retract_new_reads m in
          let module R = (val x.*.runner : RUNNER) in
-         R.forget_after &R.co x.*.started_from;
+         (* Its snapshots are of this computation (those after where it
+            started were dropped), so its reads up to the last are those
+            a resume from it relies on: valid while none has changed
+            since, unless one changed while it ran ([rerun]). *)
+         let last =
+           match x.*.rerun with
+           | true -> -1
+           | false -> R.last_snapshot &R.co
+         in
+         drop_tentative m;
+         (match Int.ge last 0 with
+          | false -> release_option st log
+          | true ->
+            let reads =
+              match log with
+              | Some a -> a
+              | None -> [||]
+            in
+            let trim _ =
+              match Int.gt (Array.length reads) last with
+              | false -> ()
+              | true ->
+                let _ = Array.pop reads in
+                trim ()
+            in
+            trim ();
+            x.*.tentative <- Some reads);
          x.*.owed <- Core.Int.min x.*.owed x.*.started_from
        | Node_state.Clean | Node_state.Stale | Node_state.Verifying -> ());
       set_stale m;
@@ -2022,14 +2116,16 @@ let remove_observer_entry (st : ptr[State_data.t]) (e : ptr[Observer_entry.t]) =
           last.*.index <- e.*.index
         | false -> ())
      | None -> ());
-    let es = Graph.observer_entries m in
-    (match Array.pop es with
-     | Some last ->
-       (match Int.lt e.*.node_index (Array.length es) with
-        | true ->
-          es.[e.*.node_index] <- last;
-          last.*.node_index <- e.*.node_index
-        | false -> ())
+    (match m.*.observer_entries with
+     | Some es ->
+       (match Array.pop es with
+        | Some last ->
+          (match Int.lt e.*.node_index (Array.length es) with
+           | true ->
+             es.[e.*.node_index] <- last;
+             last.*.node_index <- e.*.node_index
+           | false -> ())
+        | None -> ())
      | None -> ());
     m.*.observers <- Int.sub m.*.observers 1;
     let c = m.*.comp in

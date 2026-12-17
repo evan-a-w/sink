@@ -1,8 +1,8 @@
 (* Self-adjusting computations whose node bodies are coroutines: see
    DESIGN.md. *)
 
-(* Its constructors are internal (compiler-gaps.md G2 keeps [req]
-   from being abstract). *)
+(* What a body yields to the scheduler. Its constructors are internal:
+   [req] can't be abstract yet (compiler-gaps.md G3). *)
 module Req = Graph.Req
 
 type req = Req.t
@@ -26,7 +26,7 @@ module Cutoff : sig
 
   val never : t['a]
   val always : t['a]
-  val of_equal : ('a @ local -> 'a @ local -> bool) -> t['a]
+  val of_equal : ('a @ local read_only -> 'a @ local read_only -> bool) -> t['a]
   val equal : {E : Eq} -> t[E.t]
 end
 
@@ -124,6 +124,15 @@ module Node_options : sig
   val default : unit -> t['a]
 end
 
+(* A node computed by a body. The body contract (for every body: [map]'s
+   functions, [bind]'s, scans' epochs): a body may run again, from its
+   start or from a checkpoint, at any point where it suspends (a read, a
+   checkpoint or a poll), when a stabilization is cancelled, an exception
+   escapes it, a cycle forms or breaks around it, or a read changes. So it
+   must compute only from what it reads through Incr and its captures, and
+   must not have effects a restart doesn't undo (global counters, logging,
+   writes to shared state except through a [Trail] it rewinds). Effects
+   belong in observers' handlers, which run once per stabilization. *)
 val node_with_options
   :  {C : Copy with type t = (unit =[req]=> 'a)['k]}
   -> State.t
@@ -168,10 +177,36 @@ module Clock : sig
   val step_function : t -> 'a -> list[int * 'a] -> Handle.t['a]
 end
 
-(* Latest-value scans: a node whose value is the latest output of a
-   persistent operator. Not a delta stream: dependents see only the latest
-   output. *)
+(* Latest-value scans: nodes whose output depends on their earlier ones.
+   Dependents see only the latest output. An epoch runs when something
+   the last one read changed; like any body, it may be restarted (by a
+   cancel, an exception, a cycle or a forced rerun), so it must not have
+   effects outside its state except ones it undoes on a restart ([Trail]).
+   A redo of an epoch (when a cycle forms or breaks around it) starts from
+   the state before it. *)
 module Signal : sig
+  (* Each epoch is [epoch]'s body, given a copy of the state, returning
+     the next state and its output. It must not change the state it is
+     given in place, and must return a state it doesn't capture (hand out
+     [copy s]) unless the state's [Free] is trivial: a persistent value, or
+     [Shared.t] data changed through a [Trail], costs nothing to copy. *)
+  val scan_with_cutoff
+    :  {S : Copy with type t = 's}
+    -> {C : Copy with type t = (unit =[req]=> 's * 'd)['k]}
+    -> State.t
+    -> Cutoff.t['d]
+    -> 's
+    -> ('s -> C.t)
+    -> Handle.t['d]
+
+  val scan
+    :  {S : Copy with type t = 's}
+    -> {C : Copy with type t = (unit =[req]=> 's * 'd)['k]}
+    -> State.t
+    -> 's
+    -> ('s -> C.t)
+    -> Handle.t['d]
+
   type emitter['a]
 
   implicit module Emitter_copy ['a] : Copy with type t = emitter['a]
@@ -180,18 +215,45 @@ module Signal : sig
      operator the emitter was given to. *)
   val emit : emitter['a] -> 'a -> (unit =[req]=> unit)[_ : Copy]
 
-  val scan_with_cutoff
+  (* A scan whose state is its frame: the coroutine runs for the node's
+     whole life, each epoch until it [emit]s. Each epoch that emits costs a
+     copy of the frame (its restart point). *)
+  val scan_frame_with_cutoff
     :  {C : Copy with type t = (unit =[req]=> never)['k]}
     -> State.t
     -> Cutoff.t['d]
     -> (emitter['d] -> C.t)
     -> Handle.t['d]
 
-  val scan
+  val scan_frame
     :  {C : Copy with type t = (unit =[req]=> never)['k]}
     -> State.t
     -> (emitter['d] -> C.t)
     -> Handle.t['d]
+end
+
+(* An undo log for scans keeping large mutable state in [Shared.t]: each
+   change pushes how to undo it, each epoch's state keeps the [mark] it
+   started at, and each epoch first [rewind]s to its mark, undoing what an
+   interrupted or redone epoch did. Copying a trail aliases it. *)
+module Trail : sig
+  type t['u]
+
+  implicit module Copy ['u] : Copy with type t = t['u]
+
+  val create : unit -> t['u]
+
+  (* The position after the entries pushed so far. *)
+  val mark : t['u] -> int
+  val push : t['u] -> 'u -> unit
+
+  (* Undoes (newest first) and removes the entries pushed since [mark]. *)
+  val rewind : t['u] -> int -> ('u -> unit) -> unit
+
+  (* Frees the entries before [mark]: nothing rewinds past it any more.
+     For a scan, that is the mark of the state before the one its epoch
+     started from, as a redo of the last epoch starts from that state. *)
+  val forget_before : t['u] -> int -> unit
 end
 
 module Expert : sig

@@ -1,0 +1,50 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* A scan reading a dependency that is transiently in error ends for good
+   ("an exception ends it"), though with [base] it could restart the epoch
+   from its start once the dependency recovers, as a value node does. *)
+let%expect_test "a scan never recovers from a transient error of its input" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let d =
+    I.map wx (fun v ->
+      match Int.equal v 0 with
+      | true -> raise (Failure "zero")
+      | false -> v)
+  in
+  let s =
+    I.Signal.scan_frame
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (total : int) =
+             let v = yield_from (I.read d) () in
+             let nonrec total = Int.add total v in
+             yield_from (I.Signal.emit e total) ();
+             loop total
+           in
+           loop 0)
+  in
+  let n = I.map d (fun v -> Int.mul v 10) in
+  let os = I.Observer.create s in
+  let on = I.Observer.create n in
+  U.stabilize st;
+  U.print_obs "s" os;
+  I.Var.set x 0;
+  U.stabilize st;
+  U.print_obs "s" os;
+  U.print_obs "n" on;
+  I.Var.set x 2;
+  U.stabilize st;
+  U.print_obs "s" os;
+  U.print_obs "n" on;
+  [%expect {|
+    s = 1
+    s = Error: zero
+    n = Error: zero
+    s = 3
+    n = 20
+    |}]

@@ -2,12 +2,11 @@ module I = Sink.Incr
 
 module U = Incr_harness.Util
 
-(* Review 5. A scan whose body asks for a node of another state (here
-   directly, as [Req]'s constructors are visible, compiler-gaps G2) is ended
-   with [Foreign_state], and no longer waits on it: every edge, including a
-   persistent operator's pending [Need] on its next run, is checked where
-   it is made ([Scheduler.handle_need]). *)
-let%expect_test "a scan's Need of another state's node ends it, and isn't linked later" =
+(* Review 5. A scan whose body reads a node of another state fails that
+   epoch with [Foreign_state], without an edge to it: every edge is
+   checked where it is made ([Scheduler.handle_need]). Its next epoch
+   starts from the last that emitted. *)
+let%expect_test "a scan's Need of another state's node fails its epoch, and isn't linked" =
   let a = I.State.create () in
   let b = I.State.create () in
   let input = I.Var.create a 1 in
@@ -15,14 +14,14 @@ let%expect_test "a scan's Need of another state's node ends it, and isn't linked
   let foreign_var = I.Var.create b 7 in
   let foreign = I.Var.watch foreign_var in
   let s =
-    I.Signal.scan
+    I.Signal.scan_frame
       a
       (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
            let loop _ =
              let x = yield_from (I.read wi) () in
              (match Int.equal x 5 with
-              | true -> yield I.Req.Need (Sink.Handle.meta foreign)
+              | true -> let _ = yield_from (I.read foreign) () in ()
               | false -> ());
              yield_from (I.Signal.emit e x) ();
              loop ()
@@ -60,7 +59,7 @@ let%expect_test "a scan's Need of another state's node ends it, and isn't linked
   [%expect {|
     s = 1
     s = Error: Foreign_state
-    s = Error: Foreign_state
+    s = 6
     b's var necessary (b has no observer): false
     invariants of a:
     invariants of b:

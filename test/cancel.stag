@@ -166,8 +166,6 @@ let%expect_test "handlers see changes made by a cancelled stabilization" =
     read x=1
     work 0
     slice: incomplete; stabilizing=true
-    read x=1
-    work 0
     work 1
     work 2
     fast: 20
@@ -202,7 +200,8 @@ let%expect_test "a cancelled computation resumes from a checkpoint before its ch
     recomputes=1 restores=0 snapshots=2 cycles=0
     |}];
   (* A change to [y]: the computation restarts from the checkpoint at [y],
-     is cancelled after it, and resumes from there again. *)
+     is cancelled at its poll (snapshotted there), and resumes from the
+     poll. *)
   I.Var.set y 5;
   slice st 4;
   I.State.cancel st;
@@ -213,13 +212,13 @@ let%expect_test "a cancelled computation resumes from a checkpoint before its ch
   [%expect {|
     after y
     slice: incomplete; stabilizing=true
-    after y
     polled
     n = 153
-    recomputes=3 restores=2 snapshots=4 cycles=0
+    recomputes=3 restores=2 snapshots=3 cycles=0
     |}];
-  (* Cancelled after a change to [x] (its first read), the checkpoints
-     taken since are forgotten: it restarts from its start. *)
+  (* Cancelled after a change to [x] (its first read), the computation
+     restarted from its start keeps its progress to the poll: its reads
+     there haven't changed since it started. *)
   I.Var.set x 7;
   slice st 4;
   I.Var.set z 0;
@@ -231,8 +230,6 @@ let%expect_test "a cancelled computation resumes from a checkpoint before its ch
     after x
     after y
     slice: incomplete; stabilizing=true
-    after x
-    after y
     polled
     n = 750
     |}]

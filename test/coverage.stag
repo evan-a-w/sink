@@ -186,7 +186,7 @@ let%expect_test "streams and expert nodes under fuel" =
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let sum =
-    I.Signal.scan
+    I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
@@ -278,7 +278,7 @@ let%expect_test "a stream recovers when its cycle is broken" =
          | false -> ws)
   in
   let s =
-    I.Signal.scan
+    I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>

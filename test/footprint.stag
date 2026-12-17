@@ -33,9 +33,9 @@ let%expect_test "words per node" =
   show "node reading two" (I.Debug.words body);
   let _ = I.Observer.value_exn ob in
   [%expect {|
-    unobserved var: 36
-    var read by three nodes: 42
-    map: 64
-    map2: 67
-    node reading two: 67
+    unobserved var: 39
+    var read by three nodes: 47
+    map: 83
+    map2: 83
+    node reading two: 83
     |}]

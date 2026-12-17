@@ -53,12 +53,13 @@ end
 module Cutoff = struct
   (* [true] when the new value is equal to the old one, so dependents need not
      be recomputed. *)
-  type t['a] = 'a @ local -> 'a @ local -> bool
+  type t['a] = 'a @ local read_only -> 'a @ local read_only -> bool
 end
 
 (* What a node's body yields to the scheduler. [Poisoned d]: the body can't
-   go on, as its dependency [d] is on a cycle; a persistent operator stays
-   suspended there until [d] recovers. *)
+   go on, as its dependency [d] is on a cycle: its node is [Cycle] until
+   [d] recovers, and then computes again (a scan: its epoch, from where it
+   started). *)
 module Req = struct
   type t =
     | Need of ptr[Node_meta.t]
@@ -79,12 +80,21 @@ module Answer = struct
   type t = Ready | Cycle
 end
 
-(* Where a (re)computation starts: from the body's start (a persistent
-   operator's: its current epoch's start), or from a checkpoint taken when
-   [prefix] reads had been made, its body suspended on [Need pending] (or
-   on an explicit checkpoint, [None]). *)
+(* Where a (re)computation starts: from the body's start (a scan's: its
+   epoch's start), or from a checkpoint taken when [prefix] reads had been
+   made, its body suspended on [Need pending] (or on an explicit
+   checkpoint, [None]). *)
 module Start = struct
   type t = Fresh | Restored of int * option[ptr[Node_meta.t]]
+end
+
+(* Why a computation starts. [Continue]: something it read changed, or its
+   last computation was abandoned or is its first. [Redo]: its last
+   computation's result is invalid though no read changed (a cycle formed
+   or broke around it, or its runner was replaced), so a scan redoes its
+   last epoch rather than starting another. *)
+module Restart = struct
+  type t = Continue | Redo
 end
 
 (* The [Need] a checkpointed body is suspended on, if any. *)
@@ -101,13 +111,16 @@ end
 
 (* A node's computation, type-erased. The frame [co] is held inline; its
    checkpoints are kept by the runner itself, as their type is [k]. Every
-   computation can restart from its start (or a checkpoint): a persistent
-   operator's start is its current epoch's. *)
+   computation can restart from its start (or a checkpoint): a scan's start
+   is its epoch's. *)
 module type RUNNER = sig
   type k : unsized
   val mut co : k
   val frame_bytes : int
-  val start : ptr[k] @ local -> int -> Start.t
+
+  (* Starts from the latest snapshot taken at or before the [k]th read, or
+     from the start, dropping the snapshots after it. *)
+  val start : ptr[k] @ local -> int -> Restart.t -> Start.t
   val step : ptr[k] @ local -> Run.t
 
   (* Ends the computation, which asked for something it can't have, with
@@ -116,9 +129,8 @@ module type RUNNER = sig
   (* Whether the snapshot was kept. *)
   val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> bool
 
-  (* Drops the snapshots taken after the [k]th read: the computation that
-     took them was abandoned, its reads from the [k]th on uncommitted. *)
-  val forget_after : ptr[k] @ local -> int -> unit
+  (* The read index of the latest snapshot kept (-1: none). *)
+  val last_snapshot : ptr[k] @ local -> int
 
   (* Frees the frame and snapshots of a runner being replaced: it is not used
      again. *)
@@ -207,16 +219,24 @@ module Computed = struct
     (* Its current or last computation was answered [Cycle]: its value
        assumed it is on a cycle. *)
     cycle_answered : bool;
-    (* It runs at its next step, without verifying its reads, from
-       [owed]. *)
-    must_run : bool;
+    (* It runs at its next step from its start, without verifying its
+       reads, as a [Restart.Redo]. *)
+    forced : bool;
     (* It runs again from its [owed]th read at the latest, even if no read
-       changed (-1: its start; none owed: max): a computation from there was
-       abandoned, or it was forced. *)
+       changed (none owed: max): a computation from there was abandoned. *)
     owed : int;
+    (* The reads of its last abandoned computation, up to its last
+       snapshot, while that snapshot may be resumed from: valid while none
+       changed after [started_at]. *)
+    tentative : option[array[ptr[Node_meta.t]]];
     (* The read the current (or last) computation started from (-1: its
        start). *)
     started_from : int;
+    (* The stamp its running computation started at. *)
+    started_at : int;
+    (* Its running computation is suspended at a poll: a snapshot there
+       needs nothing pending. *)
+    at_poll : bool;
     verify_index : int;
     work : int;
     (* The last stabilization in which a node outside its cycle read it. *)
@@ -524,30 +544,30 @@ let no_deps : array[Dep.t] = [||]
 let no_reads : array[ptr[Node_meta.t]] = [||]
 let no_entries : array[ptr[Observer_entry.t]] = [||]
 
-(* A node's dependencies, for reading: a leaf's is a shared empty array, so
-   these arrays are changed only through [computed_exn]. *)
-let deps (m : ptr[Node_meta.t]) : array[Dep.t] =
+(* A node's dependencies, for reading (written only through
+   [computed_exn]). *)
+let deps (m : ptr[Node_meta.t]) : View.t[Dep.t] =
   match m.*.computed with
-  | Some c -> c.*.deps
-  | None -> no_deps
+  | Some c -> View.of_array c.*.deps
+  | None -> View.of_array no_deps
 
-let reads (m : ptr[Node_meta.t]) : array[ptr[Node_meta.t]] =
+let reads (m : ptr[Node_meta.t]) : View.t[ptr[Node_meta.t]] =
   match m.*.computed with
-  | Some c -> c.*.reads
-  | None -> no_reads
+  | Some c -> View.of_array c.*.reads
+  | None -> View.of_array no_reads
 
-let new_reads (m : ptr[Node_meta.t]) : array[ptr[Node_meta.t]] =
+let new_reads (m : ptr[Node_meta.t]) : View.t[ptr[Node_meta.t]] =
   match m.*.computed with
   | Some c ->
     (match c.*.new_reads with
-     | Some a -> a
-     | None -> no_reads)
-  | None -> no_reads
+     | Some a -> View.of_array a
+     | None -> View.of_array no_reads)
+  | None -> View.of_array no_reads
 
-let observer_entries (m : ptr[Node_meta.t]) : array[ptr[Observer_entry.t]] =
+let observer_entries (m : ptr[Node_meta.t]) : View.t[ptr[Observer_entry.t]] =
   match m.*.observer_entries with
-  | Some es -> es
-  | None -> no_entries
+  | Some es -> View.of_array es
+  | None -> View.of_array no_entries
 
 let cycle_exn (c : ptr[Component.t]) : ptr[Cycle_data.t] =
   match c.*.cycle with
@@ -651,9 +671,12 @@ let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
              verified_at = -1;
              rerun = false;
              cycle_answered = false;
-             must_run = false;
+             forced = false;
              owed = Core.Int.max_value;
+             tentative = None;
              started_from = -1;
+             started_at = -1;
+             at_poll = false;
              verify_index = 0;
              work = 0;
              read_out_at = -1;

@@ -12,11 +12,11 @@ let%expect_test "review6 two states, fresh oracle" =
   H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 4 8;
   [%expect {|
     checks=277 non-values=51 cycles=35 aborts=15 paused clean checks=427 pokes=114 refused=12 failing seeds=0
-    checks=308 non-values=80 cycles=29 aborts=18 paused clean checks=713 pokes=83 refused=6 failing seeds=0
+    checks=307 non-values=82 cycles=30 aborts=18 paused clean checks=714 pokes=83 refused=6 failing seeds=0
     |}]
 
 let%expect_test "review6 two states, experts" =
   H.no_expert.* <- false;
   H.slice_limit.* <- 100000;
   H.sweep {H.Params.inputs = 3; cells = 10; forward = 40} 1 4 8;
-  [%expect {| checks=293 non-values=46 cycles=18 aborts=12 paused clean checks=570 pokes=95 refused=3 failing seeds=0 |}]
+  [%expect {| checks=299 non-values=44 cycles=14 aborts=7 paused clean checks=606 pokes=99 refused=5 failing seeds=0 |}]

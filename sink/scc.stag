@@ -16,15 +16,15 @@ let same (a : ptr[Node_meta.t]) (b : ptr[Node_meta.t]) = Int.equal a.*.id b.*.id
 let edge_count (x : ptr[Node_meta.t]) =
   match x.*.state with
   | Node_state.Running ->
-    Int.add (Array.length (Graph.deps x)) (Array.length (Graph.new_reads x))
+    Int.add (View.length (Graph.deps x)) (View.length (Graph.new_reads x))
   | Node_state.Clean | Node_state.Stale | Node_state.Verifying ->
-    Array.length (Graph.deps x)
+    View.length (Graph.deps x)
 
 let edge (x : ptr[Node_meta.t]) (i : int) =
-  let k = Array.length (Graph.deps x) in
+  let k = View.length (Graph.deps x) in
   match Int.lt i k with
-  | true -> (Graph.deps x).[i].node
-  | false -> (Graph.new_reads x).[Int.sub i k]
+  | true -> (View.get (Graph.deps x) i).node
+  | false -> (View.get (Graph.new_reads x) (Int.sub i k))
 
 (* Tarjan's algorithm from each of [roots], over the nodes [within] admits
    and the edges between them: the strongly connected components,

@@ -205,8 +205,8 @@ node of a strongly connected component is `Cycle`.
   as is, without recomputing it; one that is `Stale` is brought up to date.
 - `read` and `read_with` of a node on a cycle with the reader, or whose
   value is `Cycle` (it depends on a cycle), yield `Poisoned m`: a body node
-  becomes `Cycle`, and a stream operator stays suspended on `m`, state
-  intact, until `m` recovers.
+  becomes `Cycle` until `m` recovers, when it computes again (a scan
+  restarts its epoch from its state before it).
 - `read_result` catches only cycles the reader isn't part of: a dependency
   whose value is `Cycle` gives `Value.Cycle`, but a cycle through the reader
   poisons it like `read`.
@@ -259,26 +259,53 @@ cutoff becomes `Error` for its node.
   on-update handler. The stabilization aborts and is left paused but
   consistent, so the next `stabilize` finishes it. The computations on the
   stack are abandoned (`abandon_stack`, shared with cancellation, below).
-  Each drops its uncommitted reads and the snapshots taken after the read
-  it started from (`RUNNER.forget_after`), and owes a rerun from that read
-  at most (`Computed.owed`). It reruns even if no read changed, and may
-  resume from an earlier checkpoint. Forcing a node sets
-  `Computed.must_run` (run without verifying) and `owed = -1` (from the
-  start): whether to run and where from are separate fields.
-- **Persistent operators rewind to their epoch's start.** Every runner
-  can restart, so the scheduler has one protocol for all of them. A
-  scan's start is its current epoch's: a copy of its frame taken when its
-  last epoch emitted (`scan_runner`'s `base`; scans need `Copy` frames).
-  An epoch that is abandoned (cancelled, or an exception), waits on a
-  cycle, or must run again (forced, or a read changed) restarts from
-  there. Its partial reads are dropped like any computation's, never
-  committed or replayed, and every emission is computed from one
-  consistent set of inputs. The cost is one frame copy per epoch.
-  An earlier design resumed a cut-off epoch in place, keeping its
-  partial reads as a resume log and forcing a new epoch if one of them
-  changed. It needed the runner to report its position and a second
-  start protocol, and its output could briefly mix old and new inputs.
-  Review 7 found four bugs in that protocol (`test/review7_scan_*.stag`).
+  Each drops its uncommitted reads, and owes a rerun from the read it
+  started from at most (`Computed.owed`).
+- **Progress across abandons.** An abandoned computation suspended at a
+  poll is snapshotted first (if its mode allows). Its snapshots are all
+  of this computation (`R.start` dropped those after where it started), so
+  its reads up to its last snapshot are kept as `Computed.tentative`, with
+  the stamp it started at. The next verification walks those reads instead
+  of the committed ones, each checked against that stamp; if none changed,
+  it resumes from the snapshot. So repeated cancellations (a time budget of
+  fuel slices) don't lose progress (`test/review8_starve.stag`). The
+  tentative reads are never edges: nothing links them until the resumed
+  computation commits.
+- **Body contract: bodies may run again.** Any body can be restarted from
+  its start or a checkpoint (a cancel, an exception, a cycle forming or
+  breaking around it, a forced rerun), so it must be deterministic in what
+  it reads and must not have effects that a restart doesn't undo: no
+  global counters, logging or writes to shared state except through an
+  undo log it rewinds (`Incr.Trail`). Effects go in observers' handlers,
+  which run once per finished stabilization.
+- **Scans restart like any body.** A scan's start is its epoch's: its
+  state after the last epoch that emitted. For `Signal.scan` that is the
+  state value, from which each epoch's body is made (by `S.copy`: cheap
+  for a persistent or `Shared.t` state). For `Signal.scan_frame` it is a
+  copy of the frame taken when the epoch emitted (`scan_runner`'s `base`),
+  so one frame copy per epoch: O(|frame|) each. An epoch that is
+  abandoned, fails (an exception, or a read of a node in error), waits on
+  a cycle, or must run again restarts from there; its partial reads are
+  dropped like any computation's, and every emission is computed from one
+  consistent set of inputs. A failed epoch caches `Error` and keeps its
+  reads, so the scan recovers when they change (like a `map`).
+- **Continue and redo.** A computation starts for a `Restart.t`: `Continue`
+  (a read changed, or the last computation was abandoned) or `Redo` (the
+  last computation's result is invalid though no read changed: a cycle
+  formed or broke around it, or it was forced). Only scans distinguish
+  them: a redo replaces the last epoch's output, starting from the state
+  before it (kept as `prev`), rather than running another epoch, so cycle
+  events don't add state transitions (`test/review8_forced_epoch.stag`).
+  `Computed.forced` is the only force flag: it runs without verifying, from
+  the start, as a redo.
+- **Frees outside steps.** A scan's superseded states and frames are put
+  in a trash list and freed at the next `start`, where a raising `free`
+  changes nothing; freeing inside the step that emits could lose the
+  output after the state had advanced (`test/review8_free_raises.stag`).
+- An earlier design resumed a cut-off epoch in place, keeping its partial
+  reads as a resume log. It needed the runner to report its position and a
+  second start protocol, and its output could briefly mix old and new
+  inputs; review 7 found four bugs in it (`test/review7_scan_*.stag`).
 - **Fuel, polls and cancellation.** These are scheduler control. Nothing
   is cached as a node's `Error`, and no exception goes through bodies.
   - `stabilize_with_fuel` returns `Outcome.Done | Incomplete | Cancelled`.
@@ -290,8 +317,8 @@ cutoff becomes `Error` for its node.
   - `State.cancel` abandons the stabilization in progress: at once when
     paused, or after the running step when called from a body, cutoff or
     queued change (`in_slice`). Obsolete computations are discarded as
-    above, keeping their earlier checkpoints, so repeated cancellations
-    don't lose progress. Values already committed are kept. The state is
+    above, keeping their progress up to their last snapshot. Values
+    already committed are kept. The state is
     `Cancelled`: observers can't be read, and the next stabilization
     starts afresh with the changes queued since.
   - Effects happen only after commit. Handlers run when a stabilization
@@ -339,21 +366,25 @@ A node pays only for what it uses:
 - Until it is registered, a node's component is the state's `unregistered`
   placeholder (members: none).
 
-Words per node, counting block headers (`test/footprint.stag`,
-`Debug.words`):
+Words per node, counting block headers and arrays' spare capacity
+(`test/footprint.stag`, `Debug.words`; "before" is the first measurement,
+"by length" the one counting arrays by length, before `Array.capacity`):
 
-| node | before | after |
-|---|---|---|
-| unobserved var | 66 | 36 |
-| var read by three nodes | 72 | 42 |
-| map | 70 | 67 |
-| map2 | 73 | 70 |
-| node reading two | 73 | 70 |
+| node | before | by length | now |
+|---|---|---|---|
+| unobserved var | 66 | 36 | 39 |
+| var read by three nodes | 72 | 42 | 47 |
+| map | 70 | 64 | 83 |
+| map2 | 73 | 67 | 83 |
+| node reading two | 73 | 67 | 83 |
 
+The rise for computed nodes is mostly arrays' spare capacity, now visible,
+plus the restart fields (`forced`, `tentative`, `started_at`, `at_poll`).
 A computed node's `new_reads` exists only while it runs: it is taken from
 the state's pool of read logs (`Scratch.logs`) by its first read and given
-back at commit or abandonment. `Debug.words` counts arrays by length, as
-Stag doesn't expose their capacity (`compiler-gaps.md`).
+back at commit or abandonment; its committed `reads` keep the capacity the
+log grew to. Trimming arrays to their length at commit would save the
+spare capacity at the cost of a copy.
 
 A computed node still has two arrays (ordered read log, distinct deps)
 and four Tarjan fields. Moving the Tarjan fields to scratch arrays, and storing a static node's single dependency inline,
@@ -494,19 +525,29 @@ without checkpointing.
 9. **Errors.** `Value.t = Value | Error of exn | Cycle`. A cycle raises
    `Graph.Cycle_error` to readers and to `Observer.value_exn` (exceptions
    can't carry `'a`). `Observer.on_update_exn` runs after stabilization.
-10. **Signal, not Stream.** incr.md's `Stream.stateful` is
-    `Signal.scan st make`, with `make : emitter['d] -> (unit =[Req.t]=>
-    never)['k]`: a latest-value scan, not a delta stream (dependents see
-    only the latest output; the delta/relation layer is future work). The
-    operator `yield_from`s `Signal.emit e d`, which ends the epoch. An
-    emitter is not a write capability: `emit` checks it runs in the
+10. **Signal, not Stream.** incr.md's `Stream.stateful` (a persistent
+    operator needing only `Free` of its frame) becomes two latest-value
+    scans, not delta streams (dependents see only the latest output; the
+    delta/relation layer is future work). Both need `Copy`: an epoch can
+    be restarted (see "Robustness"), and that needs its starting state.
+    - `Signal.scan st init epoch`, with `{S : Copy with type t = 's}` and
+      `epoch : 's -> (unit =[Req.t]=> 's * 'd)['k]`: explicit state. Each
+      epoch's body is made from a copy of the state and returns the next
+      state and its output. The state before the last epoch is kept, so a
+      restart or a redo copies nothing big when the state is persistent or
+      shared through a `Trail`.
+    - `Signal.scan_frame st make`, with `make : emitter['d] -> (unit
+      =[Req.t]=> never)['k]`: the state is the coroutine's frame, which
+      `yield_from`s `Signal.emit e d` to end each epoch. One frame copy per
+      epoch (its restart point), O(|frame|): for small state, where a
+      coroutine reads more naturally than a fold.
+    An emitter is not a write capability: `emit` checks it runs in the
     operator the emitter was given to (raising otherwise), puts `d` in the
-    emitter's slot and yields `Req.Emit`, and the operator's runner takes
-    the output from the slot and sets the cache. The operator is resumed
-    when what it waits on changes. It needs `Free`, not `Copy`, of its
-    frame: operators are never checkpointed, because their state is the
-    point. The `emit_type : Stag.Type.t` argument of incr.md isn't needed:
-    the cell is typed by `'d`.
+    emitter's slot and yields `Req.Emit`. incr.md's `emit_type :
+    Stag.Type.t` argument isn't needed: the cell is typed by `'d`.
+    `Incr.Trail` is an undo log for scans keeping large mutable state in
+    `Shared.t`: each epoch starts by rewinding to the mark kept in its
+    state, undoing an interrupted or redone epoch's changes.
 11. **Clock** times are `int`s. `Clock.at` and `step_function` are maps of
     the clock's variable with a cutoff, so only nodes whose side of the
     deadline (or whose step) changes propagate. There is no timer wheel.

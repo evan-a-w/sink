@@ -1,0 +1,88 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Frame state whose [free] raises once when armed. *)
+module Tok = struct
+  type t = {tag : array[int]}
+end
+
+(* Raises at the [armed]th free from now (0: never). *)
+let armed : ptr[int] = Ptr.make 0
+
+implicit module Tok_copy : Copy with type t = Tok.t = struct
+  type t = Tok.t
+
+  let free (_ : t @ local) =
+    match Int.equal armed.* 0 with
+    | true -> ()
+    | false ->
+      armed.* <- Int.sub armed.* 1;
+      match Int.equal armed.* 0 with
+      | true -> raise (Failure "free raised")
+      | false -> ()
+
+  let copy (h : t) : t = {Tok.tag = Array.copy h.tag}
+end
+
+(* Review 8. A running sum whose frame's [free] raises once, at the
+   [arm]th free from when [x] is set to 10. A raising free used to come
+   after the base advanced past the epoch, but before its output was
+   stored: the rerun added 10 twice. Frames are now freed at the start of
+   the next run, before anything changes, so whichever free raises, every
+   input is added once. *)
+let run (arm : int) =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let s =
+    I.Signal.scan_frame
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         let t = {Tok.tag = [||]} in
+         fun (_ : unit) =>
+           let loop (total : int) =
+             let v = yield_from (I.read wx) () in
+             let nonrec total = Int.add total v in
+             Array.push t.tag v;
+             yield_from (I.Signal.emit e total) ();
+             loop total
+           in
+           loop 0)
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.log (Core.String.concat "" ["arm "; Int.to_string arm]);
+  armed.* <- arm;
+  let set_and_stabilize (v : int) =
+    I.Var.set x v;
+    match I.State.stabilize st with
+    | () -> ()
+    | exception e ->
+      U.log (Core.String.concat "" ["  "; U.exn_message e]);
+      U.stabilize st
+  in
+  set_and_stabilize 10;
+  set_and_stabilize 100;
+  set_and_stabilize 1000;
+  armed.* <- 0;
+  U.print_obs "  s (1111)" o;
+  U.check_invariants st
+
+let%expect_test "a raising free doesn't apply an epoch twice" =
+  run 1;
+  run 2;
+  run 3;
+  run 4;
+  [%expect {|
+    arm 1
+      free raised
+      s (1111) = 1111
+    arm 2
+      free raised
+      s (1111) = 1111
+    arm 3
+      s (1111) = 1111
+    arm 4
+      s (1111) = 1111
+    |}]

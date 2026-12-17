@@ -384,17 +384,31 @@ Without `bdrv.stagi` it compiles. Repro: `/tmp/gapG2` (`areq.stag` defines
 calls `Bdrv.run`). This is what keeps `Incr.req` from being abstract
 (`Incr.node` passes its body to `Runners.value_runner`).
 
-## L. No array capacity (open, minor)
+## G3. Sealed type in an implicit's constraint, passed on again inside the callee's unit
+
+**Open** (compiler, at 3baf4fc4; a remaining case of G2). G2's repro now
+works, but if the function receiving the instance (here `Bdrv.run`, whose
+`.stagi` expects `(unit =[Areq.Req.t]=> 'a)['k]`) passes `{C}` on once
+more, to another function of its own unit (`make {C} c`, which builds a
+first-class module resuming the frame), the instance is still seen with
+the caller's sealed type: `Error: This expression has type P.Areq.Req.t
+but an expression was expected of type P.Eng.req` (`bdrv.stag` line 15).
+In sink the same shape gives `No implicit Coroutine for t = (unit
+=[Sink.Incr.req]=> int)[...], yield = Sink.Graph.Req.t` in
+`Runners.value_runner`'s `resume`. Repro: `/tmp/gapG3` (`stag-build
+test`). This is what still keeps `Incr.req` from being abstract.
+
+## L. No array capacity (fixed at 26c9ffbc)
 
 `Array` exposes `length` but not capacity, so `Incr.Debug.words`
 (`test/footprint.stag`) counts arrays by length: a lower bound for arrays
 that grew and then shrank (read logs, parents). An `Array.capacity` would
 make the measurement exact.
 
-## M. `read_only` is only deep (open, design note)
+## M. `read_only` is only deep (resolved in the library)
 
-There is no shallow read-only mode for an array of pointers. sink's
-`Graph.deps`/`reads`/`new_reads` return a shared empty array for leaves,
-and would mark the array read-only while keeping the nodes it points to
-writable. The library keeps that a convention instead: all writes go
-through `Graph.computed_exn`.
+There is no shallow read-only mode for an array of pointers. sink no
+longer needs one: `Graph.deps`/`reads`/`new_reads`/`observer_entries`
+return a `View.t` (`sink/view.stagi`), an abstract read-only view whose
+elements stay writable, so the arrays are written only through the records
+holding them, by type rather than by convention.

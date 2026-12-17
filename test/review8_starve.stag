@@ -1,0 +1,85 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 8. An application with a time budget: a slice of fuel, then
+   cancel. A cancelled computation used to drop every snapshot it took, so
+   a body longer than a slice never completed. Now a computation suspended
+   at a poll is snapshotted when abandoned, and its reads up to its last
+   snapshot are kept as tentative: the next stabilization verifies them
+   and resumes there (value node and scan alike). *)
+let work (n : int) = fun (_ : unit) =>
+  let loop i =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      yield_from (I.poll ()) ();
+      loop (Int.add i 1)
+  in
+  loop 0
+
+let budgeted (st : I.State.t) (fuel : int) (tries : int) =
+  let loop i =
+    match Int.lt i tries with
+    | false -> print_endline "never finished"
+    | true ->
+      match I.State.stabilize_with_fuel st fuel with
+      | I.State.Outcome.Done ->
+        print_endline
+          (Core.String.concat "" ["finished in slice "; Int.to_string i])
+      | I.State.Outcome.Incomplete | I.State.Outcome.Cancelled ->
+        I.State.cancel st;
+        loop (Int.add i 1)
+  in
+  loop 0
+
+let%expect_test "a value node progresses across cancelled slices" =
+  let st = I.State.create () in
+  let x = I.Var.create st 0 in
+  let wx = I.Var.watch x in
+  let n =
+    I.node
+      st
+      (fun (_ : unit) =>
+         let v = yield_from (I.read wx) () in
+         yield_from (work 40) ();
+         v)
+  in
+  let o = I.Observer.create n in
+  U.stabilize st;
+  I.Var.set x 1;
+  budgeted st 10 20;
+  U.stabilize st;
+  U.print_obs "n" o;
+  [%expect {|
+    finished in slice 5
+    n = 1
+    |}]
+
+let%expect_test "a scan epoch progresses across cancelled slices" =
+  let st = I.State.create () in
+  let x = I.Var.create st 0 in
+  let wx = I.Var.watch x in
+  let s =
+    I.Signal.scan_frame
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         fun (_ : unit) =>
+           let loop (_ : unit) =
+             let v = yield_from (I.read wx) () in
+             yield_from (work 40) ();
+             yield_from (I.Signal.emit e v) ();
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  I.Var.set x 1;
+  budgeted st 10 20;
+  U.stabilize st;
+  U.print_obs "s" o;
+  [%expect {|
+    finished in slice 5
+    s = 1
+    |}]

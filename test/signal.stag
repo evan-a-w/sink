@@ -9,7 +9,7 @@ let%expect_test "a latest-value scan" =
   let input = I.Var.create st 0 in
   let wi = I.Var.watch input in
   let running =
-    I.Signal.scan
+    I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
@@ -50,7 +50,7 @@ let%expect_test "a scan emitting the same value is cut off" =
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let max_so_far =
-    I.Signal.scan_with_cutoff
+    I.Signal.scan_frame_with_cutoff
       st
       (I.Cutoff.equal {Int_ord})
       (fun (e : I.Signal.emitter[int]) ->
@@ -83,12 +83,14 @@ let%expect_test "a scan emitting the same value is cut off" =
     max = 10
     |}]
 
-let%expect_test "an exception ends a scan" =
+(* An exception fails the epoch, not the scan: the next epoch, once what
+   it read changes, starts from the state of the last that emitted. *)
+let%expect_test "a scan recovers from an exception" =
   let st = I.State.create () in
   let input = I.Var.create st 1 in
   let wi = I.Var.watch input in
   let s =
-    I.Signal.scan
+    I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
          fun (_ : unit) =>
@@ -114,7 +116,7 @@ let%expect_test "an exception ends a scan" =
   [%expect {|
     s = 1
     s = Error: zero
-    s = Error: zero
+    s = 2
     |}]
 
 (* An emitter returns outputs to the node driving its operator: emitting
@@ -126,7 +128,7 @@ let%expect_test "an emitter only emits from its own operator" =
   let wi = I.Var.watch input in
   let stash : Shared.t[option[I.Signal.emitter[int]]] = Shared.make None in
   let a =
-    I.Signal.scan
+    I.Signal.scan_frame
       st
       (fun (e : I.Signal.emitter[int]) ->
          Shared.set stash (Some e);
@@ -139,7 +141,7 @@ let%expect_test "an emitter only emits from its own operator" =
            loop ())
   in
   let b =
-    I.Signal.scan
+    I.Signal.scan_frame
       st
       (fun (_ : I.Signal.emitter[int]) ->
          fun (_ : unit) =>

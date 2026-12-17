@@ -46,7 +46,7 @@ module Cutoff = struct
 
   let never : t['a] = fun _ _ -> false
   let always : t['a] = fun _ _ -> true
-  let of_equal (f : 'a @ local -> 'a @ local -> bool) : t['a] = fun a b -> f a b
+  let of_equal (f : 'a @ local read_only -> 'a @ local read_only -> bool) : t['a] = fun a b -> f a b
   let equal {E : Eq} : t[E.t] = fun a b -> E.equal a b
 end
 
@@ -260,8 +260,7 @@ end
    date returns at once, without suspending the body. *)
 (* Waits until [n] is up to date, and neither on a cycle with the reader
    (which the scheduler answers) nor depending on one (its value [Cycle]):
-   either poisons the reader, a persistent operator staying suspended here
-   until [n] recovers. *)
+   either poisons the reader, which is [Cycle] until [n] recovers. *)
 let await (n : t['a]) =
   fun (_ : unit) =>
     let loop _ =
@@ -504,10 +503,40 @@ module Clock = struct
     map (map_with_cutoff (Cutoff.equal {Int_ord}) (watch_now c) index) value
 end
 
-(* Latest-value scans: a node whose value is the latest output of a
-   persistent operator. Not a delta stream: dependents see only the latest
-   output, and outputs emitted between two of their reads are lost. *)
+(* Latest-value scans: nodes whose output depends on their earlier ones.
+   Not delta streams: dependents see only the latest output, and outputs
+   between two of their reads are lost. An epoch runs when something its
+   last one read changed. Like any body's, an epoch may be restarted (by a
+   cancel, an exception, a cycle or a forced rerun), from its start or a
+   checkpoint: it must not have effects outside its own state, except
+   ones it undoes on a restart (see [Trail]). *)
 module Signal = struct
+  (* An epoch is [epoch]'s body, from a copy of the state: it returns the
+     next state and its output. The state is kept for a restart, so an
+     epoch must not change it in place (unless through something it undoes
+     on a restart): a persistent value, or [Shared.t] with a [Trail], copies
+     in O(1). *)
+  let scan_with_cutoff
+      {S : Copy with type t = 's}
+      {C : Copy with type t = (unit =[Req.t]=> 's * 'd)['k]}
+      (st : State.t)
+      (cutoff : Cutoff.t['d])
+      (init : 's)
+      (epoch : 's -> C.t) : .Sink.Incr.t['d] =
+    let cell = Handle.computed_cell st cutoff in
+    Handle.install_with_mode
+      Checkpoint_mode.Adaptive
+      cell
+      (Runners.fold_runner {S} {C} cell init epoch)
+
+  let scan
+      {S : Copy with type t = 's}
+      {C : Copy with type t = (unit =[Req.t]=> 's * 'd)['k]}
+      (st : State.t)
+      (init : 's)
+      (epoch : 's -> C.t) : .Sink.Incr.t['d] =
+    scan_with_cutoff {S} {C} st Cutoff.never init epoch
+
   (* The operator's way to return an output to the node driving it. *)
   type emitter['d] = {owner : ptr[Node_meta.t]; slot : ptr[option['d]]}
 
@@ -527,12 +556,11 @@ module Signal = struct
        | false -> raise (Usage_error.Raised Usage_error.Emit_outside_operator));
       yield Req.Emit
 
-  (* A persistent operator: [make]'s coroutine runs for the node's whole
-     life, keeping its state in its frame. Each epoch runs it (when
-     something it read in the last one changed) until it [emit]s; an
-     interrupted epoch restarts from a copy of the frame taken when the
-     last one ended. An exception ends it, leaving the node in error. *)
-  let scan_with_cutoff
+  (* A scan whose state is its frame: [make]'s coroutine runs for the
+     node's whole life, each epoch until it [emit]s. An epoch starts from a
+     copy of the frame taken when the last one emitted: one copy of the
+     frame per epoch. *)
+  let scan_frame_with_cutoff
       {C : Copy with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
       (cutoff : Cutoff.t['d])
@@ -541,15 +569,80 @@ module Signal = struct
     let slot : ptr[option['d]] = Ptr.make None in
     let e = {owner = Ptr.at cell (.meta); slot = slot} in
     Handle.install_with_mode
-      Checkpoint_mode.Off
+      Checkpoint_mode.Adaptive
       cell
       (Runners.scan_runner {C} cell slot (make e))
 
-  let scan
+  let scan_frame
       {C : Copy with type t = (unit =[Req.t]=> never)['k]}
       (st : State.t)
       (make : emitter['d] -> C.t) : .Sink.Incr.t['d] =
-    scan_with_cutoff {C} st Cutoff.never make
+    scan_frame_with_cutoff {C} st Cutoff.never make
+end
+
+(* An undo log shared by a scan's restarts: a scan keeping large mutable
+   state through [Shared.t] logs how to undo each change, keeps the
+   [mark] it starts each epoch at in its own (copied) state, and on each
+   start [rewind]s to it, undoing what an interrupted or redone epoch
+   did. *)
+module Trail = struct
+  type t['u] = {entries : Shared.t[array['u]]; dropped : Shared.t[int]}
+
+  implicit module Copy ['u] : Copy with type t = t['u] = struct
+    type nonrec t = t['u]
+
+    let free (_ : t @ local) = ()
+    let copy (x : t) = x
+  end
+
+  let create (_ : unit) : t['u] =
+    {entries = Shared.make [||]; dropped = Shared.make 0}
+
+  let mark (t : t['u]) : int =
+    Int.add (Shared.get t.dropped) (Array.length (Shared.get t.entries))
+
+  let push (t : t['u]) (u : 'u) = Array.push (Shared.get t.entries) u
+
+  (* Undoes, newest first, the entries pushed since [mark]. *)
+  let rewind (t : t['u]) (mark : int) (undo : 'u -> unit) =
+    let entries = Shared.get t.entries in
+    let loop _ =
+      match Int.gt (Int.add (Shared.get t.dropped) (Array.length entries)) mark with
+      | false -> ()
+      | true ->
+        match Array.pop entries with
+        | Some u ->
+          undo u;
+          loop ()
+        | None -> ()
+    in
+    loop ()
+
+  (* Forgets the entries before [mark]: nothing will rewind past it. *)
+  let forget_before (t : t['u]) (mark : int) =
+    let entries = Shared.get t.entries in
+    let k = Core.Int.min (Int.sub mark (Shared.get t.dropped)) (Array.length entries) in
+    match Int.gt k 0 with
+    | false -> ()
+    | true ->
+      let n = Array.length entries in
+      let loop i =
+        match Int.lt (Int.add i k) n with
+        | true ->
+          entries.[i] <- entries.[Int.add i k];
+          loop (Int.add i 1)
+        | false -> ()
+      in
+      loop 0;
+      let trim _ =
+        match Int.gt (Array.length entries) (Int.sub n k) with
+        | false -> ()
+        | true ->
+          let _ = Array.pop entries in
+          trim ()
+      in
+      trim ();
+      Shared.set t.dropped (Int.add (Shared.get t.dropped) k)
 end
 
 module Expert = struct

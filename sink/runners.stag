@@ -16,6 +16,8 @@ module type RUNNER = Graph.RUNNER
 
 module Answer = Graph.Answer
 
+module Restart = Graph.Restart
+
 module Snap = struct
   type t['k] = {
     index : int;
@@ -23,6 +25,159 @@ module Snap = struct
     frame : box['k];
   }
 end
+
+(* Replaces the frame [p] with [next] (already a copy, so a raising copy
+   changes nothing): the old one is freed, and [next] in place, even if
+   freeing raises. *)
+let replace {F : Free with type t = 'k} (p : ptr['k] @ local) (next : 'k) =
+  match F.free p.* with
+  | () -> p.* <- next
+  | exception e ->
+    p.* <- next;
+    raise e
+
+(* Frees [trash]'s frames, each unreachable before it is freed. *)
+let empty {F : Free with type t = 'k} (trash : array['k]) =
+  match Array.pop trash with
+  | Some f ->
+    F.free f;
+    empty {F} trash
+  | None -> ()
+
+(* A runner's snapshots, oldest first, from [items.[first.*]] (those
+   before were evicted, and are compacted away once they're half). *)
+module Snaps = struct
+  type t['k] = {items : array[Snap.t['k]]; first : ptr[int]}
+
+  let create (_ : unit) : t['k] = {items = [||]; first = Ptr.make 0}
+
+  (* Drops the snapshots from position [n] on. *)
+  let drop_from {F : Free with type t = 'k} (s : t['k]) (n : int) =
+    let loop _ =
+      match Int.gt (Array.length s.items) (Core.Int.max n s.first.*) with
+      | false -> ()
+      | true ->
+        (match Array.pop s.items with
+         | Some x -> F.free x.frame.*
+         | None -> ());
+        loop ()
+    in
+    loop ();
+    match Int.equal (Array.length s.items) s.first.* with
+    | true ->
+      Array.clear s.items;
+      s.first.* <- 0
+    | false -> ()
+
+  (* Unreachable before it is freed, even if freeing raises. *)
+  let evict_oldest {F : Free with type t = 'k} (s : t['k]) =
+    let oldest = s.items.[s.first.*] in
+    s.first.* <- Int.add s.first.* 1;
+    F.free oldest.frame.*;
+    let n = Array.length s.items in
+    match Int.ge (Int.mul s.first.* 2) n with
+    | false -> ()
+    | true ->
+      let k = s.first.* in
+      let loop i =
+        match Int.lt (Int.add i k) n with
+        | true ->
+          s.items.[i] <- s.items.[Int.add i k];
+          loop (Int.add i 1)
+        | false -> ()
+      in
+      loop 0;
+      let trim _ =
+        match Int.gt (Array.length s.items) (Int.sub n k) with
+        | false -> ()
+        | true ->
+          let _ = Array.pop s.items in
+          trim ()
+      in
+      trim ();
+      s.first.* <- 0
+
+  let latest_at_most (s : t['k]) (k : int) : int =
+    let loop i =
+      match Int.lt i s.first.* with
+      | true -> -1
+      | false ->
+        match Int.le s.items.[i].index k with
+        | true -> i
+        | false -> loop (Int.sub i 1)
+    in
+    loop (Int.sub (Array.length s.items) 1)
+
+  let last (s : t['k]) : int =
+    match Int.gt (Array.length s.items) s.first.* with
+    | true -> s.items.[Int.sub (Array.length s.items) 1].index
+    | false -> -1
+
+  (* Restarts the frame [p] from the latest snapshot at or before the [k]th
+     read, or else by [fresh], dropping the snapshots after it. *)
+  let restart
+      {C : Copy with type t = 'k}
+      (s : t['k])
+      (p : ptr['k] @ local)
+      (k : int)
+      (fresh : ptr['k] @ local -> unit) : Start.t =
+    match latest_at_most s k with
+    | -1 ->
+      fresh p;
+      drop_from {C} s 0;
+      Start.Fresh
+    | i ->
+      let x = s.items.[i] in
+      replace {C} p (C.copy x.frame.*);
+      drop_from {C} s (Int.add i 1);
+      Start.Restored (x.index, x.pending)
+
+  (* Keeps a copy of the frame [p], evicting the oldest snapshots first to
+     keep at most [max]. *)
+  let take
+      {C : Copy with type t = 'k}
+      (s : t['k])
+      (p : ptr['k] @ local)
+      (index : int)
+      (pending : option[ptr[Node_meta.t]])
+      (max : int) : bool =
+    match Int.le max 0 with
+    | true -> false
+    | false ->
+      let evict _ =
+        match Int.ge (Int.sub (Array.length s.items) s.first.*) max with
+        | true ->
+          evict_oldest {C} s;
+          evict ()
+        | false -> ()
+      in
+      evict ();
+      let frame = Box.make (C.copy p.*) in
+      Array.push s.items {Snap.index = index; pending = pending; frame = frame};
+      true
+end
+
+(* The result of a step of a body returning [v] through [cell]. *)
+let step_value
+    (cell : ptr[Node_cell.t['a]])
+    (r : step[Req.t, 'a]) : Run.t =
+  match r with
+  | Yield (Req.Need m) -> Run.Need m
+  | Yield (Req.Poisoned _) -> Run.Done (Handle.set_cache cell Node_value.Cycle)
+  | Yield Req.Checkpoint -> Run.Checkpoint
+  | Yield Req.Poll -> Run.Poll
+  | Yield Req.Emit ->
+    Run.Done
+      (Handle.set_cache
+         cell
+         (Node_value.Error (Graph.Usage_error.Raised
+            Graph.Usage_error.Emit_outside_operator)))
+  | Return v -> Run.Done (Handle.set_cache cell (Node_value.Value v))
+
+let failed (cell : ptr[Node_cell.t['a]]) (e : exn) : Run.t =
+  match e with
+  | Graph.Cycle_error -> Run.Done (Handle.set_cache cell Node_value.Cycle)
+  | _ -> Run.Done (Handle.set_cache cell (Node_value.Error e))
 
 (* The runner of a node whose body is a coroutine returning its value: each
    recomputation restarts the body from a copy of its initial frame, or from
@@ -36,110 +191,20 @@ let value_runner
 
             let mut co = C.copy body
             let frame_bytes = Handle.size_behind &co
-            (* The snapshots, oldest first, from [snaps.[first.*]] (those
-               before were evicted, and are compacted away once they're
-               half). *)
-            let snaps : array[Snap.t[C.t]] = [||]
-            let first : ptr[int] = Ptr.make 0
+            let snaps : Snaps.t[C.t] = Snaps.create ()
 
-            (* Drops the snapshots from position [n] on. *)
-            let drop_from (n : int) =
-              let loop _ =
-                match Int.gt (Array.length snaps) (Core.Int.max n first.*) with
-                | false -> ()
-                | true ->
-                  (match Array.pop snaps with
-                   | Some s -> C.free s.frame.*
-                   | None -> ());
-                  loop ()
-              in
-              loop ();
-              match Int.equal (Array.length snaps) first.* with
-              | true ->
-                Array.clear snaps;
-                first.* <- 0
-              | false -> ()
-
-            (* Unreachable before it is freed, even if freeing raises. *)
-            let evict_oldest (_ : unit) =
-              let oldest = snaps.[first.*] in
-              first.* <- Int.add first.* 1;
-              C.free oldest.frame.*;
-              let n = Array.length snaps in
-              match Int.ge (Int.mul first.* 2) n with
-              | false -> ()
-              | true ->
-                let k = first.* in
-                let loop i =
-                  match Int.lt (Int.add i k) n with
-                  | true ->
-                    snaps.[i] <- snaps.[Int.add i k];
-                    loop (Int.add i 1)
-                  | false -> ()
-                in
-                loop 0;
-                let trim _ =
-                  match Int.gt (Array.length snaps) (Int.sub n k) with
-                  | false -> ()
-                  | true ->
-                    let _ = Array.pop snaps in
-                    trim ()
-                in
-                trim ();
-                first.* <- 0
-
-            let latest_at_most (k : int) : int =
-              let loop i =
-                match Int.lt i first.* with
-                | true -> -1
-                | false ->
-                  match Int.le snaps.[i].index k with
-                  | true -> i
-                  | false -> loop (Int.sub i 1)
-              in
-              loop (Int.sub (Array.length snaps) 1)
-
-            (* Replaces the frame with [next] (already a copy, so a raising
-               copy changes nothing): the old one is freed, and [next] in
-               place, even if freeing raises. *)
-            let replace (p : ptr[C.t] @ local) (next : C.t) =
-              match C.free p.* with
-              | () -> p.* <- next
-              | exception e ->
-                p.* <- next;
-                raise e
-
-            let start (p : ptr[C.t] @ local) (k : int) : Start.t =
-              match latest_at_most k with
-              | -1 ->
-                replace p (C.copy body);
-                drop_from 0;
-                Start.Fresh
-              | i ->
-                let s = snaps.[i] in
-                replace p (C.copy s.frame.*);
-                drop_from (Int.add i 1);
-                Start.Restored (s.index, s.pending)
+            let start (p : ptr[C.t] @ local) (k : int) (_ : Restart.t) =
+              Snaps.restart
+                {C}
+                snaps
+                p
+                k
+                (fun (p : ptr[C.t] @ local) -> replace {C} p (C.copy body))
 
             let step (p : ptr[C.t] @ local) : Run.t =
               match resume p () with
-              | Yield (Req.Need m) -> Run.Need m
-              | Yield (Req.Poisoned _) ->
-                Run.Done (Handle.set_cache cell Node_value.Cycle)
-              | Yield Req.Checkpoint -> Run.Checkpoint
-              | Yield Req.Poll -> Run.Poll
-              | Yield Req.Emit ->
-                Run.Done
-                  (Handle.set_cache
-                     cell
-                     (Node_value.Error (Graph.Usage_error.Raised
-                        Graph.Usage_error.Emit_outside_operator)))
-              | Return v ->
-                Run.Done (Handle.set_cache cell (Node_value.Value v))
-              | exception Graph.Cycle_error ->
-                Run.Done (Handle.set_cache cell Node_value.Cycle)
-              | exception e ->
-                Run.Done (Handle.set_cache cell (Node_value.Error e))
+              | r -> step_value cell r
+              | exception e -> failed cell e
 
             let fail (_ : ptr[C.t] @ local) (e : exn) : bool =
               Handle.set_cache cell (Node_value.Error e)
@@ -149,28 +214,12 @@ let value_runner
                 (index : int)
                 (pending : option[ptr[Node_meta.t]])
                 (max : int) =
-              match Int.le max 0 with
-              | true -> false
-              | false ->
-                let evict _ =
-                  match Int.ge (Int.sub (Array.length snaps) first.*) max with
-                  | true ->
-                    evict_oldest ();
-                    evict ()
-                  | false -> ()
-                in
-                evict ();
-                let frame = Box.make (C.copy p.*) in
-                Array.push
-                  snaps
-                  {Snap.index = index; pending = pending; frame = frame};
-                true
+              Snaps.take {C} snaps p index pending max
 
-            let forget_after (_ : ptr[C.t] @ local) (k : int) =
-              drop_from (Int.add (latest_at_most k) 1)
+            let last_snapshot (_ : ptr[C.t] @ local) = Snaps.last snaps
 
             let dispose (p : ptr[C.t] @ local) =
-              drop_from 0;
+              Snaps.drop_from {C} snaps 0;
               C.free p.*;
               C.free body
           end : RUNNER)
@@ -217,7 +266,10 @@ let static_runner
             let mut co = Static.initial
             let frame_bytes = 0
 
-            let start (p : ptr[Static.t] @ local) (_ : int) : Start.t =
+            let start
+                (p : ptr[Static.t] @ local)
+                (_ : int)
+                (_ : Restart.t) : Start.t =
               p.* <- Static.initial;
               Start.Fresh
 
@@ -237,7 +289,7 @@ let static_runner
                 (_ : int) =
               false
 
-            let forget_after (_ : ptr[Static.t] @ local) (_ : int) = ()
+            let last_snapshot (_ : ptr[Static.t] @ local) = -1
 
             let dispose (_ : ptr[Static.t] @ local) = ()
           end : RUNNER)
@@ -288,7 +340,7 @@ let bind_runner
             (* Unless its left-hand side changed since [f] made the
                right-hand side, that is kept, and only re-read: a forced
                rerun (from the start) must not make a new one. *)
-            let start (p : ptr[k] @ local) (k : int) : Start.t =
+            let start (p : ptr[k] @ local) (k : int) (_ : Restart.t) : Start.t =
               p.*.cycle <- false;
               match p.*.rhs with
               | Some r ->
@@ -365,17 +417,17 @@ let bind_runner
                 (_ : int) =
               false
 
-            let forget_after (_ : ptr[k] @ local) (_ : int) = ()
+            let last_snapshot (_ : ptr[k] @ local) = -1
 
             let dispose (p : ptr[k] @ local) = B.free p.*
           end : RUNNER)
 
-(* A persistent operator: its frame runs for the node's whole life, each
-   epoch until it [emit]s ([emit] puts the output in [slot] and yields
-   [Req.Emit]). Its start is its current epoch's: [base], a copy of its
-   frame when its last epoch ended, so an epoch that is interrupted, or must
-   run again, is restarted from there like any computation. An exception
-   ends it, leaving the node in error. *)
+(* A scan whose state is its frame: it runs for the node's whole life,
+   each epoch until it [emit]s ([emit] puts the output in [slot] and yields
+   [Req.Emit]). An epoch starts from [base], a copy of the frame when the
+   last one emitted, so one that is interrupted, fails or must run again
+   restarts from there like any computation; a redo of the last emitted
+   epoch starts from [prev], the base before it. *)
 let scan_runner
     {C : Copy with type t = (unit =[Req.t]=> never)['k]}
     (cell : ptr[Node_cell.t['d]])
@@ -387,70 +439,223 @@ let scan_runner
             let mut co = C.copy body
             let frame_bytes = Handle.size_behind &co
             let base : ptr[C.t] = Ptr.make body
-            let mut ended = false
+            let prev : ptr[option[C.t]] = Ptr.make None
+            (* Frames no longer needed, freed at the next start, where a
+               free that raises changes nothing. *)
+            let trash : array[C.t] = [||]
+            let snaps : Snaps.t[C.t] = Snaps.create ()
+            (* [snaps] are of an epoch that emitted: dropped at the next
+               start. *)
+            let mut snaps_stale = false
+            (* The frame is an untouched copy of [base] taken since the
+               last epoch (not [co]'s initial copy: the first run copies
+               [body] when it starts, as a node's body is). *)
+            let mut at_base = false
+            (* The last run emitted (no run started since). *)
+            let mut emitted = false
+            (* Runs start from [prev], redoing the last emitted epoch, until
+               one emits. *)
+            let mut redoing = false
 
-            (* Replaces the frame [p] with [next], a copy already, freeing the
-               old one: [next] is in place even if freeing raises. *)
-            let replace (p : ptr[C.t] @ local) (next : C.t) =
-              match C.free p.* with
-              | () -> p.* <- next
-              | exception e ->
-                p.* <- next;
-                raise e
+            let fresh (p : ptr[C.t] @ local) =
+              match redoing with
+              | true ->
+                (match prev.* with
+                 | Some f -> replace {C} p (C.copy f)
+                 | None -> ());
+                at_base <- false
+              | false ->
+                match at_base with
+                | true -> ()
+                | false ->
+                  replace {C} p (C.copy base.*);
+                  at_base <- true
 
-            let start (p : ptr[k] @ local) (_ : int) : Start.t =
-              (match ended with
-               | true -> ()
-               | false -> replace p (C.copy base.*));
-              Start.Fresh
+            let start (p : ptr[k] @ local) (k : int) (why : Restart.t) =
+              empty {C} trash;
+              (match snaps_stale with
+               | true ->
+                 snaps_stale <- false;
+                 Snaps.drop_from {C} snaps 0
+               | false -> ());
+              (match (why, emitted, prev.*) with
+               | Restart.Redo, true, Some _ ->
+                 redoing <- true;
+                 Snaps.drop_from {C} snaps 0
+               | _ -> ());
+              emitted <- false;
+              let started = Snaps.restart {C} snaps p k fresh in
+              (match started with
+               | Start.Restored (_, _) -> at_base <- false
+               | Start.Fresh -> ());
+              started
 
-            let ended_with (v : Node_value.t['d]) : Run.t =
-              ended <- true;
-              Run.Done (Handle.set_cache cell v)
-
-            (* The epoch ended: the next starts from here. *)
-            let advance_base (p : ptr[k] @ local) =
+            (* The epoch emitted: the next starts from here. *)
+            let advance (p : ptr[k] @ local) =
               let next = C.copy p.* in
-              let old = base.* in
+              (match redoing with
+               | true ->
+                 Array.push trash base.*;
+                 redoing <- false
+               | false ->
+                 (match prev.* with
+                  | Some f -> Array.push trash f
+                  | None -> ());
+                 prev.* <- Some base.*);
               base.* <- next;
-              C.free old
+              at_base <- true;
+              emitted <- true;
+              snaps_stale <- true
 
             let step (p : ptr[k] @ local) : Run.t =
-              match ended with
-              | true -> Run.Done false
-              | false ->
-                match resume p () with
-                | Yield (Req.Need m) -> Run.Need m
-                | Yield (Req.Poisoned _) ->
-                  Run.Done (Handle.set_cache cell Node_value.Cycle)
-                | Yield Req.Checkpoint -> Run.Checkpoint
-                | Yield Req.Poll -> Run.Poll
-                | Yield Req.Emit ->
-                  (match slot.* with
-                   | Some d ->
-                     slot.* <- None;
-                     advance_base p;
-                     Run.Done (Handle.set_cache cell (Node_value.Value d))
-                   | None ->
-                     ended_with
-                       (Node_value.Error (Graph.Usage_error.Raised
-                          Graph.Usage_error.Emit_outside_operator)))
-                | exception e -> ended_with (Node_value.Error e)
+              at_base <- false;
+              match resume p () with
+              | Yield Req.Emit ->
+                (match slot.* with
+                 | Some d ->
+                   slot.* <- None;
+                   advance p;
+                   Run.Done (Handle.set_cache cell (Node_value.Value d))
+                 | None ->
+                   Run.Done
+                     (Handle.set_cache
+                        cell
+                        (Node_value.Error (Graph.Usage_error.Raised
+                           Graph.Usage_error.Emit_outside_operator))))
+              | Yield (Req.Poisoned _) ->
+                Run.Done (Handle.set_cache cell Node_value.Cycle)
+              | Yield (Req.Need m) -> Run.Need m
+              | Yield Req.Checkpoint -> Run.Checkpoint
+              | Yield Req.Poll -> Run.Poll
+              | exception e -> failed cell e
 
             let fail (_ : ptr[k] @ local) (e : exn) : bool =
-              ended <- true;
               Handle.set_cache cell (Node_value.Error e)
 
             let snapshot
-                (_ : ptr[k] @ local)
-                (_ : int)
-                (_ : Pending.t)
-                (_ : int) =
-              false
+                (p : ptr[k] @ local)
+                (index : int)
+                (pending : Pending.t)
+                (max : int) =
+              Snaps.take {C} snaps p index pending max
 
-            let forget_after (_ : ptr[k] @ local) (_ : int) = ()
+            let last_snapshot (_ : ptr[k] @ local) =
+              match snaps_stale with
+              | true -> -1
+              | false -> Snaps.last snaps
 
             let dispose (p : ptr[k] @ local) =
+              empty {C} trash;
+              Snaps.drop_from {C} snaps 0;
               C.free p.*;
-              C.free base.*
+              C.free base.*;
+              match prev.* with
+              | Some f -> C.free f
+              | None -> ()
+          end : RUNNER)
+
+(* A scan whose state is a value: each epoch is a body made by [epoch]
+   from a copy of the state, returning the next state and the output. It
+   restarts like a node's body; a redo of the last epoch starts from the
+   state before it. *)
+let fold_runner
+    {S : Copy with type t = 's}
+    {C : Copy with type t = (unit =[Req.t]=> 's * 'd)['k]}
+    (cell : ptr[Node_cell.t['d]])
+    (init : 's)
+    (epoch : 's -> C.t) : (module RUNNER) =
+  (module struct
+            type k = C.t
+
+            let mut co = epoch (S.copy init)
+            let frame_bytes = Handle.size_behind &co
+            (* The state after the last epoch, and the one before it. *)
+            let state : ptr['s] = Ptr.make init
+            let prev : ptr[option['s]] = Ptr.make None
+            (* States no longer needed, freed at the next start. *)
+            let trash : array['s] = [||]
+            let snaps : Snaps.t[C.t] = Snaps.create ()
+            let mut snaps_stale = false
+            (* The frame is an untouched epoch made since the last one
+               ended (not [co]'s initial one: the first run makes its own
+               when it starts). *)
+            let mut at_start = false
+            let mut emitted = false
+            let mut redoing = false
+
+            let fresh (p : ptr[C.t] @ local) =
+              match at_start with
+              | true -> ()
+              | false ->
+                let from =
+                  match (redoing, prev.*) with
+                  | true, Some s -> s
+                  | _ -> state.*
+                in
+                replace {C} p (epoch (S.copy from));
+                at_start <- true
+
+            let start (p : ptr[k] @ local) (k : int) (why : Restart.t) =
+              empty {S} trash;
+              (match snaps_stale with
+               | true ->
+                 snaps_stale <- false;
+                 Snaps.drop_from {C} snaps 0
+               | false -> ());
+              (match (why, emitted, prev.*) with
+               | Restart.Redo, true, Some _ ->
+                 redoing <- true;
+                 at_start <- false;
+                 Snaps.drop_from {C} snaps 0
+               | _ -> ());
+              emitted <- false;
+              let started = Snaps.restart {C} snaps p k fresh in
+              (match started with
+               | Start.Restored (_, _) -> at_start <- false
+               | Start.Fresh -> ());
+              started
+
+            let step (p : ptr[k] @ local) : Run.t =
+              at_start <- false;
+              match resume p () with
+              | Return (next, d) ->
+                (match redoing with
+                 | true ->
+                   Array.push trash state.*;
+                   redoing <- false
+                 | false ->
+                   (match prev.* with
+                    | Some s -> Array.push trash s
+                    | None -> ());
+                   prev.* <- Some state.*);
+                state.* <- next;
+                emitted <- true;
+                snaps_stale <- true;
+                Run.Done (Handle.set_cache cell (Node_value.Value d))
+              | Yield r -> step_value cell (Yield r)
+              | exception e -> failed cell e
+
+            let fail (_ : ptr[k] @ local) (e : exn) : bool =
+              Handle.set_cache cell (Node_value.Error e)
+
+            let snapshot
+                (p : ptr[k] @ local)
+                (index : int)
+                (pending : Pending.t)
+                (max : int) =
+              Snaps.take {C} snaps p index pending max
+
+            let last_snapshot (_ : ptr[k] @ local) =
+              match snaps_stale with
+              | true -> -1
+              | false -> Snaps.last snaps
+
+            let dispose (p : ptr[k] @ local) =
+              empty {S} trash;
+              Snaps.drop_from {C} snaps 0;
+              C.free p.*;
+              S.free state.*;
+              match prev.* with
+              | Some s -> S.free s
+              | None -> ()
           end : RUNNER)

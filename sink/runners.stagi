@@ -34,11 +34,21 @@ val bind_runner
   -> ('a -> Handle.t['b])
   -> (module Graph.RUNNER)
 
-(* A persistent operator, resumed each epoch until it emits: its output is
-   put in the slot, then [Req.Emit] yielded. *)
+(* A scan whose state is its frame, run each epoch until it emits: its
+   output is put in the slot, then [Req.Emit] yielded. *)
 val scan_runner
   :  {C : Copy with type t = (unit =[Graph.Req.t]=> never)['a]}
   -> ptr[Graph.Node_cell.t['b]]
   -> ptr[option['b]]
   -> C.t
+  -> (module Graph.RUNNER)
+
+(* A scan whose state is a value: each epoch is the body made from a copy
+   of the state, returning the next state and the output. *)
+val fold_runner
+  :  {S : Copy with type t = 's}
+  -> {C : Copy with type t = (unit =[Graph.Req.t]=> 's * 'd)['k]}
+  -> ptr[Graph.Node_cell.t['d]]
+  -> 's
+  -> ('s -> C.t)
   -> (module Graph.RUNNER)

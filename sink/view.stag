@@ -1,0 +1,8 @@
+type t['a] = {items : array['a]}
+
+let of_array (a : array['a]) : t['a] = {items = a}
+let length (v : t['a]) = Array.length v.items
+let get (v : t['a]) (i : int) = v.items.[i]
+let iter (f : 'a -> unit) (v : t['a]) = Array.iter f v.items
+let fold_left (f : 'b -> 'a -> 'b) (init : 'b) (v : t['a]) = Array.fold_left f init v.items
+let copy (v : t['a]) = Array.copy v.items

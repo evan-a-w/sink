@@ -1,0 +1,90 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 8. A frame scan's state with a counting Copy: one frame copy per
+   epoch (its restart point, taken when it emits; there used to be two).
+   A frame that grows by one item an epoch costs O(n^2) over n epochs, as
+   [Signal.scan_frame] documents: large state belongs in a [Signal.scan]
+   whose state copies cheaply (persistent, or shared with a [Trail]). *)
+module Hist = struct
+  type t = {items : array[int]}
+end
+
+let copied_items : ptr[int] = Ptr.make 0
+let copies : ptr[int] = Ptr.make 0
+let frees : ptr[int] = Ptr.make 0
+
+implicit module Hist_copy : Copy with type t = Hist.t = struct
+  type t = Hist.t
+
+  let free (_ : t @ local) = frees.* <- Int.add frees.* 1
+
+  let copy (h : t) : t =
+    copies.* <- Int.add copies.* 1;
+    copied_items.* <- Int.add copied_items.* (Array.length h.items);
+    {Hist.items = Array.copy h.items}
+end
+
+let run (n : int) =
+  copies.* <- 0;
+  copied_items.* <- 0;
+  frees.* <- 0;
+  let st = I.State.create () in
+  let x = I.Var.create st 0 in
+  let wx = I.Var.watch x in
+  let s =
+    I.Signal.scan_frame
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         let h = {Hist.items = [||]} in
+         fun (_ : unit) =>
+           let loop (_ : unit) =
+             let v = yield_from (I.read wx) () in
+             Array.push h.items v;
+             yield_from (I.Signal.emit e (Array.length h.items)) ();
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  let c0 = copies.* in
+  let i0 = copied_items.* in
+  let loop i =
+    match Int.lt i n with
+    | false -> ()
+    | true ->
+      I.Var.set x i;
+      U.stabilize st;
+      loop (Int.add i 1)
+  in
+  loop 1;
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         "n=";
+         Int.to_string n;
+         " epochs=";
+         Int.to_string (Int.sub n 1);
+         " frame copies=";
+         Int.to_string (Int.sub copies.* c0);
+         " items copied=";
+         Int.to_string (Int.sub copied_items.* i0);
+         " ";
+       ]);
+  U.print_obs "s" o
+
+let%expect_test "per-epoch frame copies of a growing scan state" =
+  run 100;
+  run 200;
+  run 400;
+  [%expect {|
+    n=100 epochs=99 frame copies=99 items copied=5049
+    s = 100
+    n=200 epochs=199 frame copies=199 items copied=20099
+    s = 200
+    n=400 epochs=399 frame copies=399 items copied=80199
+    s = 400
+    |}]

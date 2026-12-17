@@ -20,7 +20,7 @@ let%expect_test "review7 cancels, no scans" =
   H.no_cancel.* <- false;
   H.slice_limit.* <- 100000;
   H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
-  [%expect {| checks=652 non-values=325 cycles=106 aborts=66 paused clean checks=1800 pokes=64 refused=1 cancels=171 body cancels=17 failing seeds=0 |}]
+  [%expect {| checks=660 non-values=338 cycles=107 aborts=56 paused clean checks=1929 pokes=64 refused=2 cancels=159 body cancels=14 failing seeds=0 |}]
 
 let%expect_test "review7 scans, no cancels" =
   H.no_expert.* <- true;
@@ -36,7 +36,7 @@ let%expect_test "review7 everything" =
   H.no_cancel.* <- false;
   H.slice_limit.* <- 100000;
   H.sweep {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
-  [%expect {| checks=664 non-values=337 cycles=107 aborts=63 paused clean checks=1717 pokes=71 refused=1 cancels=201 body cancels=12 failing seeds=0 |}]
+  [%expect {| checks=659 non-values=335 cycles=101 aborts=50 paused clean checks=1634 pokes=71 refused=1 cancels=187 body cancels=8 failing seeds=0 |}]
 
 let%expect_test "review7 experts, everything" =
   H.no_expert.* <- false;
@@ -44,7 +44,7 @@ let%expect_test "review7 experts, everything" =
   H.no_cancel.* <- false;
   H.slice_limit.* <- 100000;
   H.sweep {H.Params.inputs = 3; cells = 10; forward = 40} 1 8 8;
-  [%expect {| checks=682 non-values=365 cycles=164 aborts=80 paused clean checks=3270 pokes=72 refused=4 cancels=359 body cancels=29 failing seeds=0 |}]
+  [%expect {| checks=687 non-values=370 cycles=160 aborts=63 paused clean checks=3236 pokes=71 refused=4 cancels=335 body cancels=23 failing seeds=0 |}]
 
 (* Cycle churn: few inputs, many cells, mostly forward references, so
    components are promoted to cycles, merged and split often. *)
@@ -54,4 +54,4 @@ let%expect_test "review7 promotion churn" =
   H.no_cancel.* <- false;
   H.slice_limit.* <- 100000;
   H.sweep {H.Params.inputs = 2; cells = 14; forward = 85} 100 109 10;
-  [%expect {| checks=1568 non-values=1079 cycles=488 aborts=72 paused clean checks=11272 pokes=380 refused=9 cancels=713 body cancels=12 failing seeds=0 |}]
+  [%expect {| checks=1562 non-values=1076 cycles=484 aborts=74 paused clean checks=11092 pokes=367 refused=9 cancels=729 body cancels=9 failing seeds=0 |}]

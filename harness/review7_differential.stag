@@ -516,7 +516,7 @@ let build
                 Int.rem (Int.add x y) 1000)
          | Formula.Scan_add (a, b) ->
            let s =
-             I.Signal.scan
+             I.Signal.scan_frame
                st
                (fun (e : I.Signal.emitter[int]) ->
                   fun (_ : unit) =>
