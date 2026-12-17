@@ -1,0 +1,32 @@
+(* A scan's restart points: the point (its frame, or its state) after the
+   last epoch that emitted, and the one before it, each with its trail's
+   mark when it was taken. A fresh start starts from the current one: the
+   one before the last epoch while redoing that epoch (after a cycle formed
+   or broke around it), else the last. Points no longer needed are trashed,
+   and freed at the next [empty_trash], where a free that raises changes
+   nothing. *)
+type t['p, 'u]
+
+val create : Trail.t['u] -> 'p -> t['p, 'u]
+
+(* The point a fresh start starts from (owned by [t]: copy it). *)
+val current : t['p, 'u] -> 'p
+
+(* Undoes the trail's entries pushed since the current point. *)
+val rewind : t['p, 'u] -> unit
+
+(* A run starts, for [why]. A redo right after an epoch emitted switches
+   the current point to the one before it (true: the runner's snapshots
+   and frame are of the epoch being redone). *)
+val start : t['p, 'u] -> Graph.Restart.t -> bool
+
+(* The epoch emitted, and [next] (owned by [t] from now) is the point after
+   it: the next fresh start starts from it, and the one before it becomes
+   the one before (or, after a redo, is trashed); trail entries older than
+   that are forgotten. *)
+val emit : t['p, 'u] -> 'p -> unit
+
+val empty_trash : {F : Free with type t = 'p} -> t['p, 'u] -> unit
+
+(* Frees every point. *)
+val dispose : {F : Free with type t = 'p} -> t['p, 'u] -> unit

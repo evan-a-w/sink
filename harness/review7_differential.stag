@@ -376,6 +376,9 @@ module Sheet = struct
     experts : array[option[I.Expert.Node.t[int]]];
     deps : array[array[I.Expert.Dependency.t[int]]];
     targets : array[array[int]];
+    (* A trail scan's: whether its shared state is its last committed
+       epoch's. *)
+    commits : array[option[unit -> bool]];
   }
 end
 
@@ -439,6 +442,9 @@ let build
   in
   let targets : array[array[int]] =
     Array.init ps.cells (fun (_ : int) -> [||])
+  in
+  let commits : array[option[unit -> bool]] =
+    Array.init ps.cells (fun (_ : int) -> None)
   in
   iteri_formulas
     formulas
@@ -523,71 +529,19 @@ let build
                 let y = yield_from (I.read (pick inputs watched nodes b)) r in
                 Int.rem (Int.add x y) 1000)
          | Formula.Scan_add (a, b) ->
-           let s =
-             match trail_mismatch with
-             | None ->
-               I.Signal.scan_frame
-                 st
-                 (fun (e : I.Signal.emitter[int]) ->
-                    fun (r : I.Reader.t) =>
-                      let loop (_ : unit) =
-                        let x =
-                          match
-                            yield_from
-                              (I.read_result (pick inputs watched nodes a))
-                              r
-                          with
-                          | I.Value.Value x -> x
-                          | I.Value.Error _ | I.Value.Cycle -> -1
-                        in
-                        yield_from (I.poll ()) r;
-                        let v =
-                          match Int.ge x 0 with
-                          | true ->
-                            (match
-                               yield_from
-                                 (I.read_result (pick inputs watched nodes b))
-                                 r
-                             with
-                             | I.Value.Value y -> Int.rem (Int.add x y) 1000
-                             | I.Value.Error _ | I.Value.Cycle -> -1)
-                          | false -> -1
-                        in
-                        yield_from (I.poll ()) r;
-                        yield_from (I.Signal.emit e v) r;
-                        loop ()
-                      in
-                      loop ())
-             | Some mismatch ->
-               let acc = Shared.make 0 in
-               let ck =
-                 Shared.make
-                   (fun (mine : int) ->
-                      match Int.equal (Shared.get acc) mine with
-                      | true -> ()
-                      | false -> mismatch ())
-               in
-               let add =
-                 Shared.make
-                   (fun (trail : I.Trail.t[int]) (d : int) ->
-                      Shared.set acc (Int.add (Shared.get acc) d);
-                      I.Trail.push trail d)
-               in
-               let undo (d : int) =
-                 Shared.set acc (Int.sub (Shared.get acc) d)
-               in
-               (* An epoch adds to [acc] between a snapshot (a poll) and
-                  the following read, so a restore that doesn't rewind is
-                  caught. *)
-               match odd (Int.add a b) with
-               | true ->
-                 I.Signal.scan_frame_with_trail
+           (let positive v =
+              match Int.lt v 0 with
+              | true -> raise (Failure "scan")
+              | false -> v
+            in
+            match trail_mismatch with
+            | None ->
+              I.map
+                (I.Signal.scan_frame
                    st
-                   undo
-                   (fun (trail : I.Trail.t[int]) (e : I.Signal.emitter[int]) ->
+                   (fun (e : I.Signal.emitter[int]) ->
                       fun (r : I.Reader.t) =>
-                        let loop (mine : int) =
-                          Shared.get ck mine;
+                        let loop (_ : unit) =
                           let x =
                             match
                               yield_from
@@ -598,9 +552,6 @@ let build
                             | I.Value.Error _ | I.Value.Cycle -> -1
                           in
                           yield_from (I.poll ()) r;
-                          Shared.get add trail (Int.add x 3);
-                          let mine2 = Int.add mine (Int.add x 3) in
-                          Shared.get ck mine2;
                           let v =
                             match Int.ge x 0 with
                             | true ->
@@ -613,68 +564,145 @@ let build
                                | I.Value.Error _ | I.Value.Cycle -> -1)
                             | false -> -1
                           in
-                          Shared.get ck mine2;
-                          Shared.get add trail 1;
-                          let mine3 = Int.add mine2 1 in
-                          Shared.get ck mine3;
-                          yield_from (I.poll ()) r;
-                          Shared.get ck mine3;
                           yield_from (I.poll ()) r;
                           yield_from (I.Signal.emit e v) r;
-                          Shared.get ck mine3;
-                          loop mine3
+                          loop ()
                         in
-                        loop 0)
-               | false ->
-                 I.Signal.scan_with_trail
-                   st
-                   undo
-                   0
-                   (fun (trail : I.Trail.t[int]) (mine : int) ->
-                      fun (r : I.Reader.t) =>
-                        Shared.get ck mine;
-                        let x =
-                          match
-                            yield_from
-                              (I.read_result (pick inputs watched nodes a))
-                              r
-                          with
-                          | I.Value.Value x -> x
-                          | I.Value.Error _ | I.Value.Cycle -> -1
-                        in
-                        yield_from (I.poll ()) r;
-                        Shared.get add trail (Int.add x 3);
-                        let mine2 = Int.add mine (Int.add x 3) in
-                        Shared.get ck mine2;
-                        let v =
-                          match Int.ge x 0 with
-                          | true ->
-                            (match
+                        loop ()))
+                positive
+            | Some mismatch ->
+              let acc = Shared.make 0 in
+              let ck =
+                Shared.make
+                  (fun (mine : int) ->
+                     match Int.equal (Shared.get acc) mine with
+                     | true -> ()
+                     | false -> mismatch ())
+              in
+              let add =
+                Shared.make
+                  (fun (trail : I.Trail.t[int]) (d : int) ->
+                     Shared.set acc (Int.add (Shared.get acc) d);
+                     I.Trail.push trail d)
+              in
+              let undo (d : int) =
+                Shared.set acc (Int.sub (Shared.get acc) d)
+              in
+              (* An epoch adds to [acc] between a snapshot (a poll) and
+                 the following read, so a restore that doesn't rewind is
+                 caught. *)
+              let s =
+                match odd (Int.add a b) with
+                | true ->
+                  I.Signal.scan_frame_with_trail
+                    st
+                    undo
+                    (fun
+                         (trail : I.Trail.t[int])
+                         (e : I.Signal.emitter[int * int]) ->
+                       fun (r : I.Reader.t) =>
+                         let loop (mine : int) =
+                           Shared.get ck mine;
+                           let x =
+                             match
                                yield_from
-                                 (I.read_result (pick inputs watched nodes b))
+                                 (I.read_result (pick inputs watched nodes a))
                                  r
                              with
-                             | I.Value.Value y -> Int.rem (Int.add x y) 1000
-                             | I.Value.Error _ | I.Value.Cycle -> -1)
-                          | false -> -1
-                        in
-                        Shared.get ck mine2;
-                        Shared.get add trail 1;
-                        let mine3 = Int.add mine2 1 in
-                        Shared.get ck mine3;
-                        yield_from (I.poll ()) r;
-                        Shared.get ck mine3;
-                        yield_from (I.poll ()) r;
-                        yield_from (I.poll ()) r;
-                        Shared.get ck mine3;
-                        (mine3, v))
-           in
-           I.map
-             s
-             (fun v ->
-                match Int.lt v 0 with
-                | true -> raise (Failure "scan")
-                | false -> v)
+                             | I.Value.Value x -> x
+                             | I.Value.Error _ | I.Value.Cycle -> -1
+                           in
+                           yield_from (I.poll ()) r;
+                           Shared.get add trail (Int.add x 3);
+                           let mine2 = Int.add mine (Int.add x 3) in
+                           Shared.get ck mine2;
+                           let v =
+                             match Int.ge x 0 with
+                             | true ->
+                               (match
+                                  yield_from
+                                    (I.read_result
+                                       (pick inputs watched nodes b))
+                                    r
+                                with
+                                | I.Value.Value y -> Int.rem (Int.add x y) 1000
+                                | I.Value.Error _ | I.Value.Cycle -> -1)
+                             | false -> -1
+                           in
+                           Shared.get ck mine2;
+                           Shared.get add trail 1;
+                           let mine3 = Int.add mine2 1 in
+                           Shared.get ck mine3;
+                           yield_from (I.poll ()) r;
+                           Shared.get ck mine3;
+                           yield_from (I.poll ()) r;
+                           yield_from (I.Signal.emit e (v, mine3)) r;
+                           Shared.get ck mine3;
+                           loop mine3
+                         in
+                         loop 0)
+                | false ->
+                  I.Signal.scan_with_trail
+                    st
+                    undo
+                    0
+                    (fun (trail : I.Trail.t[int]) (mine : int) ->
+                       fun (r : I.Reader.t) =>
+                         Shared.get ck mine;
+                         let x =
+                           match
+                             yield_from
+                               (I.read_result (pick inputs watched nodes a))
+                               r
+                           with
+                           | I.Value.Value x -> x
+                           | I.Value.Error _ | I.Value.Cycle -> -1
+                         in
+                         yield_from (I.poll ()) r;
+                         Shared.get add trail (Int.add x 3);
+                         let mine2 = Int.add mine (Int.add x 3) in
+                         Shared.get ck mine2;
+                         let v =
+                           match Int.ge x 0 with
+                           | true ->
+                             (match
+                                yield_from
+                                  (I.read_result (pick inputs watched nodes b))
+                                  r
+                              with
+                              | I.Value.Value y -> Int.rem (Int.add x y) 1000
+                              | I.Value.Error _ | I.Value.Cycle -> -1)
+                           | false -> -1
+                         in
+                         Shared.get ck mine2;
+                         Shared.get add trail 1;
+                         let mine3 = Int.add mine2 1 in
+                         Shared.get ck mine3;
+                         yield_from (I.poll ()) r;
+                         Shared.get ck mine3;
+                         yield_from (I.poll ()) r;
+                         yield_from (I.poll ()) r;
+                         Shared.get ck mine3;
+                         (mine3, (v, mine3)))
+              in
+              (* The scan's output carries its count: at every idle check,
+                 a needed scan with a value has [acc] at the count of the
+                 epoch it committed it. *)
+              commits.[i] <-
+                Some
+                  (fun (_ : unit) ->
+                     match I.Debug.value s with
+                     | Some (I.Value.Value (_, mine)) ->
+                       Int.equal (Shared.get acc) mine
+                     | Some (I.Value.Error _ | I.Value.Cycle) | None -> true);
+              I.map
+                s
+                (fun p ->
+                   match p with
+                   | v, _ ->
+                     match Int.lt v 0 with
+                     | true -> raise (Failure "scan")
+                     | false -> v))
          | Formula.Chk_add (a, b) ->
            mk
              st
@@ -784,7 +812,13 @@ let build
          add 0;
          add 1
        | _ -> ());
-  {Sheet.nodes = nodes; experts = experts; deps = deps; targets = targets}
+  {
+    Sheet.nodes = nodes;
+    experts = experts;
+    deps = deps;
+    targets = targets;
+    commits = commits;
+  }
 
 let remove_at (xs : array['a]) (k : int) =
   let loop j =
@@ -1320,18 +1354,31 @@ let make_world
                   ", expected ";
                   show_opt expected.[c];
                 ]);
-         match equal (I.Debug.is_necessary sheet.nodes.[c]) needed.[c] with
-         | true -> ()
-         | false ->
-           report
-             [
-               "cell ";
-               Int.to_string c;
-               " necessary ";
-               show (I.Debug.is_necessary sheet.nodes.[c]);
-               ", expected ";
-               show needed.[c];
-             ]);
+         (match equal (I.Debug.is_necessary sheet.nodes.[c]) needed.[c] with
+          | true -> ()
+          | false ->
+            report
+              [
+                "cell ";
+                Int.to_string c;
+                " necessary ";
+                show (I.Debug.is_necessary sheet.nodes.[c]);
+                ", expected ";
+                show needed.[c];
+              ]);
+         match (needed.[c], sheet.commits.[c]) with
+         | true, Some consistent ->
+           (match consistent () with
+            | true -> ()
+            | false ->
+              totals.*.trail_mismatches <- Int.add totals.*.trail_mismatches 1;
+              report
+                [
+                  "cell ";
+                  Int.to_string c;
+                  ": shared state isn't its last committed epoch's";
+                ])
+         | _ -> ());
     fresh_check ()
   in
   let close (_ : unit) =

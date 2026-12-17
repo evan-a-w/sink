@@ -1,0 +1,80 @@
+module Point = struct
+  type t['p] = {point : 'p; mark : int}
+end
+
+module Data = struct
+  type t['p, 'u] = {
+    trail : Trail.t['u];
+    base : Point.t['p];
+    prev : option[Point.t['p]];
+    trash : array['p];
+    (* Runs start from [prev], redoing the last emitted epoch, until one
+       emits. *)
+    redoing : bool;
+    (* The last run emitted (no run started since). *)
+    emitted : bool;
+  }
+end
+
+type t['p, 'u] = ptr[Data.t['p, 'u]]
+
+let create (trail : Trail.t['u]) (init : 'p) : t['p, 'u] =
+  Ptr.make
+    {
+      Data.trail = trail;
+      base = {Point.point = init; mark = Trail.mark trail};
+      prev = None;
+      trash = [||];
+      redoing = false;
+      emitted = false;
+    }
+
+let current_point (t : t['p, 'u]) : Point.t['p] =
+  match (t.*.redoing, t.*.prev) with
+  | true, Some p -> p
+  | _ -> t.*.base
+
+let current (t : t['p, 'u]) : 'p = (current_point t).point
+let rewind (t : t['p, 'u]) = Trail.rewind t.*.trail (current_point t).mark
+
+let start (t : t['p, 'u]) (why : Graph.Restart.t) : bool =
+  let switch =
+    match (why, t.*.emitted, t.*.prev) with
+    | Graph.Restart.Redo, true, Some _ -> true
+    | _ -> false
+  in
+  (match switch with
+   | true -> t.*.redoing <- true
+   | false -> ());
+  t.*.emitted <- false;
+  switch
+
+let emit (t : t['p, 'u]) (after : 'p) =
+  let trail = t.*.trail in
+  let next = {Point.point = after; mark = Trail.mark trail} in
+  (match t.*.redoing with
+   | true ->
+     Array.push t.*.trash t.*.base.point;
+     t.*.redoing <- false
+   | false ->
+     (match t.*.prev with
+      | Some p -> Array.push t.*.trash p.point
+      | None -> ());
+     t.*.prev <- Some t.*.base;
+     Trail.forget_before trail t.*.base.mark);
+  t.*.base <- next;
+  t.*.emitted <- true
+
+let empty_trash {F : Free with type t = 'p} (t : t['p, 'u]) =
+  match Array.pop t.*.trash with
+  | Some p ->
+    F.free p;
+    empty_trash {F} t
+  | None -> ()
+
+let dispose {F : Free with type t = 'p} (t : t['p, 'u]) =
+  empty_trash {F} t;
+  F.free t.*.base.point;
+  match t.*.prev with
+  | Some p -> F.free p.point
+  | None -> ()

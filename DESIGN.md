@@ -631,16 +631,21 @@ without checkpointing.
     state in `Shared.t` (which copies in O(1)): its epochs `Trail.push` how
     to undo each change. The trail is the runner's, and only its scan's
     body may push to it (`push` raises `Outside_computation` outside a
-    step of its owner). Every restart point (a `Restart_point.t`: the state
-    or frame after the last epoch, the one before it; and each snapshot)
-    records the trail's mark when it was taken, every restart rewinds to
-    its restart point's mark, and entries older than the state before the
-    last epoch (the oldest restart point) are forgotten: a rewind past them
-    is an internal error, not clamped. A failed epoch's snapshots are
-    dropped: it restarts from the epoch's start. A scan made unnecessary
-    (`release`) drops its snapshots and goes back to its next start's
-    restart point at once, rewinding its trail, so an abandoned epoch's
-    effects don't outlive it while the scan is unobserved.
+    step of its owner). A scan's restart points (`Restart_points`, shared
+    by both forms: the state or frame after the last epoch that emitted
+    and the one before it) and each snapshot record the trail's mark when
+    taken; every restart rewinds to its restart point's mark, and entries
+    older than the oldest restart point are forgotten: a rewind past them,
+    or past the end, is an internal error, not clamped. A failed epoch's
+    snapshots are dropped: it restarts from the epoch's start. Effects
+    never outlive the epoch that made them: an epoch that ends without
+    emitting (it raised, or was answered Cycle) rewinds its trail at once,
+    and so does releasing a scan made unnecessary (which also drops its
+    snapshots, and leaves the frame to be rebuilt at the next start: only
+    the trail's undos run at release, no epoch and no copy). So between stabilizations the shared state
+    is always that of the epoch the scan's restart point is after: its
+    last emitted one, or, while a cycle formed around it has the scan
+    redo that epoch, the one before.
     The deviations from incr.md, so: a frame scan's frame needs `Copy`
     (not only `Free`), as its restart point is a copy of it; and the
     explicit-state scan is new, for state too big to copy per epoch.

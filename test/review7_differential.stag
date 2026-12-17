@@ -93,3 +93,15 @@ let%expect_test "review11 trail scans" =
   } in
   H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 40} 1 20 8;
   [%expect {| checks=1709 non-values=742 cycles=376 aborts=163 paused clean checks=8212 pokes=245 refused=5 cancels=790 body cancels=29 trail mismatches=0 failing seeds=0 |}]
+
+let%expect_test "review11 trail scans, experts, replay" =
+  let opts = {
+    H.Sweep_config.slice_limit = 100000;
+    no_expert = false;
+    no_scan = false;
+    no_cancel = false;
+    trail_scans = true;
+    replay = 4;
+  } in
+  H.sweep opts {H.Params.inputs = 2; cells = 14; forward = 85} 100 115 8;
+  [%expect {| checks=1854 non-values=1343 cycles=793 aborts=159 paused clean checks=14341 pokes=538 refused=12 cancels=1252 body cancels=23 trail mismatches=0 failing seeds=0 |}]

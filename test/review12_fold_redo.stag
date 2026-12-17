@@ -1,0 +1,79 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+(* Review 12. review3_cycles.stag's graph with x a state scan (fold_runner)
+   counting its epochs. x's only
+   input, y, is Cycle throughout. Closing the cycle w -> x -> y -> w forces x
+   (a merge reruns members not computed as on the cycle), and opening it
+   again forces it once more (a split reruns members answered Cycle). A
+   forced scan redoes its last epoch from the state before it, so internal
+   scheduling events add no epochs: x stays 1 (see review8_forced_epoch.stag
+   for the frame scan). *)
+let build (st : I.State.t) (c : I.Var.t[int]) =
+  let wc = I.Var.watch c in
+  let zs : array[I.t[int]] = [||] in
+  let z1 =
+    I.node st (fun (r : I.Reader.t) => Int.add (yield_from (I.read zs.[0]) r) 1)
+  in
+  let z2 =
+    I.node st (fun (r : I.Reader.t) => Int.add (yield_from (I.read z1) r) 1)
+  in
+  Array.push zs z2;
+  let ws : array[I.t[int]] = [||] in
+  let y =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let a = yield_from (I.read ws.[0]) r in
+         let b = yield_from (I.read z1) r in
+         Int.add a b)
+  in
+  let x =
+    I.Signal.scan
+      st
+      0
+      (fun (epochs : int) ->
+         fun (r : I.Reader.t) =>
+           let _ = yield_from (I.read_result y) r in
+           let n = Int.add epochs 1 in
+           (n, n))
+  in
+  let w =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read wc) r with
+         | 1 ->
+           (match yield_from (I.read_result x) r with
+            | I.Value.Value v -> v
+            | I.Value.Error _ | I.Value.Cycle -> 7)
+         | _ -> 0)
+  in
+  Array.push ws w;
+  [|I.Observer.create x; I.Observer.create w; I.Observer.create y|]
+
+let%expect_test "review12 fold: a transient cycle and a state scan whose input never changed" =
+  let st = I.State.create () in
+  let c = I.Var.create st 0 in
+  let os = build st c in
+  U.stabilize st;
+  U.print_obs "x" os.[0];
+  I.Var.set c 1;
+  U.stabilize st;
+  U.print_obs "x" os.[0];
+  I.Var.set c 0;
+  U.stabilize st;
+  U.print_obs "x" os.[0];
+  I.Var.set c 1;
+  U.stabilize st;
+  I.Var.set c 0;
+  U.stabilize st;
+  U.print_obs "x" os.[0];
+  U.check_invariants st;
+  [%expect {|
+    x = 1
+    x = Cycle
+    x = 1
+    x = 1
+    |}]

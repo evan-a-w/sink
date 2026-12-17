@@ -17,8 +17,8 @@ val push : t['u] -> 'u -> unit
 
 (* Undoes (newest first) and removes the entries pushed since [mark]. Each
    entry is removed before it is undone, so an undo that raises is not
-   applied again. A [mark] before a forgotten entry is an internal error
-   ([Failure]). *)
+   applied again. A [mark] before a forgotten entry, or after the last
+   entry, is an internal error ([Failure]). *)
 val rewind : t['u] -> int -> unit
 
 (* Frees the entries before [mark]: nothing rewinds past it any more. *)

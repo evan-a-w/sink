@@ -1,0 +1,230 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let config : I.State.Config.t = {
+  min_checkpoint_work = 4;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+  replay_every = 0;
+}
+
+let show (what : string) (n : int) =
+  print_endline (String.concat "" [what; Int.to_string n])
+
+(* Review 12. As review11_trail.stag's first test, for a frame scan
+   (scan_runner's release). *)
+let%expect_test "review12: a released frame scan undoes its abandoned epoch" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 10 in
+  let sel = I.Var.create st false in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let wsel = I.Var.watch sel in
+  let slow_started = Shared.make false in
+  let slow_a =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         Shared.set slow_started true;
+         yield_from (I.poll ()) r;
+         yield_from (I.poll ()) r;
+         0)
+  in
+  let slow_b = I.return st 0 in
+  let total = Shared.make 0 in
+  let s =
+    I.Signal.scan_frame_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      (fun (trail : I.Trail.t[int]) (e : I.Signal.emitter[int]) ->
+         fun (r : I.Reader.t) =>
+           let loop (_ : unit) =
+             let v = yield_from (I.read wx) r in
+             Shared.set total (Int.add (Shared.get total) v);
+             I.Trail.push trail v;
+             yield_from (I.poll ()) r;
+             yield_from (I.poll ()) r;
+             yield_from (I.poll ()) r;
+             yield_from (I.poll ()) r;
+             let w = yield_from (I.read wy) r in
+             Shared.set total (Int.add (Shared.get total) w);
+             I.Trail.push trail w;
+             let b = yield_from (I.read wsel) r in
+             let _ =
+               match b with
+               | true -> yield_from (I.read slow_a) r
+               | false -> yield_from (I.read slow_b) r
+             in
+             yield_from (I.Signal.emit e (Shared.get total)) r;
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set sel true;
+  let drive _ =
+    match Shared.get slow_started with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      drive ()
+  in
+  drive ();
+  I.State.cancel st;
+  I.Observer.disallow_future_use o;
+  U.stabilize st;
+  show "shared total after release: " (Shared.get total);
+  U.check_invariants st;
+  let o2 = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s again" o2;
+  show "shared total: " (Shared.get total);
+  [%expect {|
+    s = 11
+    shared total after release: 11
+    s again = 22
+    shared total: 22
+    |}]
+
+(* A failed epoch (here a body raising after its push) undoes its partial
+   effect at once: between stabilizations the shared state is the last
+   emitted epoch's while the scan shows the error. *)
+let%expect_test "review12: a failed epoch's effects between stabilizations" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           match Int.equal v 5 with
+           | true -> raise (Failure "boom")
+           | false -> ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  I.Var.set x 5;
+  U.stabilize st;
+  U.print_obs "s" o;
+  show "shared total after failure: " (Shared.get total);
+  I.Var.set x 2;
+  U.stabilize st;
+  U.print_obs "s" o;
+  show "shared total: " (Shared.get total);
+  [%expect {|
+    s = 1
+    s = Error: boom
+    shared total after failure: 1
+    s = 3
+    shared total: 3
+    |}]
+
+(* A trail leaked to another node's body, pushed to while that body runs
+   inside the scan's stabilization (nested under the scan's read), is
+   refused. *)
+let%expect_test "review12: a trail pushed to from a node the scan reads" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let leaked : Shared.t[option[I.Trail.t[int]]] = Shared.make None in
+  let other =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let v = yield_from (I.read wx) r in
+         (match Shared.get leaked with
+          | Some t ->
+            (match I.Trail.push t 1000 with
+             | () -> print_endline "pushed from another body"
+             | exception I.Usage_error.Raised _ -> print_endline "refused")
+          | None -> print_endline "no trail yet");
+         v)
+  in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         Shared.set leaked (Some trail);
+         fun (r : I.Reader.t) => let v = yield_from (I.read other) r in ((), v))
+  in
+  let o = I.Observer.create s in
+  U.stabilize st;
+  I.Var.set x 2;
+  U.stabilize st;
+  U.print_obs "s" o;
+  show "total: " (Shared.get total);
+  [%expect {|
+    refused
+    refused
+    s = 2
+    total: 0
+    |}]
+
+(* An epoch answered Cycle (here the scan pushes, then reads a node that a
+   cycle forms through) undoes its partial effect at once. The cycle
+   forming redoes the scan's last epoch, from the state before it, so that
+   epoch's effect is undone too (total 0, not 1) while the scan is Cycle;
+   when the cycle opens the scan recovers. *)
+let%expect_test "review12: an epoch answered Cycle undoes its effects" =
+  let st = I.State.create () in
+  let c = I.Var.create st 0 in
+  let wc = I.Var.watch c in
+  let total = Shared.make 0 in
+  let ys : array[I.t[int]] = [||] in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      0
+      (fun (trail : I.Trail.t[int]) (n : int) ->
+         fun (r : I.Reader.t) =>
+           Shared.set total (Int.add (Shared.get total) 1);
+           I.Trail.push trail 1;
+           let v = yield_from (I.read ys.[0]) r in
+           (Int.add n 1, Int.add v (Shared.get total)))
+  in
+  let y =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         match yield_from (I.read wc) r with
+         | 1 -> yield_from (I.read s) r
+         | _ -> 100)
+  in
+  Array.push ys y;
+  let o = I.Observer.create s in
+  U.stabilize st;
+  U.print_obs "s" o;
+  show "total: " (Shared.get total);
+  I.Var.set c 1;
+  U.stabilize st;
+  U.print_obs "s" o;
+  show "total with the cycle: " (Shared.get total);
+  I.Var.set c 0;
+  U.stabilize st;
+  U.print_obs "s" o;
+  show "total: " (Shared.get total);
+  U.check_invariants st;
+  [%expect {|
+    s = 101
+    total: 1
+    s = Cycle
+    total with the cycle: 0
+    s = 101
+    total: 1
+    |}]

@@ -189,7 +189,9 @@ end
    (which costs nothing to copy): the scan's epochs [push] how to undo
    each change they make to it, and on every restart the scan undoes
    (newest first) what was pushed since the restart point it restarts
-   from. Copying a trail aliases it. *)
+   from. An epoch that fails or is answered Cycle, and a scan made
+   unnecessary, undo theirs at once: between stabilizations the state is
+   that of the epoch the scan restarts after. Copying a trail aliases it. *)
 module Trail : sig
   type t['u]
 

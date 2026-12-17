@@ -41,6 +41,10 @@ let rewind (t : t['u]) (mark : int) =
      raise
        (Failure "Incr: internal error: trail rewound past a forgotten entry")
    | false -> ());
+  (match Int.gt target (Array.length t.entries) with
+   | true ->
+     raise (Failure "Incr: internal error: trail rewound to a later mark")
+   | false -> ());
   let loop _ =
     match Int.gt (Array.length t.entries) target with
     | false -> ()
