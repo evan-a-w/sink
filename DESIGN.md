@@ -268,7 +268,13 @@ cutoff becomes `Error` for its node.
   exceptions are raised once the stabilization has finished. The computations on the
   stack are abandoned (`abandon_stack`, shared with cancellation, below).
   Each drops its uncommitted reads, and owes a rerun from the read it
-  started from at most (`Computed.owed`).
+  started from at most (`Computed.owed`). Abandoning always completes: a
+  snapshot whose copy raises (taken of a computation abandoned at a poll)
+  is just not taken, and the first exception (the one that aborted the
+  stabilization, or for `cancel` the copy's) is raised once the stack is
+  abandoned. A frame scan's emit copies its frame (its next restart
+  point) before anything changes, so a copy that raises ends the epoch
+  with that `Error`, undone like any failed epoch.
 - **Progress across abandons.** An abandoned computation suspended at a
   poll is snapshotted first (if its mode allows). Its snapshots are all
   of this computation (`R.start` dropped those after where it started), so
@@ -290,10 +296,12 @@ cutoff becomes `Error` for its node.
   after the input that triggered the recomputation changed (so a chain of
   budgeted slices never finished). This applies to first computations as
   well (only adaptive nodes snapshot when abandoned: an expert node
-  resumes from its own checkpoints only). An abandoned computation is also
-  queued for release (`queue_release`, as a node made unnecessary is):
-  the computation that needed it may have been abandoned before it became
-  necessary itself, so the node may never be needed again. If it isn't
+  resumes from its own checkpoints only). An abandoned computation, and one
+  that finishes while its node isn't necessary, are also queued for
+  release (`queue_release`, as a node made unnecessary is): the
+  computation that needed it may be abandoned before it commits (so
+  before the node becomes necessary), and then the node may never be
+  needed again. If it isn't
   necessary when a stabilization next completes, it is released, freeing
   its snapshots (and undoing a scan's interrupted epoch); until then its
   progress is kept for resumption.
@@ -669,8 +677,12 @@ without checkpointing.
     one, or, while a cycle formed around it has the scan redo that epoch,
     the one before (so while the scan is `Cycle` that epoch's effects are
     undone too). This excludes a cancelled or paused (incomplete)
-    stabilization: an epoch it interrupted keeps its effects up to its
-    last snapshot, to resume from there.
+    stabilization: an epoch it interrupted keeps all its effects until it
+    resumes (rewinding to the snapshot it resumes from) or its scan is
+    released. The sweeps check this exactly: each epoch logs its count by
+    epoch number, and after every completed stabilization a scan's shared
+    total is the count logged for its current restart point
+    (`Debug.scan_point`).
     The deviations from incr.md, so: a frame scan's frame needs `Copy`
     (not only `Free`), as its restart point is a copy of it; and the
     explicit-state scan is new, for state too big to copy per epoch.

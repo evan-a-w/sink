@@ -1,0 +1,322 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let config : I.State.Config.t = {
+  min_checkpoint_work = 4;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+  replay_every = 0;
+}
+
+let show (what : string) (n : int) =
+  print_endline (String.concat "" [what; Int.to_string n])
+
+let stab (st : I.State.t) =
+  match U.stabilize st with
+  | () -> ()
+  | exception e ->
+    print_endline (String.concat "" ["raised: "; U.exn_message e])
+
+module Bomb = struct
+  type t = {armed : ptr[bool]; sticky : bool}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (_ : t @ local) = ()
+
+    let copy (b : t) =
+      match b.armed.* with
+      | true ->
+        (match b.sticky with
+         | true -> ()
+         | false -> b.armed.* <- false);
+        raise (Failure "copy")
+      | false -> {armed = b.armed; sticky = b.sticky}
+  end
+end
+
+(* A frame scan whose frame copy at its emit raises (once): the epoch ends
+   with that Error, its effects undone (they used to be applied twice). *)
+let%expect_test "r20: raising copy at a frame scan's emit" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let bomb = {Bomb.armed = Ptr.make false; sticky = false} in
+  let s =
+    I.Signal.scan_frame_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      (fun (trail : I.Trail.t[int]) (e : I.Signal.emitter[int]) ->
+         let b = bomb in
+         fun (r : I.Reader.t) =>
+           let loop (_ : unit) =
+             let _ = b in
+             let v = yield_from (I.read wx) r in
+             Shared.set total (Int.add (Shared.get total) v);
+             I.Trail.push trail v;
+             yield_from (I.poll ()) r;
+             yield_from (I.Signal.emit e (Shared.get total)) r;
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  stab st;
+  U.print_obs "s" o;
+  bomb.armed.* <- true;
+  I.Var.set x 2;
+  stab st;
+  stab st;
+  U.print_obs "s" o;
+  show "total: " (Shared.get total);
+  U.check_invariants st;
+  [%expect {|
+    s = 1
+    s = Error: copy
+    total: 1
+    |}]
+
+(* Cancelling while the running node's frame copy raises: abandoning it
+   takes a snapshot (adaptive, at a poll), whose copy raises. Cancel must
+   still abandon the stabilization. *)
+let%expect_test "r20: cancel whose abandon snapshot raises" =
+  let st =
+    I.State.create_with_config
+      {config with I.State.Config.min_checkpoint_work = 100}
+  in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let bomb = {Bomb.armed = Ptr.make false; sticky = true} in
+  let polled = Shared.make false in
+  let n =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let _ = bomb in
+         let v = yield_from (I.read wx) r in
+         Shared.set polled true;
+         yield_from (I.poll ()) r;
+         yield_from (I.poll ()) r;
+         v)
+  in
+  let o = I.Observer.create n in
+  stab st;
+  U.print_obs "n" o;
+  Shared.set polled false;
+  I.Var.set x 2;
+  let go _ =
+    match Shared.get polled with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      go ()
+  in
+  go ();
+  bomb.armed.* <- true;
+  (match I.State.cancel st with
+   | () -> print_endline "cancelled"
+   | exception e ->
+     print_endline (String.concat "" ["cancel raised: "; U.exn_message e]));
+  print_endline
+    (match I.State.is_stabilizing st with
+     | true -> "still stabilizing"
+     | false -> "not stabilizing");
+  U.check_invariants st;
+  bomb.armed.* <- false;
+  stab st;
+  U.print_obs "n" o;
+  U.check_invariants st;
+  [%expect {|
+    n = 1
+    cancel raised: copy
+    not stabilizing
+    n = 2
+    |}]
+
+(* A node computed (to completion) only for a reader that is cancelled
+   before committing its read: it never became necessary, so like an
+   interrupted one it should be released at the next completed
+   stabilization that doesn't need it. *)
+let%expect_test "r20: completed computation of an abandoned reader" =
+  let st =
+    I.State.create_with_config
+      {config with I.State.Config.min_checkpoint_work = 1}
+  in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let polled = Shared.make false in
+  let n =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let v = yield_from (I.read wx) r in
+         yield_from (I.poll ()) r;
+         yield_from (I.poll ()) r;
+         v)
+  in
+  let reader =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let v = yield_from (I.read n) r in
+         Shared.set polled true;
+         yield_from (I.poll ()) r;
+         v)
+  in
+  let o = I.Observer.create reader in
+  let go _ =
+    match Shared.get polled with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      go ()
+  in
+  go ();
+  I.State.cancel st;
+  I.Observer.disallow_future_use o;
+  stab st;
+  print_endline
+    (match I.Debug.has_snapshots n with
+     | true -> "n keeps snapshots"
+     | false -> "n has no snapshots");
+  print_endline
+    (match I.Debug.has_snapshots reader with
+     | true -> "reader keeps snapshots"
+     | false -> "reader has no snapshots");
+  U.check_invariants st;
+  [%expect {|
+    n has no snapshots
+    reader has no snapshots
+    |}]
+
+module Fbomb = struct
+  type t = {armed : ptr[bool]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (b : t @ local) =
+      match b.armed.* with
+      | true ->
+        b.armed.* <- false;
+        raise (Failure "free")
+      | false -> ()
+
+    let copy (b : t) : t = {armed = b.armed}
+  end
+end
+
+(* After an exception pauses a stabilization: observers can't be read
+   (documented); cancel abandons it, observers then read the last
+   completed values, and the next stabilization applies the change. *)
+let%expect_test "r20: paused by an exception, then cancel and read" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let bomb = {Fbomb.armed = Ptr.make false} in
+  let r =
+    I.Expert.Replaceable.create
+      st
+      (I.Node_options.default ())
+      (fun (r : I.Reader.t) => let _ = bomb in yield_from (I.read wx) r)
+  in
+  let o = I.Observer.create (I.Expert.Replaceable.watch r) in
+  let m = I.map wx (fun v -> Int.mul v 10) in
+  let om = I.Observer.create m in
+  stab st;
+  U.print_obs "n" o;
+  bomb.armed.* <- true;
+  I.Var.set x 2;
+  I.Expert.Replaceable.replace_body
+    r
+    (fun (r : I.Reader.t) => let v = yield_from (I.read wx) r in Int.mul v 100);
+  stab st;
+  (match I.Observer.value o with
+   | _ -> print_endline "read while paused"
+   | exception e ->
+     print_endline (String.concat "" ["read raised: "; U.exn_message e]));
+  I.State.cancel st;
+  U.check_invariants st;
+  I.Expert.Replaceable.replace_body
+    r
+    (fun (r : I.Reader.t) =>
+       let v = yield_from (I.read wx) r in
+       Int.mul v 1000);
+  stab st;
+  U.print_obs "n" o;
+  U.print_obs "m" om;
+  U.check_invariants st;
+  [%expect {|
+    n = 1
+    raised: free
+    read raised: Usage_error.Observer_read_during_stabilization
+    n = 2000
+    m = 20
+    |}]
+
+(* An epoch interrupted by a cancel keeps all its effects (as documented)
+   until it resumes, rewinding to its checkpoint, or is released. *)
+let%expect_test "r20: an interrupted epoch keeps its effects" =
+  let st =
+    I.State.create_with_config
+      {config with I.State.Config.min_checkpoint_work = 100}
+  in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let started = Shared.make false in
+  let slow =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         let v = yield_from (I.read wx) r in
+         Shared.set started true;
+         yield_from (I.poll ()) r;
+         v)
+  in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           let _ =
+             match Int.equal v 5 with
+             | true -> yield_from (I.read slow) r
+             | false -> 0
+           in
+           ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  stab st;
+  U.print_obs "s" o;
+  Shared.set started false;
+  I.Var.set x 5;
+  let go _ =
+    match Shared.get started with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      go ()
+  in
+  go ();
+  show "total before cancel: " (Shared.get total);
+  I.State.cancel st;
+  show "total after cancel: " (Shared.get total);
+  print_endline
+    (match I.Debug.has_snapshots s with
+     | true -> "snapshots"
+     | false -> "no snapshots");
+  [%expect {|
+    s = 1
+    total before cancel: 6
+    total after cancel: 6
+    no snapshots
+    |}]

@@ -74,7 +74,9 @@ module State : sig
      once the running step is done). Values computed so far are kept;
      abandoned computations keep their checkpoints from before the read
      they restarted from; handlers run only when a stabilization finishes.
-     Observers can't be read until one does. *)
+     Observers can't be read until one does. A computation abandoned at a
+     poll is snapshotted; a copy that raises takes no snapshot, and its
+     exception is raised once the stabilization is abandoned. *)
   val cancel : t -> unit
   val is_stabilizing : t -> bool
   val stabilization_num : t -> int
@@ -200,9 +202,9 @@ end
    the state is that of the epoch the scan restarts after: its last
    emitted one, except while a cycle formed around that epoch, when the
    scan redoes it from the state before it (its value is Cycle, and that
-   epoch's effects are undone too). A cancelled or paused stabilization
-   keeps the effects of the epochs it interrupted, up to their last
-   checkpoint, to resume from there. So read the shared state only
+   epoch's effects are undone too). An epoch interrupted by a cancelled or
+   paused stabilization keeps all its effects until it resumes (undoing
+   those since the checkpoint it resumes from) or its scan is released. So read the shared state only
    through the scan's outputs, not directly. An undo that raises
    is not applied again; the other undos still run. Copying a trail
    aliases it. *)
@@ -395,6 +397,10 @@ module Debug : sig
   (* Whether the node holds a snapshot of its body. Snapshots of a node
      made unnecessary are freed at the end of the stabilization. *)
   val has_snapshots : t['a] -> bool
+
+  (* A scan's current restart point: how many epochs emitted before the
+     one its next epoch starts after (None: not a scan). *)
+  val scan_point : t['a] -> option[int]
 
   (* The node's id, unique in its state. *)
   val id : t['a] -> int

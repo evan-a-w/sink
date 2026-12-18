@@ -1,5 +1,6 @@
 module Point = struct
-  type t['p] = {point : 'p; mark : int; id : int}
+  (* [epoch]: how many epochs emitted before it. *)
+  type t['p] = {point : 'p; mark : int; id : int; epoch : int}
 end
 
 module Mark = struct
@@ -29,7 +30,7 @@ let create (trail : Trail.t['u]) (init : 'p) : t['p, 'u] =
   Ptr.make
     {
       Data.trail = trail;
-      base = {Point.point = init; mark = Trail.mark trail; id = 0};
+      base = {Point.point = init; mark = Trail.mark trail; id = 0; epoch = 0};
       prev = None;
       trash = [||];
       redoing = false;
@@ -52,6 +53,7 @@ let current_point (t : t['p, 'u]) : Point.t['p] =
 
 let current (t : t['p, 'u]) : 'p = (current_point t).point
 let current_id (t : t['p, 'u]) : int = (current_point t).id
+let current_epoch (t : t['p, 'u]) : int = (current_point t).epoch
 let rewind (t : t['p, 'u]) = Trail.rewind t.*.trail (current_point t).mark
 
 let start (t : t['p, 'u]) (why : Graph.Restart.t) =
@@ -64,9 +66,12 @@ let start (t : t['p, 'u]) (why : Graph.Restart.t) =
 
 let emit (t : t['p, 'u]) (after : 'p) =
   let trail = t.*.trail in
-  let next =
-    {Point.point = after; mark = Trail.mark trail; id = fresh_stamp t}
-  in
+  let next = {
+    Point.point = after;
+    mark = Trail.mark trail;
+    id = fresh_stamp t;
+    epoch = Int.add (current_point t).epoch 1;
+  } in
   (match t.*.redoing with
    | true ->
      Array.push t.*.trash t.*.base.point;

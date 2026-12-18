@@ -16,7 +16,7 @@ let%expect_test "review7 no scans, no cancels (polls only)" =
     replay = 0;
   } in
   H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
-  [%expect {| checks=604 non-values=327 cycles=76 aborts=21 paused clean checks=1764 pokes=62 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
+  [%expect {| checks=604 non-values=327 cycles=76 aborts=21 paused clean checks=1767 pokes=62 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
 
 let%expect_test "review7 cancels, no scans" =
   let opts = {
@@ -28,7 +28,7 @@ let%expect_test "review7 cancels, no scans" =
     replay = 0;
   } in
   H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
-  [%expect {| checks=667 non-values=345 cycles=100 aborts=50 paused clean checks=1933 pokes=64 refused=2 cancels=159 body cancels=15 failing seeds=0 |}]
+  [%expect {| checks=663 non-values=342 cycles=93 aborts=45 paused clean checks=1821 pokes=64 refused=3 cancels=148 body cancels=15 failing seeds=0 |}]
 
 let%expect_test "review7 scans, no cancels" =
   let opts = {
@@ -40,7 +40,7 @@ let%expect_test "review7 scans, no cancels" =
     replay = 0;
   } in
   H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
-  [%expect {| checks=646 non-values=312 cycles=83 aborts=21 paused clean checks=2143 pokes=67 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
+  [%expect {| checks=652 non-values=318 cycles=83 aborts=22 paused clean checks=2148 pokes=67 refused=3 cancels=0 body cancels=0 failing seeds=0 |}]
 
 let%expect_test "review7 everything" =
   let opts = {
@@ -52,7 +52,7 @@ let%expect_test "review7 everything" =
     replay = 0;
   } in
   H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 60} 1 8 8;
-  [%expect {| checks=658 non-values=334 cycles=91 aborts=48 paused clean checks=1625 pokes=71 refused=1 cancels=182 body cancels=9 failing seeds=0 |}]
+  [%expect {| checks=647 non-values=325 cycles=85 aborts=42 paused clean checks=1507 pokes=70 refused=1 cancels=172 body cancels=8 failing seeds=0 |}]
 
 let%expect_test "review7 experts, everything" =
   let opts = {
@@ -64,7 +64,7 @@ let%expect_test "review7 experts, everything" =
     replay = 0;
   } in
   H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 40} 1 8 8;
-  [%expect {| checks=711 non-values=364 cycles=191 aborts=70 paused clean checks=2889 pokes=75 refused=4 cancels=335 body cancels=23 failing seeds=0 |}]
+  [%expect {| checks=711 non-values=364 cycles=191 aborts=70 paused clean checks=2893 pokes=75 refused=4 cancels=335 body cancels=23 failing seeds=0 |}]
 
 (* Cycle churn: few inputs, many cells, mostly forward references, so
    components are promoted to cycles, merged and split often. *)
@@ -92,7 +92,7 @@ let%expect_test "review11 trail scans" =
     replay = 0;
   } in
   H.sweep opts {H.Params.inputs = 3; cells = 10; forward = 40} 1 20 8;
-  [%expect {| checks=1709 non-values=742 cycles=376 aborts=163 paused clean checks=8212 pokes=245 refused=5 cancels=790 body cancels=29 trail mismatches=0 failing seeds=0 |}]
+  [%expect {| checks=1709 non-values=742 cycles=378 aborts=160 paused clean checks=8216 pokes=245 refused=5 cancels=790 body cancels=29 trail mismatches=0 failing seeds=0 |}]
 
 let%expect_test "review11 trail scans, experts, replay" =
   let opts = {
@@ -104,4 +104,4 @@ let%expect_test "review11 trail scans, experts, replay" =
     replay = 4;
   } in
   H.sweep opts {H.Params.inputs = 2; cells = 14; forward = 85} 100 115 8;
-  [%expect {| checks=1854 non-values=1343 cycles=793 aborts=159 paused clean checks=14341 pokes=538 refused=12 cancels=1252 body cancels=23 trail mismatches=0 failing seeds=0 |}]
+  [%expect {| checks=1851 non-values=1338 cycles=848 aborts=196 paused clean checks=16278 pokes=583 refused=12 cancels=1393 body cancels=25 trail mismatches=0 failing seeds=0 |}]

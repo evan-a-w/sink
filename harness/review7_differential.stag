@@ -588,9 +588,18 @@ let build
               let undo (d : int) =
                 Shared.set acc (Int.sub (Shared.get acc) d)
               in
-              (* The counts the last emitted epoch started from and
-                 ended at: the scan's restart points. *)
-              let emitted = Shared.make (0, 0) in
+              (* [at.[k]]: the count after [k] emitted epochs (the
+                 scan's restart point [k]), recorded as epoch [k - 1]
+                 emits (a redone epoch records it again). *)
+              let at = Shared.make [|0|] in
+              let record =
+                Shared.make
+                  (fun (k : int) (mine : int) ->
+                     let a = Shared.get at in
+                     match Int.lt k (Array.length a) with
+                     | true -> a.[k] <- mine
+                     | false -> Array.push a mine)
+              in
               (* An epoch adds to [acc] between a snapshot (a poll) and
                  the following read, so a restore that doesn't rewind is
                  caught. *)
@@ -604,7 +613,7 @@ let build
                          (trail : I.Trail.t[int])
                          (e : I.Signal.emitter[int * int]) ->
                        fun (r : I.Reader.t) =>
-                         let loop (mine : int) =
+                         let loop (epoch : int) (mine : int) =
                            Shared.get ck mine;
                            let x =
                              match
@@ -639,104 +648,98 @@ let build
                            yield_from (I.poll ()) r;
                            Shared.get ck mine3;
                            yield_from (I.poll ()) r;
-                           Shared.set emitted (mine, mine3);
+                           Shared.get record (Int.add epoch 1) mine3;
                            yield_from (I.Signal.emit e (v, mine3)) r;
                            Shared.get ck mine3;
-                           loop mine3
+                           loop (Int.add epoch 1) mine3
                          in
-                         loop 0)
+                         loop 0 0)
                 | false ->
                   I.Signal.scan_with_trail
                     st
                     undo
-                    0
-                    (fun (trail : I.Trail.t[int]) (mine : int) ->
+                    (0, 0)
+                    (fun (trail : I.Trail.t[int]) (state : int * int) ->
                        fun (r : I.Reader.t) =>
-                         Shared.get ck mine;
-                         let x =
-                           match
-                             yield_from
-                               (I.read_result (pick inputs watched nodes a))
-                               r
-                           with
-                           | I.Value.Value x -> x
-                           | I.Value.Error _ | I.Value.Cycle -> -1
-                         in
-                         yield_from (I.poll ()) r;
-                         Shared.get add trail (Int.add x 3);
-                         let mine2 = Int.add mine (Int.add x 3) in
-                         Shared.get ck mine2;
-                         let v =
-                           match Int.ge x 0 with
-                           | true ->
-                             (match
-                                yield_from
-                                  (I.read_result (pick inputs watched nodes b))
-                                  r
-                              with
-                              | I.Value.Value y -> Int.rem (Int.add x y) 1000
-                              | I.Value.Error _ | I.Value.Cycle -> -1)
-                           | false -> -1
-                         in
-                         Shared.get ck mine2;
-                         Shared.get add trail 1;
-                         let mine3 = Int.add mine2 1 in
-                         Shared.get ck mine3;
-                         yield_from (I.poll ()) r;
-                         Shared.get ck mine3;
-                         yield_from (I.poll ()) r;
-                         yield_from (I.poll ()) r;
-                         Shared.get ck mine3;
-                         Shared.set emitted (mine, mine3);
-                         (mine3, (v, mine3)))
+                         match state with
+                         | epoch, mine ->
+                           Shared.get ck mine;
+                           let x =
+                             match
+                               yield_from
+                                 (I.read_result (pick inputs watched nodes a))
+                                 r
+                             with
+                             | I.Value.Value x -> x
+                             | I.Value.Error _ | I.Value.Cycle -> -1
+                           in
+                           yield_from (I.poll ()) r;
+                           Shared.get add trail (Int.add x 3);
+                           let mine2 = Int.add mine (Int.add x 3) in
+                           Shared.get ck mine2;
+                           let v =
+                             match Int.ge x 0 with
+                             | true ->
+                               (match
+                                  yield_from
+                                    (I.read_result
+                                       (pick inputs watched nodes b))
+                                    r
+                                with
+                                | I.Value.Value y -> Int.rem (Int.add x y) 1000
+                                | I.Value.Error _ | I.Value.Cycle -> -1)
+                             | false -> -1
+                           in
+                           Shared.get ck mine2;
+                           Shared.get add trail 1;
+                           let mine3 = Int.add mine2 1 in
+                           Shared.get ck mine3;
+                           yield_from (I.poll ()) r;
+                           Shared.get ck mine3;
+                           yield_from (I.poll ()) r;
+                           yield_from (I.poll ()) r;
+                           Shared.get ck mine3;
+                           Shared.get record (Int.add epoch 1) mine3;
+                           ((Int.add epoch 1, mine3), (v, mine3)))
               in
-              (* After a completed stabilization, [acc] is at one of the
-                 scan's restart points; a needed scan with a value is at
-                 the count it emitted with it, its last epoch's. *)
+              (* After a completed stabilization, [acc] is the count at
+                 the scan's current restart point (an interrupted epoch
+                 resumes or is released before one completes). *)
               commits.[i] <-
                 Some
-                  (fun (needed : bool) ->
+                  (fun (_ : bool) ->
                      let a = Shared.get acc in
-                     match Shared.get emitted with
-                     | from, upto ->
-                       let at_point =
-                         match Int.equal a from with
-                         | true -> true
-                         | false -> Int.equal a upto
-                       in
-                       let ok =
-                         match (at_point, needed, I.Debug.value s) with
-                         | false, _, _ -> false
-                         | true, true, Some (I.Value.Value (_, mine)) ->
-                           (match Int.equal a mine with
-                            | true -> Int.equal mine upto
-                            | false -> false)
-                         | true, _, _ -> true
-                       in
-                       match ok with
-                       | true -> None
-                       | false ->
-                         Some
-                           (Core.String.concat
-                              ""
-                              [
-                                "shared state ";
-                                Int.to_string a;
-                                " isn't at its restart point (last epoch ";
-                                Int.to_string from;
-                                " -> ";
-                                Int.to_string upto;
-                                ", value ";
-                                (match I.Debug.value s with
-                                 | Some (I.Value.Value (_, mine)) ->
-                                   Int.to_string mine
-                                 | Some I.Value.Cycle -> "Cycle"
-                                 | Some (I.Value.Error _) -> "Error"
-                                 | None -> "none");
-                                (match needed with
-                                 | true -> ", needed)"
-                                 | false -> ", unneeded)");
-                              ]));
+                     let expected =
+                       match I.Debug.scan_point s with
+                       | Some k ->
+                         (match Int.lt k (Array.length (Shared.get at)) with
+                          | true -> Some (Shared.get at).[k]
+                          | false -> None)
+                       | None -> None
+                     in
+                     let problem (what : string) =
+                       Some
+                         (Core.String.concat
+                            ""
+                            ["shared state "; Int.to_string a; " "; what])
+                     in
+                     match expected with
+                     | Some e ->
+                       (match Int.equal a e with
+                        | true -> None
+                        | false ->
+                          problem
+                            (Core.String.concat
+                               ""
+                               [
+                                 "isn't restart point ";
+                                 (match I.Debug.scan_point s with
+                                  | Some k -> Int.to_string k
+                                  | None -> "?");
+                                 "'s ";
+                                 Int.to_string e;
+                               ]))
+                     | None -> problem "at an unrecorded restart point");
               I.map
                 s
                 (fun p ->

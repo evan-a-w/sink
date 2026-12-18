@@ -901,4 +901,11 @@ module Debug = struct
     | Some x ->
       let module R = (val x.*.runner : RUNNER) in
       Int.ge (R.last_snapshot &R.co) 0
+
+  let scan_point (n : t['a]) : option[int] =
+    match (Handle.meta n).*.computed with
+    | None -> None
+    | Some x ->
+      let module R = (val x.*.runner : RUNNER) in
+      R.scan_point ()
 end

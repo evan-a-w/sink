@@ -23,6 +23,9 @@ val current : t['p, 'u] -> 'p
    does. *)
 val current_id : t['p, 'u] -> int
 
+(* How many epochs emitted before the current point. *)
+val current_epoch : t['p, 'u] -> int
+
 (* Undoes the trail's entries pushed since the current point. *)
 val rewind : t['p, 'u] -> unit
 

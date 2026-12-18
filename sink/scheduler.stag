@@ -1663,6 +1663,11 @@ let finish_running (m : ptr[Node_meta.t]) (changed : bool) =
      note_changed m;
      parents_stale m
    | false -> ());
+  (* Computed for a computation that may never commit (it is abandoned
+     before it does), so it may never become necessary. *)
+  (match is_necessary m with
+   | true -> ()
+   | false -> queue_release st m (Graph.computed_exn m));
   become_clean st m
 
 (* The running node [m] needs [d], whose read is recorded: [d] is brought up
@@ -1729,7 +1734,6 @@ let start_running_for (m : ptr[Node_meta.t]) (k : int) (why : Restart.t) =
     | false, Some _ -> k
     | false, None -> Core.Int.min k x.*.owed
   in
-  x.*.forced <- false;
   x.*.owed <- Core.Int.max_value;
   x.*.started_from <- k;
   x.*.started_at <- Graph.fresh_stamp st;
@@ -1745,7 +1749,11 @@ let start_running_for (m : ptr[Node_meta.t]) (k : int) (why : Restart.t) =
     loop 0
   in
   let module R = (val runner_exn m : RUNNER) in
-  match R.start &R.co k reason with
+  (* [forced] stays until the start succeeds: a start that raises is
+     redone. *)
+  let started = R.start &R.co k reason in
+  x.*.forced <- false;
+  match started with
   | Start.Fresh -> drop_tentative m
   | Start.Restored (prefix, pending) ->
     st.*.stats.restores <- Int.add st.*.stats.restores 1;
@@ -1773,8 +1781,11 @@ let replay_now (m : ptr[Node_meta.t]) =
 let run_step (m : ptr[Node_meta.t]) =
   let st = m.*.st in
   let module R = (val runner_exn m : RUNNER) in
-  let r = Running.step m (fun _ -> R.step &R.co) in
   let x = Graph.computed_exn m in
+  (* Not suspended while it runs, so a step that raises leaves no stale
+     suspension to snapshot at. *)
+  x.*.at_poll <- false;
+  let r = Running.step m (fun _ -> R.step &R.co) in
   (x.*.at_poll <-
      match r with
      | Run.Poll | Run.Checkpoint -> true
@@ -2014,6 +2025,7 @@ let end_stabilization (st : ptr[State_data.t]) =
    snapshots since, its reads up to the last are kept as tentative: its
    next verification checks them too, and resumes there if none changed. *)
 let abandon_stack (st : ptr[State_data.t]) =
+  let first = First_exn.create () in
   st.*.verify_epoch <- Graph.fresh_stamp st;
   invalidated st;
   let stack = Array.copy st.*.stack in
@@ -2028,7 +2040,9 @@ let abandon_stack (st : ptr[State_data.t]) =
          (* Its progress since its last snapshot is kept for the next
             stabilization, if it is suspended where it may be taken. *)
          (match (x.*.checkpoint, x.*.at_poll, x.*.rerun, Int.gt x.*.work 0) with
-          | Checkpoint_mode.Adaptive, true, false, true -> snapshot m None
+          | Checkpoint_mode.Adaptive, true, false, true ->
+            (* One that raises is none. *)
+            First_exn.protect first (fun _ -> snapshot m None)
           | _ -> ());
          let log = retract_new_reads m in
          let module R = (val x.*.runner : RUNNER) in
@@ -2069,7 +2083,8 @@ let abandon_stack (st : ptr[State_data.t]) =
       loop ()
   in
   loop ();
-  Array.iter mark_stale stack
+  Array.iter mark_stale stack;
+  First_exn.reraise first
 
 let check_not_running (st : ptr[State_data.t]) =
   let busy =
@@ -2089,8 +2104,10 @@ let check_not_running (st : ptr[State_data.t]) =
 
 let cancelled (st : ptr[State_data.t]) =
   st.*.cancel_requested <- false;
-  abandon_stack st;
-  st.*.status <- Status.Cancelled
+  let first = First_exn.create () in
+  First_exn.protect first (fun _ -> abandon_stack st);
+  st.*.status <- Status.Cancelled;
+  First_exn.reraise first
 
 (* Abandons the stabilization in progress, if any: at once if it is paused,
    else (from a body) once the running step is done. *)
@@ -2140,7 +2157,10 @@ let stabilize_with_fuel (st : ptr[State_data.t]) (fuel : int) : Outcome.t =
     | exception e ->
       st.*.in_slice <- false;
       st.*.cancel_requested <- false;
-      abandon_stack st;
+      let first = First_exn.create () in
+      First_exn.note first e;
+      First_exn.protect first (fun _ -> abandon_stack st);
+      First_exn.reraise first;
       raise e
   in
   match outcome with

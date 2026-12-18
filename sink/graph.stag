@@ -145,6 +145,10 @@ module type RUNNER = sig
   (* The read index of the latest snapshot kept (-1: none). *)
   val last_snapshot : ptr[k] @ local -> int
 
+  (* A scan's current restart point: how many epochs emitted before it
+     (None: not a scan). *)
+  val scan_point : unit -> option[int]
+
   (* Frees its snapshots: its node is unnecessary, and its next
      computation (if it is ever needed again) may start from scratch. A
      scan keeps its state. *)
