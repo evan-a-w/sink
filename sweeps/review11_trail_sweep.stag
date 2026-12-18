@@ -27,15 +27,15 @@ let%expect_test "trail scans, cancels, churn" =
   go true 0 {H.Params.inputs = 2; cells = 14; forward = 85} 1300 1500 10;
   go false 0 {H.Params.inputs = 4; cells = 16; forward = 60} 1500 1650 10;
   [%expect {|
-    checks=25115 non-values=8413 cycles=4344 aborts=2562 paused clean checks=127949 pokes=6198 refused=261 cancels=11361 body cancels=713 trail mismatches=0 failing seeds=0
-    checks=31368 non-values=22435 cycles=10852 aborts=4557 paused clean checks=243113 pokes=7485 refused=259 cancels=19953 body cancels=615 trail mismatches=0 failing seeds=0
-    checks=26286 non-values=13760 cycles=5024 aborts=5023 paused clean checks=260983 pokes=6601 refused=155 cancels=18755 body cancels=624 trail mismatches=0 failing seeds=0
+    checks=25125 non-values=8419 cycles=4399 aborts=2656 paused clean checks=128419 pokes=6245 refused=261 cancels=11527 body cancels=711 trail mismatches=0 failing seeds=0
+    checks=31410 non-values=22398 cycles=11152 aborts=4824 paused clean checks=249901 pokes=7705 refused=268 cancels=20666 body cancels=623 trail mismatches=0 failing seeds=0
+    checks=26331 non-values=13817 cycles=4994 aborts=4980 paused clean checks=265649 pokes=6585 refused=151 cancels=18729 body cancels=622 trail mismatches=0 failing seeds=0
     |}]
 
 let%expect_test "trail scans, replay" =
   go true 5 {H.Params.inputs = 3; cells = 10; forward = 40} 2000 2200 8;
   go false 3 {H.Params.inputs = 2; cells = 14; forward = 85} 2200 2350 10;
   [%expect {|
-    checks=16928 non-values=5858 cycles=2968 aborts=2130 paused clean checks=100691 pokes=4903 refused=220 cancels=9461 body cancels=536 trail mismatches=0 failing seeds=0
-    checks=23586 non-values=17721 cycles=8059 aborts=4040 paused clean checks=187107 pokes=5961 refused=120 cancels=16967 body cancels=564 trail mismatches=0 failing seeds=0
+    checks=16919 non-values=5858 cycles=2965 aborts=2148 paused clean checks=100906 pokes=4918 refused=220 cancels=9491 body cancels=536 trail mismatches=0 failing seeds=0
+    checks=23575 non-values=17705 cycles=8576 aborts=4146 paused clean checks=186590 pokes=6476 refused=118 cancels=17480 body cancels=570 trail mismatches=0 failing seeds=0
     |}]

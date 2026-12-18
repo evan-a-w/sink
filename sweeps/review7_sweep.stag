@@ -25,13 +25,13 @@ let%expect_test "cancels, churn, no scans" =
   go true false {H.Params.inputs = 2; cells = 14; forward = 85} 400 600 10;
   go false false {H.Params.inputs = 4; cells = 16; forward = 60} 600 750 10;
   [%expect {|
-    checks=31107 non-values=22393 cycles=9809 aborts=3740 paused clean checks=186412 pokes=6664 refused=223 cancels=14872 body cancels=514 failing seeds=0
-    checks=26027 non-values=12932 cycles=5144 aborts=4093 paused clean checks=219048 pokes=6431 refused=261 cancels=14534 body cancels=581 failing seeds=0
+    checks=31238 non-values=22485 cycles=9801 aborts=3755 paused clean checks=185018 pokes=6719 refused=227 cancels=14748 body cancels=514 failing seeds=0
+    checks=26001 non-values=12942 cycles=5117 aborts=3994 paused clean checks=218366 pokes=6293 refused=262 cancels=14312 body cancels=578 failing seeds=0
     |}]
 
 let%expect_test "cancels, deep churn, no scans" =
   go true false {H.Params.inputs = 2; cells = 24; forward = 90} 750 850 12;
-  [%expect {| checks=33837 non-values=27346 cycles=22126 aborts=13028 paused clean checks=504900 pokes=13809 refused=81 cancels=49024 body cancels=499 failing seeds=0 |}]
+  [%expect {| checks=33828 non-values=27381 cycles=20782 aborts=13383 paused clean checks=497386 pokes=14036 refused=87 cancels=48195 body cancels=485 failing seeds=0 |}]
 
 (* Fails on 58ff846 (11/10/18/11 failing seeds); expected: none. *)
 let%expect_test "cancels, churn, scans" =
@@ -40,8 +40,8 @@ let%expect_test "cancels, churn, scans" =
   go false true {H.Params.inputs = 4; cells = 16; forward = 60} 600 750 10;
   go true true {H.Params.inputs = 2; cells = 24; forward = 90} 750 850 12;
   [%expect {|
-    checks=16573 non-values=5788 cycles=2762 aborts=1510 paused clean checks=76693 pokes=3830 refused=189 cancels=6293 body cancels=439 failing seeds=0
-    checks=30920 non-values=22529 cycles=10630 aborts=4988 paused clean checks=210764 pokes=7653 refused=251 cancels=18432 body cancels=488 failing seeds=0
-    checks=25829 non-values=13291 cycles=5479 aborts=4564 paused clean checks=248293 pokes=7430 refused=232 cancels=18397 body cancels=586 failing seeds=0
-    checks=34242 non-values=27574 cycles=19215 aborts=14308 paused clean checks=569851 pokes=12335 refused=93 cancels=52672 body cancels=484 failing seeds=0
+    checks=16560 non-values=5779 cycles=2761 aborts=1538 paused clean checks=76871 pokes=3819 refused=189 cancels=6341 body cancels=439 failing seeds=0
+    checks=30847 non-values=22507 cycles=10626 aborts=4947 paused clean checks=209710 pokes=7551 refused=251 cancels=18284 body cancels=489 failing seeds=0
+    checks=25839 non-values=13254 cycles=5497 aborts=4537 paused clean checks=250616 pokes=7422 refused=239 cancels=18471 body cancels=581 failing seeds=0
+    checks=34114 non-values=27551 cycles=19020 aborts=13798 paused clean checks=564242 pokes=12115 refused=91 cancels=51945 body cancels=476 failing seeds=0
     |}]
