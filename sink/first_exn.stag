@@ -1,0 +1,23 @@
+type t = ptr[option[exn]]
+
+let create (_ : unit) : t = Ptr.make None
+
+let note (t : t) (e : exn) =
+  match t.* with
+  | None -> t.* <- Some e
+  | Some _ -> ()
+
+let protect (t : t) (f : (unit -> unit) @ local) =
+  match f () with
+  | () -> ()
+  | exception e -> note t e
+
+let reraise (t : t) =
+  match t.* with
+  | None -> ()
+  | Some e -> raise e
+
+let run_all (fs : array[unit -> unit]) =
+  let t = create () in
+  Array.iter (fun (f : unit -> unit) -> protect t f) fs;
+  reraise t

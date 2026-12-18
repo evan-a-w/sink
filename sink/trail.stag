@@ -45,17 +45,19 @@ let rewind (t : t['u]) (mark : int) =
    | true ->
      raise (Failure "Incr: internal error: trail rewound to a later mark")
    | false -> ());
+  let first = First_exn.create () in
   let loop _ =
     match Int.gt (Array.length t.entries) target with
     | false -> ()
     | true ->
       match Array.pop t.entries with
       | Some u ->
-        t.undo u;
+        First_exn.protect first (fun _ -> t.undo u);
         loop ()
       | None -> ()
   in
-  loop ()
+  loop ();
+  First_exn.reraise first
 
 let compact (t : t['u]) =
   let entries = t.entries in

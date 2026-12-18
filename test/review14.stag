@@ -1,0 +1,339 @@
+module I = Sink.Incr
+
+module U = Incr_harness.Util
+
+let config : I.State.Config.t = {
+  min_checkpoint_work = 4;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+  replay_every = 0;
+}
+
+let show (what : string) (n : int) =
+  print_endline (String.concat "" [what; Int.to_string n])
+
+let stab (st : I.State.t) =
+  match U.stabilize st with
+  | () -> ()
+  | exception Failure m -> print_endline (String.concat "" ["raised: "; m])
+
+(* Shared between the tests: a frame scan that pushes 7 (A), polls (a
+   snapshot after A), pushes 1 (B), reads y and sel (slow when sel). *)
+let build (st : I.State.t) (armed : Shared.t[bool]) =
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 10 in
+  let sel = I.Var.create st false in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let wsel = I.Var.watch sel in
+  let slow_started = Shared.make false in
+  let slow_a =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         Shared.set slow_started true;
+         yield_from (I.poll ()) r;
+         yield_from (I.poll ()) r;
+         0)
+  in
+  let slow_b = I.return st 0 in
+  let total = Shared.make 0 in
+  let s =
+    I.Signal.scan_frame_with_trail
+      st
+      (fun (d : int) ->
+         match (Shared.get armed, Int.equal d 7) with
+         | true, true ->
+           Shared.set armed false;
+           raise (Failure "undo")
+         | _ -> Shared.set total (Int.sub (Shared.get total) d))
+      (fun (trail : I.Trail.t[int]) (e : I.Signal.emitter[int]) ->
+         fun (r : I.Reader.t) =>
+           let loop (_ : unit) =
+             let v = yield_from (I.read wx) r in
+             Shared.set total (Int.add (Shared.get total) 7);
+             I.Trail.push trail 7;
+             yield_from (I.poll ()) r;
+             yield_from (I.poll ()) r;
+             yield_from (I.poll ()) r;
+             yield_from (I.poll ()) r;
+             Shared.set total (Int.add (Shared.get total) 1);
+             I.Trail.push trail 1;
+             let w = yield_from (I.read wy) r in
+             let b = yield_from (I.read wsel) r in
+             let _ =
+               match b with
+               | true -> yield_from (I.read slow_a) r
+               | false -> yield_from (I.read slow_b) r
+             in
+             yield_from
+               (I.Signal.emit e (Int.add (Int.add v w) (Shared.get total)))
+               r;
+             loop ()
+           in
+           loop ())
+  in
+  (s, sel, y, slow_started, total)
+
+let drive (st : I.State.t) (started : Shared.t[bool]) =
+  let go _ =
+    match Shared.get started with
+    | true -> ()
+    | false ->
+      let _ = I.State.stabilize_with_fuel st 1 in
+      go ()
+  in
+  go ()
+
+(* A cancelled stabilization keeps the effects of the epoch it
+   interrupted, up to its last checkpoint, to resume from there (7 + 1
+   on top of the 8 of the last emitted epoch). *)
+let%expect_test "r14: shared state after a cancel" =
+  let st = I.State.create_with_config config in
+  let armed = Shared.make false in
+  match build st armed with
+  | s, sel, _, started, total ->
+    let o = I.Observer.create s in
+    stab st;
+    U.print_obs "s" o;
+    show "total: " (Shared.get total);
+    I.Var.set sel true;
+    drive st started;
+    I.State.cancel st;
+    show "total after cancel: " (Shared.get total);
+    [%expect {|
+      s = 19
+      total: 8
+      total after cancel: 16
+      |}]
+
+(* An undo raising during release (the 7's): the other undos still run,
+   and the epoch's snapshots are dropped, so the re-observed scan starts
+   afresh from its restart point (this used to resume from a snapshot
+   past the trail's end). *)
+let%expect_test "r14: release whose undo raises, then re-observed" =
+  let st = I.State.create_with_config config in
+  let armed = Shared.make false in
+  match build st armed with
+  | s, sel, _, started, total ->
+    let o = I.Observer.create s in
+    stab st;
+    U.print_obs "s" o;
+    show "total: " (Shared.get total);
+    I.Var.set sel true;
+    drive st started;
+    I.State.cancel st;
+    Shared.set armed true;
+    I.Observer.disallow_future_use o;
+    stab st;
+    show "total after release: " (Shared.get total);
+    I.Var.set sel false;
+    let o2 = I.Observer.create s in
+    stab st;
+    U.print_obs "s again" o2;
+    show "total: " (Shared.get total);
+    U.check_invariants st;
+    [%expect {|
+      s = 19
+      total: 8
+      raised: undo
+      total after release: 15
+      s again = 34
+      total: 23
+      |}]
+
+(* A body raising after a push whose undo raises: the epoch is abandoned
+   all the same, its value the body's [Error] (the first exception); the
+   failed undo isn't retried (total 6), and the next epoch runs normally. *)
+let%expect_test "r14: failing epoch whose undo raises" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let armed = Shared.make false in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) ->
+         match Shared.get armed with
+         | true ->
+           Shared.set armed false;
+           raise (Failure "undo")
+         | false -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           match Int.equal v 5 with
+           | true -> raise (Failure "boom")
+           | false -> ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  stab st;
+  U.print_obs "s" o;
+  Shared.set armed true;
+  I.Var.set x 5;
+  stab st;
+  stab st;
+  U.print_obs "s" o;
+  show "total: " (Shared.get total);
+  U.check_invariants st;
+  I.Var.set x 2;
+  stab st;
+  U.print_obs "s" o;
+  show "total: " (Shared.get total);
+  U.check_invariants st;
+  [%expect {|
+    s = 1
+    s = Error: boom
+    total: 6
+    s = 8
+    total: 8
+    |}]
+
+(* Releasing a scan whose frame is an untouched copy of its restart point
+   keeps that frame: re-observing it after a change runs the epoch without
+   rebuilding the frame (its only copy is the new restart point's). *)
+module Hist = struct
+  type t = {items : array[int]}
+end
+
+let copies : ptr[int] = Ptr.make 0
+
+implicit module Hist_copy : Copy with type t = Hist.t = struct
+  type t = Hist.t
+
+  let free (_ : t @ local) = ()
+
+  let copy (h : t) : t =
+    copies.* <- Int.add copies.* 1;
+    {Hist.items = Array.copy h.items}
+end
+
+let%expect_test "r14: release keeps a frame at its restart point" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let s =
+    I.Signal.scan_frame
+      st
+      (fun (e : I.Signal.emitter[int]) ->
+         let h = {Hist.items = [||]} in
+         fun (r : I.Reader.t) =>
+           let loop (_ : unit) =
+             let v = yield_from (I.read wx) r in
+             Array.push h.items v;
+             yield_from (I.Signal.emit e (Array.length h.items)) r;
+             loop ()
+           in
+           loop ())
+  in
+  let o = I.Observer.create s in
+  stab st;
+  U.print_obs "s" o;
+  I.Observer.disallow_future_use o;
+  stab st;
+  copies.* <- 0;
+  I.Var.set x 2;
+  let o2 = I.Observer.create s in
+  stab st;
+  U.print_obs "s" o2;
+  show "frame copies: " copies.*;
+  [%expect {|
+    s = 1
+    s = 2
+    frame copies: 1
+    |}]
+
+(* A frame whose free raises once armed. *)
+module Bomb = struct
+  type t = {armed : ptr[bool]}
+end
+
+implicit module Bomb_copy : Copy with type t = Bomb.t = struct
+  type t = Bomb.t
+
+  let free (b : t @ local) =
+    match b.armed.* with
+    | true ->
+      b.armed.* <- false;
+      raise (Failure "free")
+    | false -> ()
+
+  let copy (b : t) : t = {Bomb.armed = b.armed}
+end
+
+(* An exception escaping a stabilization (here from freeing a replaced
+   body) leaves it paused but consistent: the next one finishes it. *)
+let%expect_test "r14: an exception escaping stabilize leaves it paused" =
+  let st = I.State.create () in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let bomb = {Bomb.armed = Ptr.make false} in
+  let r =
+    I.Expert.Replaceable.create
+      st
+      (I.Node_options.default ())
+      (fun (r : I.Reader.t) => let _ = bomb in yield_from (I.read wx) r)
+  in
+  let o = I.Observer.create (I.Expert.Replaceable.watch r) in
+  stab st;
+  U.print_obs "n" o;
+  bomb.armed.* <- true;
+  I.Expert.Replaceable.replace_body
+    r
+    (fun (r : I.Reader.t) => let v = yield_from (I.read wx) r in Int.mul v 100);
+  stab st;
+  print_endline
+    (match I.State.is_stabilizing st with
+     | true -> "still stabilizing"
+     | false -> "not stabilizing");
+  stab st;
+  U.print_obs "n" o;
+  U.check_invariants st;
+  [%expect {|
+    n = 1
+    raised: free
+    still stabilizing
+    n = 100
+    |}]
+
+(* A scan computed for a reader that is abandoned before it commits (so
+   neither became necessary) is released once a stabilization completes
+   without needing it: its interrupted epoch is undone. *)
+let%expect_test "r14: interrupted scan of a reader that never committed" =
+  let st = I.State.create_with_config config in
+  let x = I.Var.create st 5 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let started = Shared.make false in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fun (d : int) -> Shared.set total (Int.sub (Shared.get total) d))
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           Shared.set started true;
+           yield_from (I.poll ()) r;
+           yield_from (I.poll ()) r;
+           ((), v))
+  in
+  let reader = I.node st (fun (r : I.Reader.t) => yield_from (I.read s) r) in
+  let o = I.Observer.create reader in
+  drive st started;
+  I.State.cancel st;
+  show "total after the cancel: " (Shared.get total);
+  I.Observer.disallow_future_use o;
+  stab st;
+  show "total once unneeded: " (Shared.get total);
+  U.check_invariants st;
+  [%expect {|
+    total after the cancel: 5
+    total once unneeded: 0
+    |}]

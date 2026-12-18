@@ -3,22 +3,32 @@
    mark when it was taken. A fresh start starts from the current one: the
    one before the last epoch while redoing that epoch (after a cycle formed
    or broke around it), else the last. Points no longer needed are trashed,
-   and freed at the next [empty_trash], where a free that raises changes
-   nothing. *)
+   and freed at the next [empty_trash].
+
+   Runs are grouped in attempts: an attempt ends when its epoch emits or is
+   abandoned, or the current point switches. A [Mark.t] (where a snapshot
+   may resume) is only good for the attempt it was taken in. *)
 type t['p, 'u]
+
+module Mark : sig
+  type t
+end
 
 val create : Trail.t['u] -> 'p -> t['p, 'u]
 
 (* The point a fresh start starts from (owned by [t]: copy it). *)
 val current : t['p, 'u] -> 'p
 
+(* Identifies the current point: it changes whenever the current point
+   does. *)
+val current_id : t['p, 'u] -> int
+
 (* Undoes the trail's entries pushed since the current point. *)
 val rewind : t['p, 'u] -> unit
 
-(* A run starts, for [why]. A redo right after an epoch emitted switches
-   the current point to the one before it (true: the runner's snapshots
-   and frame are of the epoch being redone). *)
-val start : t['p, 'u] -> Graph.Restart.t -> bool
+(* A run starts, for [why]: a redo right after an epoch emitted switches
+   the current point to the one before it. *)
+val start : t['p, 'u] -> Graph.Restart.t -> unit
 
 (* The epoch emitted, and [next] (owned by [t] from now) is the point after
    it: the next fresh start starts from it, and the one before it becomes
@@ -26,7 +36,20 @@ val start : t['p, 'u] -> Graph.Restart.t -> bool
    that are forgotten. *)
 val emit : t['p, 'u] -> 'p -> unit
 
+(* Ends the attempt without emitting, then undoes its trail entries. *)
+val abandon : t['p, 'u] -> unit
+
+(* The trail's position now, in the current attempt. *)
+val mark : t['p, 'u] -> Mark.t
+val is_current : t['p, 'u] -> Mark.t -> bool
+
+(* Undoes the trail's entries pushed since [mark], of the current attempt
+   (else an internal error, [Failure]). *)
+val resume_at : t['p, 'u] -> Mark.t -> unit
+
+(* Frees the trashed points, each unreachable before it is freed; all are,
+   even if one's free raises (the first exception is raised after). *)
 val empty_trash : {F : Free with type t = 'p} -> t['p, 'u] -> unit
 
-(* Frees every point. *)
+(* Frees every point, as [empty_trash]. *)
 val dispose : {F : Free with type t = 'p} -> t['p, 'u] -> unit

@@ -22,6 +22,8 @@ differs from that document, and why.
 | `incr` | The public API. |
 | `memo` | `Memo.t`, keyed queries sharing a node per key (`.stagi`). |
 | `trail` | `Trail.t`, a scan's undo log, owned by its runner (`.stagi`). |
+| `restart_points` | A scan's restart points and attempts, with the trail marks restarts rewind to (`.stagi`). |
+| `first_exn` | Runs cleanups that must all run, raising the first exception after (`.stagi`). |
 
 ## The model
 
@@ -258,9 +260,12 @@ cutoff becomes `Error` for its node.
 ### Robustness
 
 - **Exceptions escaping a stabilization.** These are a raising `Var.set`
-  callback in the queue, a raising frame copy at a checkpoint, or an
-  on-update handler. The stabilization aborts and is left paused but
-  consistent, so the next `stabilize` finishes it. The computations on the
+  callback in the queue (such as a replaced body's free), a raising frame
+  copy at a checkpoint, or a raising undo or free when a scan restarts.
+  The stabilization aborts and is left paused but consistent, as when it
+  runs out of fuel, so the next `stabilize` finishes it (and `cancel`
+  abandons it). On-update handlers', releases' and `on_release`s'
+  exceptions are raised once the stabilization has finished. The computations on the
   stack are abandoned (`abandon_stack`, shared with cancellation, below).
   Each drops its uncommitted reads, and owes a rerun from the read it
   started from at most (`Computed.owed`).
@@ -285,7 +290,13 @@ cutoff becomes `Error` for its node.
   after the input that triggered the recomputation changed (so a chain of
   budgeted slices never finished). This applies to first computations as
   well (only adaptive nodes snapshot when abandoned: an expert node
-  resumes from its own checkpoints only).
+  resumes from its own checkpoints only). An abandoned computation is also
+  queued for release (`queue_release`, as a node made unnecessary is):
+  the computation that needed it may have been abandoned before it became
+  necessary itself, so the node may never be needed again. If it isn't
+  necessary when a stabilization next completes, it is released, freeing
+  its snapshots (and undoing a scan's interrupted epoch); until then its
+  progress is kept for resumption.
 - **Body contract: bodies may run again.** Any body can be restarted from
   its start or a checkpoint (a cancel, an exception, a cycle forming or
   breaking around it, a forced rerun), so it must be deterministic in what
@@ -631,21 +642,35 @@ without checkpointing.
     state in `Shared.t` (which copies in O(1)): its epochs `Trail.push` how
     to undo each change. The trail is the runner's, and only its scan's
     body may push to it (`push` raises `Outside_computation` outside a
-    step of its owner). A scan's restart points (`Restart_points`, shared
-    by both forms: the state or frame after the last epoch that emitted
-    and the one before it) and each snapshot record the trail's mark when
-    taken; every restart rewinds to its restart point's mark, and entries
-    older than the oldest restart point are forgotten: a rewind past them,
-    or past the end, is an internal error, not clamped. A failed epoch's
-    snapshots are dropped: it restarts from the epoch's start. Effects
-    never outlive the epoch that made them: an epoch that ends without
-    emitting (it raised, or was answered Cycle) rewinds its trail at once,
-    and so does releasing a scan made unnecessary (which also drops its
-    snapshots, and leaves the frame to be rebuilt at the next start: only
-    the trail's undos run at release, no epoch and no copy). So between stabilizations the shared state
-    is always that of the epoch the scan's restart point is after: its
-    last emitted one, or, while a cycle formed around it has the scan
-    redo that epoch, the one before.
+    step of its owner). A scan's restart points (`Restart_points`: the
+    state or frame after the last epoch that emitted and the one before it)
+    and each snapshot record the trail's mark when taken; every restart
+    rewinds to its restart point's or snapshot's mark, and entries older
+    than the oldest restart point are forgotten: a rewind past them, or
+    past the end, is an internal error, not clamped. A rewind always
+    reaches its mark: an undo that raises is removed first, the rest still
+    run, and the first exception is raised after.
+    Runs are grouped in attempts (`Restart_points.Mark` carries one): an
+    attempt ends when its epoch emits or is abandoned, or the current point
+    switches, and only the current attempt's snapshots are used. The
+    frame's being an untouched build of the current point is likewise
+    derived from the point's id, not kept as a flag. `Runners.Scan_core`
+    is the runner logic both forms share, parameterised by how a frame is
+    built from a point and whether an emit leaves the frame at the point.
+    An epoch that ends without emitting (it raised, or was answered Cycle)
+    rewinds its trail at once (an undo raising then makes its value that
+    `Error`), and so does releasing a scan made unnecessary (which also
+    drops its snapshots; a frame already at the point is kept, else the
+    next start builds one: only the trail's undos and frees run at
+    release, no epoch and no copy). Release does its bookkeeping before
+    any user code, so an undo or free raising can't leave a stale
+    snapshot. So after a completed stabilization, the shared state is
+    that of the epoch the scan's restart point is after: its last emitted
+    one, or, while a cycle formed around it has the scan redo that epoch,
+    the one before (so while the scan is `Cycle` that epoch's effects are
+    undone too). This excludes a cancelled or paused (incomplete)
+    stabilization: an epoch it interrupted keeps its effects up to its
+    last snapshot, to resume from there.
     The deviations from incr.md, so: a frame scan's frame needs `Copy`
     (not only `Free`), as its restart point is a copy of it; and the
     explicit-state scan is new, for state too big to copy per epoch.

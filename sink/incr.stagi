@@ -57,6 +57,12 @@ module State : sig
   (* Raises [Usage_error.Invalid_config] unless [Config.is_valid]. *)
   val create_with_config : Config.t -> t
   val create : unit -> t
+  (* An exception escaping a stabilization (from a [Var.set] callback, a
+     raising frame copy or free, an undo, or a handler) leaves it paused,
+     as running out of fuel does, the running computations abandoned: it
+     is still stabilizing (values can't be read, [cancel] abandons it), and
+     the next [stabilize] finishes it. Handlers' exceptions are raised
+     once it has finished. *)
   val stabilize : t -> unit
   module Outcome = Graph.Outcome
 
@@ -190,8 +196,16 @@ end
    each change they make to it, and on every restart the scan undoes
    (newest first) what was pushed since the restart point it restarts
    from. An epoch that fails or is answered Cycle, and a scan made
-   unnecessary, undo theirs at once: between stabilizations the state is
-   that of the epoch the scan restarts after. Copying a trail aliases it. *)
+   unnecessary, undo theirs at once. So after a completed stabilization
+   the state is that of the epoch the scan restarts after: its last
+   emitted one, except while a cycle formed around that epoch, when the
+   scan redoes it from the state before it (its value is Cycle, and that
+   epoch's effects are undone too). A cancelled or paused stabilization
+   keeps the effects of the epochs it interrupted, up to their last
+   checkpoint, to resume from there. So read the shared state only
+   through the scan's outputs, not directly. An undo that raises
+   is not applied again; the other undos still run. Copying a trail
+   aliases it. *)
 module Trail : sig
   type t['u]
 

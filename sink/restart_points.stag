@@ -1,5 +1,9 @@
 module Point = struct
-  type t['p] = {point : 'p; mark : int}
+  type t['p] = {point : 'p; mark : int; id : int}
+end
+
+module Mark = struct
+  type t = {attempt : int; at : int}
 end
 
 module Data = struct
@@ -13,6 +17,9 @@ module Data = struct
     redoing : bool;
     (* The last run emitted (no run started since). *)
     emitted : bool;
+    attempt : int;
+    (* The source of points' ids and attempts. *)
+    stamp : int;
   }
 end
 
@@ -22,12 +29,21 @@ let create (trail : Trail.t['u]) (init : 'p) : t['p, 'u] =
   Ptr.make
     {
       Data.trail = trail;
-      base = {Point.point = init; mark = Trail.mark trail};
+      base = {Point.point = init; mark = Trail.mark trail; id = 0};
       prev = None;
       trash = [||];
       redoing = false;
       emitted = false;
+      attempt = 1;
+      stamp = 2;
     }
+
+let fresh_stamp (t : t['p, 'u]) : int =
+  let s = t.*.stamp in
+  t.*.stamp <- Int.add s 1;
+  s
+
+let new_attempt (t : t['p, 'u]) = t.*.attempt <- fresh_stamp t
 
 let current_point (t : t['p, 'u]) : Point.t['p] =
   match (t.*.redoing, t.*.prev) with
@@ -35,23 +51,22 @@ let current_point (t : t['p, 'u]) : Point.t['p] =
   | _ -> t.*.base
 
 let current (t : t['p, 'u]) : 'p = (current_point t).point
+let current_id (t : t['p, 'u]) : int = (current_point t).id
 let rewind (t : t['p, 'u]) = Trail.rewind t.*.trail (current_point t).mark
 
-let start (t : t['p, 'u]) (why : Graph.Restart.t) : bool =
-  let switch =
-    match (why, t.*.emitted, t.*.prev) with
-    | Graph.Restart.Redo, true, Some _ -> true
-    | _ -> false
-  in
-  (match switch with
-   | true -> t.*.redoing <- true
-   | false -> ());
-  t.*.emitted <- false;
-  switch
+let start (t : t['p, 'u]) (why : Graph.Restart.t) =
+  (match (why, t.*.emitted, t.*.prev) with
+   | Graph.Restart.Redo, true, Some _ ->
+     t.*.redoing <- true;
+     new_attempt t
+   | _ -> ());
+  t.*.emitted <- false
 
 let emit (t : t['p, 'u]) (after : 'p) =
   let trail = t.*.trail in
-  let next = {Point.point = after; mark = Trail.mark trail} in
+  let next =
+    {Point.point = after; mark = Trail.mark trail; id = fresh_stamp t}
+  in
   (match t.*.redoing with
    | true ->
      Array.push t.*.trash t.*.base.point;
@@ -63,18 +78,41 @@ let emit (t : t['p, 'u]) (after : 'p) =
      t.*.prev <- Some t.*.base;
      Trail.forget_before trail t.*.base.mark);
   t.*.base <- next;
-  t.*.emitted <- true
+  t.*.emitted <- true;
+  new_attempt t
+
+let abandon (t : t['p, 'u]) =
+  new_attempt t;
+  rewind t
+
+let mark (t : t['p, 'u]) : Mark.t =
+  {Mark.attempt = t.*.attempt; at = Trail.mark t.*.trail}
+
+let is_current (t : t['p, 'u]) (m : Mark.t) = Int.equal m.attempt t.*.attempt
+
+let resume_at (t : t['p, 'u]) (m : Mark.t) =
+  match is_current t m with
+  | true -> Trail.rewind t.*.trail m.at
+  | false ->
+    raise (Failure "Incr: internal error: resumed from an earlier attempt")
 
 let empty_trash {F : Free with type t = 'p} (t : t['p, 'u]) =
-  match Array.pop t.*.trash with
-  | Some p ->
-    F.free p;
-    empty_trash {F} t
-  | None -> ()
+  let first = First_exn.create () in
+  let loop _ =
+    match Array.pop t.*.trash with
+    | Some p ->
+      First_exn.protect first (fun _ -> F.free p);
+      loop ()
+    | None -> ()
+  in
+  loop ();
+  First_exn.reraise first
 
 let dispose {F : Free with type t = 'p} (t : t['p, 'u]) =
-  empty_trash {F} t;
-  F.free t.*.base.point;
-  match t.*.prev with
-  | Some p -> F.free p.point
-  | None -> ()
+  let first = First_exn.create () in
+  First_exn.protect first (fun _ -> empty_trash {F} t);
+  First_exn.protect first (fun _ -> F.free t.*.base.point);
+  (match t.*.prev with
+   | Some p -> First_exn.protect first (fun _ -> F.free p.point)
+   | None -> ());
+  First_exn.reraise first

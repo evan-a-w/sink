@@ -287,12 +287,13 @@ let force_stale (m : ptr[Node_meta.t]) =
     mark_stale m
 
 (* Replaces [m]'s runner by [r], from its next run: the old one is disposed
-   of. Between stabilizations only, when [m] is not on the stack. *)
+   of (after, so a free that raises doesn't stop the replacement). Between
+   stabilizations only, when [m] is not on the stack. *)
 let replace_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
   let module R = (val runner_exn m : RUNNER) in
-  R.dispose &R.co;
   Graph.set_runner m r;
-  force_stale m
+  force_stale m;
+  R.dispose &R.co
 
 (* A component for [members]: a single node's own, or a new cycle. *)
 let fresh_comp
@@ -731,6 +732,18 @@ let became_necessary (st : ptr[State_data.t]) (c : ptr[Component.t]) =
    leave others unsupported in turn. A [Clean] member known up to date
    ([fresh], not on a busy cycle) is recorded as verified, as an unnecessary
    node is not tracked; one that may be out of date becomes [Stale]. *)
+(* [m] is released at the end of the next stabilization that completes,
+   if it isn't necessary then. *)
+let queue_release
+    (st : ptr[State_data.t])
+    (m : ptr[Node_meta.t])
+    (x : ptr[Computed.t]) =
+  match x.*.release_queued with
+  | true -> ()
+  | false ->
+    x.*.release_queued <- true;
+    Array.push st.*.released m
+
 let drop_all (st : ptr[State_data.t]) =
   let work = st.*.scratch.dropped in
   let loop _ =
@@ -762,12 +775,7 @@ let drop_all (st : ptr[State_data.t]) =
                | Node_state.Stale | Node_state.Verifying | Node_state.Running ->
                  ());
               (match x.*.computed with
-               | Some cx ->
-                 (match cx.*.release_queued with
-                  | true -> ()
-                  | false ->
-                    cx.*.release_queued <- true;
-                    Array.push st.*.released x)
+               | Some cx -> queue_release st x cx
                | None -> ());
               let k = View.length (Graph.deps x) in
               let each j =
@@ -1877,22 +1885,6 @@ let step_top (st : ptr[State_data.t]) (m : ptr[Node_meta.t]) =
     | Node_state.Verifying -> verify_step m
     | Node_state.Running -> run_step m
 
-(* Runs each of [fs], then raises the first exception one raised. *)
-let run_all (fs : array[unit -> unit]) =
-  let first : ptr[option[exn]] = Ptr.make None in
-  Array.iter
-    (fun (f : unit -> unit) ->
-       match f () with
-       | () -> ()
-       | exception e ->
-         match first.* with
-         | None -> first.* <- Some e
-         | Some _ -> ())
-    fs;
-  match first.* with
-  | None -> ()
-  | Some e -> raise e
-
 let mutated (st : ptr[State_data.t]) = st.*.mutated_at <- Graph.fresh_stamp st
 
 (* Stabilized, and nothing changed since. *)
@@ -1909,9 +1901,9 @@ let begin_stabilization (st : ptr[State_data.t]) =
   st.*.verify_epoch <- st.*.started_at;
   let pending = Array.copy st.*.pending in
   Array.clear st.*.pending;
-  run_all pending
+  First_exn.run_all pending
 
-let fire_one (first : ptr[option[exn]]) (hs : array[Handler.t]) (i : int) =
+let fire_one (first : First_exn.t) (hs : array[Handler.t]) (i : int) =
   let h = hs.[i] in
   let fired = {Handler.fire = h.fire; fired = true} in
   match h.fire () with
@@ -1919,19 +1911,12 @@ let fire_one (first : ptr[option[exn]]) (hs : array[Handler.t]) (i : int) =
   | false -> ()
   | exception e ->
     hs.[i] <- fired;
-    match first.* with
-    | None -> first.* <- Some e
-    | Some _ -> ()
-
-let note_exn (first : ptr[option[exn]]) (e : exn) =
-  match first.* with
-  | None -> first.* <- Some e
-  | Some _ -> ()
+    First_exn.note first e
 
 (* Frees the snapshots of the nodes made unnecessary that still are, and
    runs their [on_release]s, then [after_release] (a raising one is
    reported like a handler's exception). *)
-let release_unneeded (st : ptr[State_data.t]) (first : ptr[option[exn]]) =
+let release_unneeded (st : ptr[State_data.t]) (first : First_exn.t) =
   (match Int.equal (Array.length st.*.released) 0 with
    | true -> ()
    | false ->
@@ -1947,12 +1932,12 @@ let release_unneeded (st : ptr[State_data.t]) (first : ptr[option[exn]]) =
              let module R = (val cx.*.runner : RUNNER) in
              (match R.release &R.co with
               | () -> ()
-              | exception e -> note_exn first e);
+              | exception e -> First_exn.note first e);
              match cx.*.on_release with
              | Some f ->
                (match f.* () with
                 | () -> ()
-                | exception e -> note_exn first e)
+                | exception e -> First_exn.note first e)
              | None -> ())
           | _ -> ())
        released);
@@ -1965,7 +1950,7 @@ let release_unneeded (st : ptr[State_data.t]) (first : ptr[option[exn]]) =
       (fun (f : unit -> unit) ->
          match f () with
          | () -> ()
-         | exception e -> note_exn first e)
+         | exception e -> First_exn.note first e)
       after
 
 let set_on_release (m : ptr[Node_meta.t]) (f : option[unit -> unit]) =
@@ -1990,7 +1975,7 @@ let end_stabilization (st : ptr[State_data.t]) =
   let changed = Array.copy st.*.changed in
   Array.clear st.*.changed;
   st.*.changed_epoch <- Int.add st.*.changed_epoch 1;
-  let first : ptr[option[exn]] = Ptr.make None in
+  let first = First_exn.create () in
   Array.iter
     (fun (m : ptr[Node_meta.t]) ->
        let now = Int.gt m.*.changed_at since in
@@ -2021,9 +2006,7 @@ let end_stabilization (st : ptr[State_data.t]) =
   release_unneeded st first;
   st.*.completed <- Int.add st.*.completed 1;
   st.*.status <- Status.Idle;
-  match first.* with
-  | None -> ()
-  | Some e -> raise e
+  First_exn.reraise first
 
 (* Abandons the computations on the stack, leaving the graph at a
    consistent point. A running computation's uncommitted reads are
@@ -2076,7 +2059,10 @@ let abandon_stack (st : ptr[State_data.t]) =
             in
             trim ();
             x.*.tentative <- Some reads);
-         x.*.owed <- Core.Int.min x.*.owed x.*.started_from
+         x.*.owed <- Core.Int.min x.*.owed x.*.started_from;
+         (* It may never be needed again (a computation that needed it
+            but never became necessary itself was abandoned too). *)
+         queue_release st m x
        | Node_state.Clean | Node_state.Stale | Node_state.Verifying -> ());
       set_stale m;
       pop st;

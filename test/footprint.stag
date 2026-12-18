@@ -23,19 +23,35 @@ let%expect_test "words per node" =
   let _ = I.Observer.create m2 in
   let ob = I.Observer.create body in
   I.State.stabilize st;
-  let show (what : string) (n : int) =
-    print_endline (Core.String.concat "" [what; ": "; Int.to_string n])
+  let unobs = I.Debug.words (I.Var.watch unobserved) in
+  let read3 = I.Debug.words wv in
+  let wm = I.Debug.words m in
+  let wm2 = I.Debug.words m2 in
+  let wbody = I.Debug.words body in
+  (* Sizes depend on the backend's layout: only how they compare is
+     printed. *)
+  let fact (what : string) (b : bool) =
+    print_endline
+      (Core.String.concat
+         ""
+         [
+           what;
+           ": ";
+           (match b with
+            | true -> "yes"
+            | false -> "no");
+         ])
   in
-  show "unobserved var" (I.Debug.words (I.Var.watch unobserved));
-  show "var read by three nodes" (I.Debug.words wv);
-  show "map" (I.Debug.words m);
-  show "map2" (I.Debug.words m2);
-  show "node reading two" (I.Debug.words body);
+  fact "a var's readers cost it words" (Int.gt read3 unobs);
+  fact "a var owns less than a computed node" (Int.lt read3 wm);
+  fact
+    "map, map2 and a node reading two own the same"
+    (match Int.equal wm wm2 with
+     | true -> Int.equal wm wbody
+     | false -> false);
   let _ = I.Observer.value_exn ob in
   [%expect {|
-    unobserved var: 39
-    var read by three nodes: 47
-    map: 85
-    map2: 85
-    node reading two: 85
+    a var's readers cost it words: yes
+    a var owns less than a computed node: yes
+    map, map2 and a node reading two own the same: yes
     |}]

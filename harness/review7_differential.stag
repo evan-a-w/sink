@@ -378,7 +378,7 @@ module Sheet = struct
     targets : array[array[int]];
     (* A trail scan's: whether its shared state is its last committed
        epoch's. *)
-    commits : array[option[unit -> bool]];
+    commits : array[option[bool -> option[string]]];
   }
 end
 
@@ -443,7 +443,7 @@ let build
   let targets : array[array[int]] =
     Array.init ps.cells (fun (_ : int) -> [||])
   in
-  let commits : array[option[unit -> bool]] =
+  let commits : array[option[bool -> option[string]]] =
     Array.init ps.cells (fun (_ : int) -> None)
   in
   iteri_formulas
@@ -588,6 +588,9 @@ let build
               let undo (d : int) =
                 Shared.set acc (Int.sub (Shared.get acc) d)
               in
+              (* The counts the last emitted epoch started from and
+                 ended at: the scan's restart points. *)
+              let emitted = Shared.make (0, 0) in
               (* An epoch adds to [acc] between a snapshot (a poll) and
                  the following read, so a restore that doesn't rewind is
                  caught. *)
@@ -636,6 +639,7 @@ let build
                            yield_from (I.poll ()) r;
                            Shared.get ck mine3;
                            yield_from (I.poll ()) r;
+                           Shared.set emitted (mine, mine3);
                            yield_from (I.Signal.emit e (v, mine3)) r;
                            Shared.get ck mine3;
                            loop mine3
@@ -683,18 +687,56 @@ let build
                          yield_from (I.poll ()) r;
                          yield_from (I.poll ()) r;
                          Shared.get ck mine3;
+                         Shared.set emitted (mine, mine3);
                          (mine3, (v, mine3)))
               in
-              (* The scan's output carries its count: at every idle check,
-                 a needed scan with a value has [acc] at the count of the
-                 epoch it committed it. *)
+              (* After a completed stabilization, [acc] is at one of the
+                 scan's restart points; a needed scan with a value is at
+                 the count it emitted with it, its last epoch's. *)
               commits.[i] <-
                 Some
-                  (fun (_ : unit) ->
-                     match I.Debug.value s with
-                     | Some (I.Value.Value (_, mine)) ->
-                       Int.equal (Shared.get acc) mine
-                     | Some (I.Value.Error _ | I.Value.Cycle) | None -> true);
+                  (fun (needed : bool) ->
+                     let a = Shared.get acc in
+                     match Shared.get emitted with
+                     | from, upto ->
+                       let at_point =
+                         match Int.equal a from with
+                         | true -> true
+                         | false -> Int.equal a upto
+                       in
+                       let ok =
+                         match (at_point, needed, I.Debug.value s) with
+                         | false, _, _ -> false
+                         | true, true, Some (I.Value.Value (_, mine)) ->
+                           (match Int.equal a mine with
+                            | true -> Int.equal mine upto
+                            | false -> false)
+                         | true, _, _ -> true
+                       in
+                       match ok with
+                       | true -> None
+                       | false ->
+                         Some
+                           (Core.String.concat
+                              ""
+                              [
+                                "shared state ";
+                                Int.to_string a;
+                                " isn't at its restart point (last epoch ";
+                                Int.to_string from;
+                                " -> ";
+                                Int.to_string upto;
+                                ", value ";
+                                (match I.Debug.value s with
+                                 | Some (I.Value.Value (_, mine)) ->
+                                   Int.to_string mine
+                                 | Some I.Value.Cycle -> "Cycle"
+                                 | Some (I.Value.Error _) -> "Error"
+                                 | None -> "none");
+                                (match needed with
+                                 | true -> ", needed)"
+                                 | false -> ", unneeded)");
+                              ]));
               I.map
                 s
                 (fun p ->
@@ -1366,19 +1408,14 @@ let make_world
                 ", expected ";
                 show needed.[c];
               ]);
-         match (needed.[c], sheet.commits.[c]) with
-         | true, Some consistent ->
-           (match consistent () with
-            | true -> ()
-            | false ->
+         match sheet.commits.[c] with
+         | Some consistent ->
+           (match consistent needed.[c] with
+            | None -> ()
+            | Some problem ->
               totals.*.trail_mismatches <- Int.add totals.*.trail_mismatches 1;
-              report
-                [
-                  "cell ";
-                  Int.to_string c;
-                  ": shared state isn't its last committed epoch's";
-                ])
-         | _ -> ());
+              report ["cell "; Int.to_string c; ": "; problem])
+         | None -> ());
     fresh_check ()
   in
   let close (_ : unit) =
@@ -1508,7 +1545,7 @@ let sweep
     config 1 4096 1 opts.replay;
     config 1 4096 2 opts.replay;
     config 1 4096 0 opts.replay;
-    config 2 128 3 opts.replay;
+    config 2 0 3 opts.replay;
     config 1000000 4096 4 opts.replay;
   |] in
   let totals =

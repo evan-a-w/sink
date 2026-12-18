@@ -1,0 +1,15 @@
+(* Collects the first of the exceptions raised by a sequence of actions
+   that must all run (cleanups), to raise it once they have. *)
+type t
+
+val create : unit -> t
+
+(* Runs [f], noting the exception it raises, if any. *)
+val protect : t -> (unit -> unit) @ local -> unit
+val note : t -> exn -> unit
+
+(* Raises the first exception noted, if any. *)
+val reraise : t -> unit
+
+(* Runs each of [fs], then raises the first exception one raised. *)
+val run_all : array[unit -> unit] -> unit

@@ -1158,7 +1158,7 @@ let sweep
     config 1 4096 1;
     config 1 4096 2;
     config 1 4096 0;
-    config 2 128 3;
+    config 2 0 3;
     config 1000000 4096 4;
   |] in
   let totals =
