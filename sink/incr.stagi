@@ -1,5 +1,4 @@
-(* Self-adjusting computations whose node bodies are coroutines: see
-   DESIGN.md. *)
+(* Self-adjusting computations whose node bodies are coroutines. *)
 
 (* What a body yields to the scheduler. *)
 type req
