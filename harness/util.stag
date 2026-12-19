@@ -11,6 +11,12 @@ let show_value (show_a : 'a -> string) (v : I.Value.t['a]) : string =
      | _ -> "Error")
   | I.Value.Cycle -> "Cycle"
 
+let same_result (a : I.Value.t[int]) (b : I.Value.t[int]) =
+  match (a, b) with
+  | I.Value.Value x, I.Value.Value y -> Int.equal x y
+  | I.Value.Error _, I.Value.Error _ | I.Value.Cycle, I.Value.Cycle -> true
+  | _ -> false
+
 let print_obs (name : string) (o : I.Observer.t[int]) =
   print_endline
     (Core.String.concat

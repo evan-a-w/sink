@@ -54,7 +54,6 @@ let current_point (t : t['p, 'u]) : Point.t['p] =
 let current (t : t['p, 'u]) : 'p = (current_point t).point
 let current_id (t : t['p, 'u]) : int = (current_point t).id
 let current_epoch (t : t['p, 'u]) : int = (current_point t).epoch
-let rewind (t : t['p, 'u]) = Trail.rewind t.*.trail (current_point t).mark
 
 let start (t : t['p, 'u]) (why : Graph.Restart.t) =
   (match (why, t.*.emitted, t.*.prev) with
@@ -88,7 +87,7 @@ let emit (t : t['p, 'u]) (after : 'p) =
 
 let abandon (t : t['p, 'u]) =
   new_attempt t;
-  rewind t
+  Trail.rewind t.*.trail (current_point t).mark
 
 let mark (t : t['p, 'u]) : Mark.t =
   {Mark.attempt = t.*.attempt; at = Trail.mark t.*.trail}

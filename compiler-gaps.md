@@ -124,7 +124,7 @@ DESIGN.md).
 
 ## E. Crash: Copy of a frame capturing `array[T]`, where T's `Copy` comes from a sealed file
 
-**Partly fixed** on stag `fix/incr-prereqs` (e5d4b6e7): sink's `handle.stagi` is restored and the whole suite passes on both backends, but the minimal reproducer below (`/tmp/gapE`) still crashes with the same error.
+**Fixed** on Stag `fix/incr-prereqs`. The regression for gap E in `lib/driver/test/cram/sink_gaps.t` covers the minimal reproducer. Sink uses `handle.stagi` again.
 
 ```
 (* h/handle.stag *)
@@ -154,12 +154,9 @@ let make (inputs : array[H.H.t[int]]) =
     loop 0 0)
 ```
 
-The compiler crashes with `Uncaught exception: ("Program_env.toplevel: not
-found" (name H.Handle.Copy.free))`. It doesn't always happen in sink: it
-depends on what other test files force. Until this is fixed, sink has **no
-`handle.stagi`** (a temporary workaround). Restore the interface (`type
-t['a]`, `implicit module Copy`, and the functions incr.stag uses) once this
-is fixed.
+The original crash was `Uncaught exception: ("Program_env.toplevel: not
+found" (name H.Handle.Copy.free))`. Whether it appeared in Sink depended
+on which definitions other test files forced.
 
 ## F. Compiled code segfaults when freeing snapshots of a frame holding `[_ : Copy]`-sealed child frames
 
@@ -241,18 +238,16 @@ let%expect_test "package, snapshots, restart" =
   [%expect {| 123123 |}]
 ```
 
-`stag-build test -compiled` fails with: `Crashed: killed by sigsegv`. The
-snapshots alone are fine. The crash is in `restart`, which `C.free`s the
-boxed snapshots (each suspended inside the sealed `read` child) and then the
-finished frame.
-
-Because of this, sink's `incr.stagi` makes every compiled test that restores
-or drops checkpoints crash. This is the only thing blocking the interface.
+Before the fix, `stag-build test -compiled` reported `Crashed: killed by sigsegv`.
+The crash occurred in `restart` when freeing the boxed snapshots suspended
+inside the sealed `read` child and then the finished frame. Sink now uses
+`incr.stagi` with checkpoint restoration and disposal.
 
 ## G. A sealed abstract type in an implicit argument's `with type` constraint is seen through at instantiation
 
-**Open** on stag `fix/incr-prereqs` (e5d4b6e7). It blocks the generative
-`Make ()` brand: every Incr function taking a frame needs
+**Fixed** on Stag `fix/incr-prereqs`. The gap G tests in `sink_gaps.t`
+cover both a sealed library and a generative functor. This blocked the
+`Make ()` brand because every Incr function taking a frame needs
 `{C : Copy with type t = (unit =[req]=> 'a)['k]}` with `req` abstract
 (branded), whether sealed by a `.stagi` or by a functor's result signature.
 
@@ -297,10 +292,9 @@ type P.Brand.Make(T.A#1).req`. A plain (non-implicit) frame argument
 
 ## H. The prelude's `Eq.equal` and `Ord.compare` take writable arguments
 
-**Open** (stdlib). `Eq.equal : t @ local -> t @ local -> bool` (and
-`Ord.compare`) don't promise not to mutate their arguments, so a function
-typed `'a @ local read_only -> 'a @ local read_only -> bool` can't call
-them:
+**Fixed** in the Stag prelude. Both `Eq.equal` and `Ord.compare` take
+`@ local read_only` arguments. Previously a read-only cutoff could not
+pass its arguments to either operation.
 
 ```
 let equal {E : Eq} : 'a @ local read_only -> ... = fun a b -> E.equal a b
@@ -308,10 +302,7 @@ Error: This is read_only, ... but must be at most writable, because it is
 annotated local (at <prelude>:37:18-23)
 ```
 
-Incr's cutoffs (`Cutoff.t`, compared old and new values) should be
-`read_only`, but `Cutoff.equal {E : Eq}` builds one from `Eq`, so they stay
-`@ local` until `Eq`/`Ord` take `@ local read_only` arguments (which every
-equality and comparison can).
+`Graph.Cutoff.t` now takes both the old and new values as `@ local read_only`.
 
 ## I. Freeing a frame that ran to its end leaks its captured values
 
@@ -372,8 +363,8 @@ per seed of a randomised test).
 
 ## G2. Sealed type in an implicit's constraint, passed on to a function with an interface
 
-**Open** (compiler, at 2c755cc5; a remaining case of G). G's repro works,
-but when the function taking `{C : Copy with type t = (unit =[req]=> 'a)['k]}`
+**Fixed** on Stag `fix/incr-prereqs` and covered by gap G2 in `sink_gaps.t`.
+At 2c755cc5, G's repro worked, but when the function taking `{C : Copy with type t = (unit =[req]=> 'a)['k]}`
 (with `type req` abstract in its `.stagi`, `= Req.t` in the `.stag`) passes
 `{C}` on to a function of another unit that has a `.stagi` and expects
 `(unit =[Req.t]=> 'a)['k]`, the caller's instance is seen with the sealed
@@ -381,7 +372,7 @@ type: `Error: This expression has type P.Eng.req but an expression was
 expected of type P.Areq.Req.t` (at the `Bdrv.run {C} c` call in `eng.stag`).
 Without `bdrv.stagi` it compiles. Repro: `/tmp/gapG2` (`areq.stag` defines
 `Req`; `bdrv.stag(i)` resumes the frame; `eng.stag(i)` seals `req` and
-calls `Bdrv.run`). This is what keeps `Incr.req` from being abstract
+calls `Bdrv.run`). This prevented `Incr.req` from being abstract
 (`Incr.node` passes its body to `Runners.value_runner`).
 
 ## G3. Sealed type in an implicit's constraint, passed on again inside the callee's unit
@@ -413,10 +404,8 @@ retention tests measure the heap instead).
 
 ## L. No array capacity (fixed at 26c9ffbc)
 
-`Array` exposes `length` but not capacity, so `Incr.Debug.words`
-(`test/footprint.stag`) counts arrays by length: a lower bound for arrays
-that grew and then shrank (read logs, parents). An `Array.capacity` would
-make the measurement exact.
+`Incr.Debug.words` uses `Array.capacity` to account for space retained by
+arrays that grew and then shrank, including read logs and parent lists.
 
 ## M. `read_only` is only deep (resolved in the library)
 

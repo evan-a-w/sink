@@ -484,7 +484,10 @@ module Scan_core = struct
       {C : Copy with type t = 'k}
       (t : t['k, 'p, 'u])
       (p : ptr['k] @ local) =
-    Restart_points.rewind t.points;
+    (* End the attempt before undoing its effects. If an undo or a
+       frame operation raises, snapshots from before the rewind may
+       still be present, but their trail marks are no longer valid. *)
+    Restart_points.abandon t.points;
     match at_point t with
     | true -> ()
     | false ->

@@ -272,7 +272,10 @@ cutoff becomes `Error` for its node.
   snapshot whose copy raises (taken of a computation abandoned at a poll)
   is just not taken, and the first exception (the one that aborted the
   stabilization, or for `cancel` the copy's) is raised once the stack is
-  abandoned. A frame scan's emit copies its frame (its next restart
+  abandoned. While the stack unwinds, the scheduler still counts as busy.
+  A snapshot's copy or free cannot start another stabilization of that
+  state, and a nested cancellation is covered by the same abandonment.
+  A frame scan's emit copies its frame (its next restart
   point) before anything changes, so a copy that raises ends the epoch
   with that `Error`, undone like any failed epoch.
 - **Progress across abandons.** An abandoned computation suspended at a
@@ -660,17 +663,19 @@ without checkpointing.
     run, and the first exception is raised after.
     Runs are grouped in attempts (`Restart_points.Mark` carries one): an
     attempt ends when its epoch emits or is abandoned, or the current point
-    switches, and only the current attempt's snapshots are used. The
-    frame's being an untouched build of the current point is likewise
-    derived from the point's id, not kept as a flag. `Runners.Scan_core`
+    switches. A fresh restart ends the attempt before rewinding the trail.
+    Even if an undo raises, the next run cannot restore a snapshot whose
+    mark lies past the new end of the trail. The frame's point id records
+    whether it is still an untouched build of the current point. `Runners.Scan_core`
     is the runner logic both forms share, parameterised by how a frame is
     built from a point and whether an emit leaves the frame at the point.
     An epoch that ends without emitting (it raised, or was answered Cycle)
-    rewinds its trail at once (an undo raising then makes its value that
-    `Error`), and so does releasing a scan made unnecessary (which also
-    drops its snapshots; a frame already at the point is kept, else the
-    next start builds one: only the trail's undos and frees run at
-    release, no epoch and no copy). Release does its bookkeeping before
+    rewinds its trail at once. If an undo raises, an existing epoch error
+    takes precedence. Otherwise the undo exception becomes the scan's
+    `Error`. Releasing an unnecessary scan also rewinds its trail and drops
+    its snapshots. It keeps a frame already at the restart point or builds
+    one at the next start. Only undos and frees run at release.
+    Release does its bookkeeping before
     any user code, so an undo or free raising can't leave a stale
     snapshot. So after a completed stabilization, the shared state is
     that of the epoch the scan's restart point is after: its last emitted

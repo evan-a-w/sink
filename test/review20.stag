@@ -136,6 +136,85 @@ let%expect_test "r20: cancel whose abandon snapshot raises" =
     n = 2
     |}]
 
+module Copy_hook = struct
+  type t = {run : ptr[unit -> unit]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (_ : t @ local) = ()
+
+    let copy (h : t) =
+      h.run.* ();
+      h
+  end
+end
+
+let abandon_with_hook (cancel : bool) =
+  let min_work = match cancel with true -> 100 | false -> 1 in
+  let st =
+    I.State.create_with_config
+      {config with I.State.Config.min_checkpoint_work = min_work}
+  in
+  let noop (_ : unit) = () in
+  let hook = {Copy_hook.run = Ptr.make noop} in
+  let reenter (_ : unit) =
+    hook.run.* <- noop;
+    (match I.State.stabilize_with_fuel st 1 with
+     | _ -> print_endline "reentered"
+     | exception I.Usage_error.Raised I.Usage_error.Stabilize_during_stabilization ->
+       print_endline "refused");
+    I.State.cancel st;
+    raise (Failure "cleanup")
+  in
+  let arm =
+    Shared.make
+      (fun (_ : unit) ->
+         match cancel with
+         | true ->
+           hook.run.* <- reenter;
+           I.State.cancel st
+         | false ->
+           hook.run.* <-
+             (fun (_ : unit) ->
+                hook.run.* <- reenter;
+                raise (Failure "checkpoint")))
+  in
+  let n =
+    I.node
+      st
+      (fun (r : I.Reader.t) =>
+         Shared.get arm ();
+         yield_from (I.poll ()) r;
+         let _ = hook in
+         42)
+  in
+  let o = I.Observer.create n in
+  stab st;
+  print_endline
+    (match I.State.is_stabilizing st with
+     | true -> "paused"
+     | false -> "cancelled");
+  U.check_invariants st;
+  Shared.set arm noop;
+  stab st;
+  U.print_obs "n" o;
+  U.check_invariants st
+
+let%expect_test "r20: abandonment snapshots cannot reenter the scheduler" =
+  abandon_with_hook true;
+  abandon_with_hook false;
+  [%expect {|
+    refused
+    raised: cleanup
+    cancelled
+    n = 42
+    refused
+    raised: checkpoint
+    paused
+    n = 42
+    |}]
+
 (* A node computed (to completion) only for a reader that is cancelled
    before committing its read: it never became necessary, so like an
    interrupted one it should be released at the next completed
@@ -209,9 +288,8 @@ module Fbomb = struct
   end
 end
 
-(* After an exception pauses a stabilization: observers can't be read
-   (documented); cancel abandons it, observers then read the last
-   completed values, and the next stabilization applies the change. *)
+(* Neither pausing nor cancelling publishes observer values. The next
+   completed stabilization applies the change and allows reads again. *)
 let%expect_test "r20: paused by an exception, then cancel and read" =
   let st = I.State.create () in
   let x = I.Var.create st 1 in
@@ -234,11 +312,15 @@ let%expect_test "r20: paused by an exception, then cancel and read" =
     r
     (fun (r : I.Reader.t) => let v = yield_from (I.read wx) r in Int.mul v 100);
   stab st;
-  (match I.Observer.value o with
-   | _ -> print_endline "read while paused"
-   | exception e ->
-     print_endline (String.concat "" ["read raised: "; U.exn_message e]));
+  let check_read phase =
+    match I.Observer.value o with
+    | _ -> print_endline (String.concat "" [phase; ": readable"])
+    | exception I.Usage_error.Raised I.Usage_error.Observer_read_during_stabilization ->
+      print_endline (String.concat "" [phase; ": read refused"])
+  in
+  check_read "paused";
   I.State.cancel st;
+  check_read "cancelled";
   U.check_invariants st;
   I.Expert.Replaceable.replace_body
     r
@@ -252,7 +334,8 @@ let%expect_test "r20: paused by an exception, then cancel and read" =
   [%expect {|
     n = 1
     raised: free
-    read raised: Usage_error.Observer_read_during_stabilization
+    paused: read refused
+    cancelled: read refused
     n = 2000
     m = 20
     |}]

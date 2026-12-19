@@ -1,0 +1,204 @@
+module I = Sink.Incr
+module U = Incr_harness.Util
+
+exception Undo_failed
+
+let config : I.State.Config.t = {
+  min_checkpoint_work = 100;
+  max_checkpoint_frame_bytes = 4096;
+  max_checkpoints_per_node = 8;
+  replay_every = 0;
+}
+
+let show (what : string) (n : int) =
+  print_endline (String.concat "" [what; Int.to_string n])
+
+let report s total undos =
+  (match I.Debug.scan_point s with
+   | Some n -> show "epoch " n
+   | None -> raise (Failure "expected scan"));
+  show "total " (Shared.get total);
+  show "undos " (Shared.get undos)
+
+let fail_first_undo total undos (d : int) =
+  Shared.set total (Int.sub (Shared.get total) d);
+  Shared.set undos (Int.add (Shared.get undos) 1);
+  match Int.equal (Shared.get undos) 1 with
+  | true -> raise Undo_failed
+  | false -> ()
+
+(* Replay forces a fresh start after the checkpoint at read index zero.
+   Undo pops its entry and raises. The next start must not restore the
+   checkpoint whose trail mark now lies beyond the end of the trail. *)
+let%expect_test "raising undo during fresh restart invalidates checkpoints" =
+  let st = I.State.create_with_config {config with I.State.Config.replay_every = 2} in
+  let total = Shared.make 0 in
+  let undos = Shared.make 0 in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fail_first_undo total undos)
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           Shared.set total (Int.add (Shared.get total) 1);
+           I.Trail.push trail 1;
+           yield_from (I.checkpoint ()) r;
+           yield_from (I.poll ()) r;
+           ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  (match I.State.stabilize st with
+   | () -> raise (Failure "expected undo failure")
+   | exception Undo_failed -> print_endline "undo failed");
+  report s total undos;
+  U.check_invariants st;
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  report s total undos;
+  U.check_invariants st;
+  [%expect {|
+    undo failed
+    epoch 0
+    total 0
+    undos 1
+    s = 1
+    epoch 1
+    total 1
+    undos 2
+    |}]
+
+(* Changing the second input selects the checkpoint after the first read.
+   Once the retry completes, changing the first input must still wake the scan. *)
+let%expect_test "raising undo while restoring a read prefix" =
+  let st = I.State.create_with_config config in
+  let sts = Shared.make st in
+  let x = I.Var.create st 1 in
+  let y = I.Var.create st 10 in
+  let wx = I.Var.watch x in
+  let wy = I.Var.watch y in
+  let total = Shared.make 0 in
+  let undos = Shared.make 0 in
+  let once = Shared.make true in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fail_first_undo total undos)
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let a = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) a);
+           I.Trail.push trail a;
+           yield_from (I.checkpoint ()) r;
+           let b = yield_from (I.read wy) r in
+           Shared.set total (Int.add (Shared.get total) b);
+           I.Trail.push trail b;
+           (match Shared.get once with
+            | true -> Shared.set once false; I.State.cancel (Shared.get sts)
+            | false -> ());
+           yield_from (I.checkpoint ()) r;
+           ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  (match I.State.stabilize_with_fuel st 100 with
+   | I.State.Outcome.Cancelled -> ()
+   | _ -> raise (Failure "expected cancellation"));
+  I.Var.set y 20;
+  (match I.State.stabilize st with
+   | () -> raise (Failure "expected undo failure")
+   | exception Undo_failed -> print_endline "undo failed");
+  report s total undos;
+  U.check_invariants st;
+  let finish _ =
+    I.State.stabilize st;
+    U.print_obs "s" o;
+    report s total undos;
+    U.check_invariants st
+  in
+  finish ();
+  I.Var.set x 2;
+  finish ();
+  [%expect {|
+    undo failed
+    epoch 0
+    total 1
+    undos 1
+    s = 21
+    epoch 1
+    total 21
+    undos 2
+    s = 43
+    epoch 2
+    total 43
+    undos 2
+    |}]
+
+(* The first cancel resumes at its checkpoint. The second loses its
+   observer before completion. Release must undo both new effects even
+   when the first undo raises, keeping the emitted epoch intact. *)
+let%expect_test "cancelled scan resumes or releases its effects exactly once" =
+  let st = I.State.create_with_config config in
+  let sts = Shared.make st in
+  let x = I.Var.create st 1 in
+  let wx = I.Var.watch x in
+  let total = Shared.make 0 in
+  let undos = Shared.make 0 in
+  let s =
+    I.Signal.scan_with_trail
+      st
+      (fail_first_undo total undos)
+      ()
+      (fun (trail : I.Trail.t[int]) (_ : unit) ->
+         fun (r : I.Reader.t) =>
+           let v = yield_from (I.read wx) r in
+           Shared.set total (Int.add (Shared.get total) v);
+           I.Trail.push trail v;
+           Shared.set total (Int.add (Shared.get total) 10);
+           I.Trail.push trail 10;
+           I.State.cancel (Shared.get sts);
+           yield_from (I.checkpoint ()) r;
+           ((), Shared.get total))
+  in
+  let o = I.Observer.create s in
+  let interrupt _ =
+    (match I.State.stabilize_with_fuel st 100 with
+     | I.State.Outcome.Cancelled -> ()
+     | _ -> raise (Failure "expected cancellation"));
+    report s total undos;
+    U.check_invariants st
+  in
+  interrupt ();
+  I.State.stabilize st;
+  U.print_obs "s" o;
+  report s total undos;
+  I.Var.set x 2;
+  interrupt ();
+  I.Observer.disallow_future_use o;
+  (match I.State.stabilize st with
+   | () -> raise (Failure "expected release failure")
+   | exception Undo_failed -> print_endline "release failed");
+  report s total undos;
+  U.check_invariants st;
+  I.State.stabilize st;
+  report s total undos;
+  U.check_invariants st;
+  [%expect {|
+    epoch 0
+    total 11
+    undos 0
+    s = 11
+    epoch 1
+    total 11
+    undos 0
+    epoch 1
+    total 23
+    undos 0
+    release failed
+    epoch 1
+    total 11
+    undos 2
+    epoch 1
+    total 11
+    undos 2
+    |}]

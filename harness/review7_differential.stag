@@ -1210,12 +1210,6 @@ let make_world
     in
     go 0
   in
-  let kind (v : I.Value.t[int]) : string =
-    match v with
-    | I.Value.Value x -> Int.to_string x
-    | I.Value.Error _ -> "Error"
-    | I.Value.Cycle -> "Cycle"
-  in
   let fresh_check (_ : unit) =
     match opts.no_expert with
     | false -> ()
@@ -1250,9 +1244,9 @@ let make_world
         | true ->
           (match (observers.[c], obs2.[c]) with
            | Some o, Some o2 ->
-             (let a = kind (I.Observer.value o) in
-              let b = kind (I.Observer.value o2) in
-              match Core.String.equal a b with
+             (let a = I.Observer.value o in
+              let b = I.Observer.value o2 in
+              match Util.same_result a b with
               | true -> ()
               | false ->
                 report
@@ -1260,9 +1254,9 @@ let make_world
                     "fresh: cell ";
                     Int.to_string c;
                     " = ";
-                    a;
+                    Util.show_value Int.to_string a;
                     ", from scratch ";
-                    b;
+                    Util.show_value Int.to_string b;
                   ])
            | _ -> ());
           loop (Int.add c 1)

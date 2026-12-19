@@ -2024,8 +2024,7 @@ let end_stabilization (st : ptr[State_data.t]) =
    dropped, and it owes a rerun from the read it started from. If it took
    snapshots since, its reads up to the last are kept as tentative: its
    next verification checks them too, and resumes there if none changed. *)
-let abandon_stack (st : ptr[State_data.t]) =
-  let first = First_exn.create () in
+let abandon_stack (st : ptr[State_data.t]) (first : First_exn.t) =
   st.*.verify_epoch <- Graph.fresh_stamp st;
   invalidated st;
   let stack = Array.copy st.*.stack in
@@ -2083,8 +2082,7 @@ let abandon_stack (st : ptr[State_data.t]) =
       loop ()
   in
   loop ();
-  Array.iter mark_stale stack;
-  First_exn.reraise first
+  Array.iter mark_stale stack
 
 let check_not_running (st : ptr[State_data.t]) =
   let busy =
@@ -2102,11 +2100,23 @@ let check_not_running (st : ptr[State_data.t]) =
          Graph.Usage_error.Stabilize_during_stabilization)
   | false -> ()
 
-let cancelled (st : ptr[State_data.t]) =
-  st.*.cancel_requested <- false;
+(* An abandonment snapshot can run user copy and free functions. Keep
+   the scheduler busy until the whole stack is unwound, even on a cancel
+   between slices. A nested cancel is covered by the current abandonment. *)
+let abandon (st : ptr[State_data.t]) (cause : option[exn]) =
   let first = First_exn.create () in
-  First_exn.protect first (fun _ -> abandon_stack st);
-  st.*.status <- Status.Cancelled;
+  let status =
+    match cause with
+    | Some e ->
+      First_exn.note first e;
+      Status.Stabilizing
+    | None -> Status.Cancelled
+  in
+  st.*.in_slice <- true;
+  First_exn.protect first (fun _ -> abandon_stack st first);
+  st.*.in_slice <- false;
+  st.*.cancel_requested <- false;
+  st.*.status <- status;
   First_exn.reraise first
 
 (* Abandons the stabilization in progress, if any: at once if it is paused,
@@ -2117,7 +2127,7 @@ let cancel (st : ptr[State_data.t]) =
   | Status.Stabilizing ->
     match st.*.in_slice with
     | true -> st.*.cancel_requested <- true
-    | false -> cancelled st
+    | false -> abandon st None
 
 (* Runs at most [fuel] steps (each a verification step or a resume of a
    node's body). *)
@@ -2155,18 +2165,13 @@ let stabilize_with_fuel (st : ptr[State_data.t]) (fuel : int) : Outcome.t =
       st.*.in_slice <- false;
       o
     | exception e ->
-      st.*.in_slice <- false;
-      st.*.cancel_requested <- false;
-      let first = First_exn.create () in
-      First_exn.note first e;
-      First_exn.protect first (fun _ -> abandon_stack st);
-      First_exn.reraise first;
+      abandon st (Some e);
       raise e
   in
   match outcome with
   | Outcome.Incomplete -> Outcome.Incomplete
   | Outcome.Cancelled ->
-    cancelled st;
+    abandon st None;
     Outcome.Cancelled
   | Outcome.Done ->
     end_stabilization st;
