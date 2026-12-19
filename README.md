@@ -1,46 +1,114 @@
-# sink
+# Sink
 
-A Stag project. Its library `sink` provides `Sink.Incr`, a self-adjusting
-computation library whose node bodies are resumable coroutines. It is
-specified in `stag/docs/incr.md`. `DESIGN.md` gives the architecture and
-every deviation from incr.md. `compiler-gaps.md` lists the compiler gaps
-found along the way.
+Sink is a Stag library for incremental computation. Describe a result once,
+observe it, then change the inputs. Each call to `State.stabilize` brings
+observed results up to date, reusing cached work wherever it can.
+
+## Try it
+
+From the Sink checkout, create `example/stag` with this build rule.
+
+```lisp
+(executable (name example) (libraries sink))
+```
+
+Put the following in `example/example.stag`. A basket uses the sale price
+only while a promotion is active.
 
 ```ocaml
 module I = Sink.Incr
 
-let st = I.State.create ()
-let a = I.Var.create st 1
-let b = I.Var.create st 2
-let wa = I.Var.watch a
-let wb = I.Var.watch b
-let sum = I.node st (fun (r : I.Reader.t) =>
-  let x = yield_from (I.read wa) r in
-  let y = yield_from (I.read wb) r in
-  Int.add x y)
-let o = I.Observer.create sum
-(* I.State.stabilize st; I.Observer.value_exn o = 3 *)
+let main =
+  let st = I.State.create () in
+  let quantity = I.Var.create st 2 in
+  let promotion = I.Var.create st false in
+  let regular = I.Var.create st 10 in
+  let sale = I.Var.create st 8 in
+  let price =
+    I.bind (I.Var.watch promotion) (fun active ->
+      match active with
+      | true -> I.Var.watch sale
+      | false -> I.Var.watch regular)
+  in
+  let total = I.map2 (I.Var.watch quantity) price Int.mul in
+  let basket = I.Observer.create total in
+  let show (_ : unit) =
+    I.State.stabilize st;
+    print_endline (Int.to_string (I.Observer.value_exn basket))
+  in
+  show ();
+  I.Var.set sale 7;
+  show ();
+  I.Var.set promotion true;
+  show ();
+  I.Observer.disallow_future_use basket
 ```
 
-## Building and testing
+Run `stag-build compile example -o example.exe && ./example.exe` with
+Stag and its native toolchain on your path. The output is `20`, `20`, then
+`14`. Changing the sale price leaves the total alone while the promotion
+is off. When it starts, `bind` switches dependencies and picks up the latest
+sale price.
 
-The commands use the `stag-build` binary from a stag checkout:
+## How updates work
 
-```sh
-stag-build test incr_test                           # interpreter
-nix develop ~/dev/stag -c stag-build test -compiled  # LLVM, including sweeps
-nix develop ~/dev/stag -c stag-build test -js        # JavaScript, including sweeps
+- **Inputs.** A state owns a graph. Keep all nodes in a computation in the
+  same state. `Var.watch` turns an input into a node. Batch writes before
+  stabilising. Only the latest write to each variable takes effect.
+- **Demand.** Observers keep their results and the dependencies needed to
+  compute them active. Release observers with `disallow_future_use`.
+  Use `Observer.value` to handle `Value`, `Error` and `Cycle` explicitly.
+- **Dependencies.** Use `map` or `map2` for fixed inputs and `bind` to
+  select a node. For more complex control flow, write a coroutine with
+  `I.node`. Sink records the reads it actually makes. For example, this
+  can replace the definition of `price` above.
+
+```ocaml
+  let price =
+    I.node st (fun (r : I.Reader.t) =>
+      let active = yield_from (I.read (I.Var.watch promotion)) r in
+      match active with
+      | true -> yield_from (I.read (I.Var.watch sale)) r
+      | false -> yield_from (I.read (I.Var.watch regular)) r)
+  in
 ```
 
-`test/` (`incr_test`) holds the unit, regression and scaling tests, with
-the randomised differential tests at a few seeds each, so that it runs
-interpreted in under half an hour. `sweeps/` (`incr_sweeps`) runs
-the same differential tests over all their seeds and sizes. Run the sweeps
-on LLVM and JavaScript. Interpreting them takes hours. Their generators,
-reference evaluators and oracles are in the library `harness/`
-(`incr_harness`), with the tests' printing helpers (`Util`).
+Sink caches each result and the sequence of reads that produced it. When
+an input changes, the scheduler checks affected nodes in dependency order.
+If all their reads are unchanged, it reuses the cached results. A new read
+of a stale node suspends the reader until that dependency is up to date.
 
-## Not yet done
+Sink can replay a body from the start or a saved checkpoint. Compute
+from stable captures and tracked reads. Put effects
+such as logging in `Observer.on_update_exn`, which runs after stabilisation
+when the observed result changes.
 
-- `Incr_map` (diff-based maps) and the SQL layer from incr.md.
-- Fused code generation of static subgraphs.
+For responsive applications, `State.stabilize_with_fuel` limits scheduler
+steps. Call it again on `Incomplete`. A long body can yield control with
+`yield_from (I.poll ()) r`. After a pause or cancellation, finish a
+stabilisation before reading observers.
+
+## What costs time and space?
+
+A change can affect every observed result. Sharing intermediate nodes
+reduces duplicate work. In [the fan benchmark](bench/fan/fan.stag), changing
+one of 512 inputs after initial stabilisation recomputes just the nine
+`map2` nodes on its path to the root. Checking dependencies also costs time.
+
+- **Stop propagation.** By default, `Var.create`, `map`, `map2` and `bind`
+  use `Cutoff.never`. Their `_with_cutoff` variants can keep the previous
+  value when the new one is equivalent. This saves downstream work. The
+  producer still computes the candidate value and pays for the comparison.
+- **Reuse work.** Checkpoints copy and retain coroutine frames so a changed
+  read can skip an expensive prefix. [Sink.Memo](sink/memo.stagi) shares
+  nodes by key and lets you bound the idle entries kept warm.
+- **Measure.** Inspect `I.State.stats st` with `I.State.Stats.recomputes`,
+  `verifications`, `snapshots` and `restores`. To measure instructions,
+  run `stag-build compile fan -o fan.exe` then
+  `valgrind --tool=callgrind ./fan.exe`. Try `chain` and `bind` for linear
+  propagation and switching dependencies.
+
+See the [public API](sink/incr.stagi) for node options, signals and scans.
+Run `stag-build test incr_test` for the interpreter suite. Run
+`stag-build test -compiled` or `stag-build test -js` to include the full
+randomised sweeps.

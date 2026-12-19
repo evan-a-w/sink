@@ -4,7 +4,7 @@ module U = Incr_harness.Util
 
 (* Reproducers for bugs in 58ff846's resume-in-place protocol for
    persistent operators. Fixed by restarting an interrupted epoch from a
-   copy of the frame taken at its start (DESIGN.md, Robustness). *)
+   copy of the frame taken at its start. *)
 
 (* Cancelling (or an exception escaping) while a scan waits on a node it
    just read for the first time commits that read as an edge before the

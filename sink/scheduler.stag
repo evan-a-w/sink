@@ -4,7 +4,7 @@
    recompute heap, adjust-heights heap, reference-counted necessity linked
    children first, indexed parent sets), lifted from nodes to strongly
    connected components so that it stays linear in the presence of cycles.
-   See [Graph.Node_meta] for the invariants, and DESIGN.md. *)
+   See [Graph.Node_meta] for the invariants. *)
 
 module Node_meta = Graph.Node_meta
 
