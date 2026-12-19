@@ -1,0 +1,3 @@
+val map : Stag.Expr.t -> Stag.Expr.t
+val map2 : Stag.Expr.t -> Stag.Expr.t
+val bind : Stag.Expr.t -> Stag.Expr.t

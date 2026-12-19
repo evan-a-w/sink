@@ -1,0 +1,24 @@
+module E = Stag.Expr
+
+let unary op (e : E.t) =
+  match e with
+  | E.Let *(name, [], [], ann, node, body)
+  | E.Let_nonrec *(name, [], [], ann, node, body) ->
+    E.apply op [node; E.Fun (Ptr.make ([], [(name, ann)], body))]
+  | _ -> raise (Failure "Sink expects let x = node in body")
+
+let map e = unary (Stag.Code.erase .< Incr.map >.) e
+
+let bind e = unary (Stag.Code.erase .< Incr.bind >.) e
+
+let map2 (e : E.t) =
+  match e with
+  | E.Let *(x, [], [y], ann, E.Tuple [a; b], body)
+  | E.Let_nonrec *(x, [], [y], ann, E.Tuple [a; b], body) ->
+    (match (ann.`ty, ann.`mode) with
+     | None, None ->
+       E.apply
+         (Stag.Code.erase .< Incr.map2 >.)
+         [a; b; E.Fun (Ptr.make ([], [(x, ann); y], body))]
+     | _ -> raise (Failure "Sink.map2 does not accept a result annotation"))
+  | _ -> raise (Failure "Sink.map2 expects let x y = (a, b) in body")

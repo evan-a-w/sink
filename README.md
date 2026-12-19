@@ -50,6 +50,31 @@ Stag and its native toolchain on your path. The output is `20`, `20`, then
 is off. When it starts, `bind` switches dependencies and picks up the latest
 sale price.
 
+## Local bindings
+
+For longer callbacks, add `module Let = Sink.Let_syntax` next to the alias
+for `Sink.Incr`. The example above can then define `price` and `total` as
+follows.
+
+```ocaml
+  let price =
+    let%apply.Let.bind active = I.Var.watch promotion in
+    match active with
+    | true -> I.Var.watch sale
+    | false -> I.Var.watch regular
+  in
+  let total =
+    let%apply.Let.map2 count cost = (I.Var.watch quantity, price) in
+    Int.mul count cost
+  in
+```
+
+Use `let%apply.Let.map x = node in body` for one fixed input.
+Both `map` and `map2` expect the body to produce a value. The body of
+`bind` returns a node. Each macro expands to the corresponding `Incr`
+call. The pair in `map2` supplies two separate arguments, so no extra
+node is created to combine them.
+
 ## How updates work
 
 - **Inputs.** A state owns a graph. Keep all nodes in a computation in the

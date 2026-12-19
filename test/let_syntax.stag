@@ -1,0 +1,52 @@
+module I = Sink.Incr
+
+module Let = Sink.Let_syntax
+
+let%expect_test "map, map2 and bind" =
+  let module Sink = struct end in
+  let module Incr = struct end in
+  let st = I.State.create () in
+  let flag = I.Var.create st true in
+  let input = I.Var.create st 2 in
+  let a =
+    let%apply.Let.map x = I.Var.watch input in
+    Int.add x 1
+  in
+  let b =
+    let%apply.Let.map2 x y = (a, I.Var.watch input) in
+    Int.add (Int.mul 10 x) y
+  in
+  let output =
+    let%apply.Let.bind active = I.Var.watch flag in
+    match active with
+    | true -> b
+    | false -> a
+  in
+  let o = I.Observer.create output in
+  let show _ =
+    I.State.stabilize st;
+    print_endline (Int.to_string (I.Observer.value_exn o))
+  in
+  show ();
+  I.Var.set input 3;
+  show ();
+  I.Var.set flag false;
+  show ();
+  [%expect {|
+    32
+    43
+    4
+    |}]
+
+let%expect_test "map2 rejects a result annotation instead of applying it to x" =
+  let ann = Stag.Annot.ty (Stag.Type_expr.con "int" []) in
+  let pair = Stag.Expr.Tuple [Stag.Expr.var "a"; Stag.Expr.var "b"] in
+  let binding =
+    Stag.Expr.Let
+      (Ptr.make
+         ("x", [], [("y", Stag.Annot.none)], ann, pair, Stag.Expr.var "x"))
+  in
+  (match Let.map2 binding with
+   | exception Failure message -> print_endline message
+   | _ -> print_endline "unexpected success");
+  [%expect {| Sink.map2 does not accept a result annotation |}]
